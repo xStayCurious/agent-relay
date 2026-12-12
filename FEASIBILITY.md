@@ -25,3 +25,10 @@ Before any live test review [OpenAI terms](https://openai.com/policies/terms-of-
 After clearance use a disposable private repo, one account at a time. Confirm Pi architecture, reauthentication, allowed environment and repository mapping. Submit a harmless change, record sanitized event shapes and IDs, detach, inspect authoritative status, attach, follow up, verify resulting branch and cancel a separate task. Check billing and quotas. Repeat through network loss and Pi restart before using Little Worlds.
 
 For future dispatch persist a unique intent and attempt before submission. Save the external ID on acknowledgement. An ambiguous timeout or crash requires reconciliation or owner review, never blind resubmission. Block dependents until verified success. For confirmed pre-submit outages use capped exponential backoff with jitter. Pause on quota until reset, surface unavailable providers and require approval to reassign. Represent cancel requested separately from confirmed cancellation. No automatic redispatch after unknown outcomes.
+
+## Codex source cross-check
+Official release source for 0.177.3 provides stronger evidence than help alone. These are implementation observations, pending account tests.
+
+- [JSONL definitions](https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/exec/src/exec_events.rs) specify thread.started with thread_id for resume, turn.started, item.started/updated/completed, turn.completed, turn.failed and error. Never infer success from a single item.
+- [Cloud turn handling](https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/exec/src/remote.rs) selects a saved environment or tries to infer a project from the working directory for a new thread. Always require explicit mapping. It issues ThreadResume for an existing ID, prints the thread identity and listens for Ctrl+C.
+- [Interrupt handling](https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/exec/src/lib.rs) attempts turn/interrupt with thread and task IDs for a connected cloud turn. The request can fail. This does not establish detached cancellation or confirm that remote changes stopped.
