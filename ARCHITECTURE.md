@@ -1,0 +1,5 @@
+# Architecture
+Android Compose Material 3 → Tailscale Serve HTTPS → loopback FastAPI → SQLite volume. One process serializes short database writes and a single asynchronous consumer executes mock work independently of observers. One request owns one task with the same ID. Events survive disconnection. Startup reloads unfinished mocks. Do not scale replicas or substitute a live adapter.
+
+## Future boundaries
+The Pi hosts an official Codex CLI under a dedicated identity. Give it a read-only checkout of one approved commit and project-specific session storage. Treat files, prompts and worker outputs as untrusted. The manager proposes typed tasks only. A separate deterministic dispatcher validates repository allowlist, base SHA, dependency graph, file scope, budget and human authorization before selecting a fixed provider operation. No shell interpolation, shared homes, Docker socket, provider credentials in prompts or inherited relay keys. Cloud workers get scoped branches and independent environments. Review diffs against scope and rerun clean CI before owner merge. Never let a model change policy or merge itself.
