@@ -15,7 +15,16 @@ jobs:
       - uses: gradle/actions/setup-gradle@v5
         with:
           gradle-version: '8.9'
-      - run: gradle -p android :app:assembleDebug
+      - name: Build debug APK
+        shell: bash
+        run: |
+          gradle -p android :app:assembleDebug --max-workers=2 2>&1 | tee "$RUNNER_TEMP/build.log"
+      - name: Annotate build failure
+        if: failure()
+        run: |
+          tail -60 "$RUNNER_TEMP/build.log" | while IFS= read -r line; do
+            echo "::error::$line"
+          done
       - uses: actions/upload-artifact@v6
         with:
           name: AgentRelay-debug
