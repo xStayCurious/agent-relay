@@ -18,7 +18,8 @@ def test_codex_direct_start_and_continue_preserve_provider_output():
         async def verify_account(self):
             pass
 
-        async def run(self, args, *, prompt, on_event):
+        async def run(self, args, *, prompt, on_event, timeout=None):
+            assert timeout == 1500  # direct turns may run longer than the 120 s default
             calls.append(args)
             assert prompt == "hello"
             for event in (

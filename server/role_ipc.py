@@ -10,7 +10,9 @@ from dataclasses import asdict
 from pathlib import Path
 
 from codex_cli import CLIError, CodexCLI, CodexCloud
+from codex_cli import interrupt_active
 from direct import session_reference
+from direct_conversations import fire_routine
 from dispatch_contract import (safe_approved_text, ExternalRef, NotSubmitted, Reconciliation, ReconciliationStatus,
                                SubmissionUncertain, validate_reference)
 from manager import CodexManager, Plan
@@ -23,8 +25,8 @@ def frame(data):
     return json.dumps(data, ensure_ascii=True, separators=(",", ":")).encode("ascii") + b"\n"
 
 
-async def exchange(path, request, on_reference=lambda ref: None):
-    async with asyncio.timeout(245):
+async def exchange(path, request, on_reference=lambda ref: None, timeout=245):
+    async with asyncio.timeout(timeout):
         reader, writer = await asyncio.open_unix_connection(path, limit=MAX_FRAME)
         try:
             encoded = frame(request)
@@ -110,7 +112,13 @@ class DirectClient:
     async def send(self, environment, session, model, prompt, remember):
         return await exchange(self.path, {"method": "direct_send", "environment": environment,
                                           "session": session, "model": model, "prompt": prompt},
-                              on_reference=lambda ref: remember(ref.identifier))
+                              on_reference=lambda ref: remember(ref.identifier), timeout=1810)
+
+    async def start(self, routine, prompt):
+        return await exchange(self.path, {"method": "direct_start", "routine": routine, "prompt": prompt})
+
+    async def stop(self):
+        return await exchange(self.path, {"method": "direct_stop"})
 
 
 async def check_direct_account(role, cli):
@@ -183,15 +191,26 @@ def service(role, config):
                 writer.write(frame({"value": {"role": role, "uid": os.geteuid(), "relay_uid": relay_uid,
                                               "enabled": enabled}}))
                 return
+            if method == "direct_stop" and role == "codex" and enabled and config.get("enable_direct") is True:
+                # Answered without the role lock: the running turn holds it.
+                writer.write(frame({"value": {"interrupted": interrupt_active()}}))
+                return
             if lock.locked() or not enabled:
                 raise NotSubmitted("Role is unavailable")
-            async with lock, asyncio.timeout(240):
-                if method in {"direct_check", "direct_send"} and role in {"codex", "claude"}:
+            async with lock, asyncio.timeout(1800 if method == "direct_send" else 240):
+                if method in {"direct_check", "direct_send", "direct_start"} and role in {"codex", "claude"}:
                     if config.get("enable_direct") is not True:
                         raise NotSubmitted("Direct role is disabled")
                     if method == "direct_check":
                         await check_direct_account(role, cli)
                         value = {"status": "signed_in"}
+                    elif method == "direct_start":
+                        prompt = data.get("prompt")
+                        routine = (config.get("routines") or {}).get(str(data.get("routine")))
+                        if role != "claude" or routine is None or not safe_approved_text(prompt) \
+                                or not prompt.strip() or len(prompt) > 4000:
+                            raise NotSubmitted("Invalid Claude session start")
+                        value = await asyncio.to_thread(fire_routine, routine, prompt, os.geteuid())
                     else:
                         prompt = data.get("prompt")
                         if not safe_approved_text(prompt) or not prompt.strip() or len(prompt) > 4000:

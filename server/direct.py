@@ -45,6 +45,7 @@ class Profile(BaseModel):
     environment: str | None = None
     models: list[str] = Field(default_factory=list, max_length=20)
     sessions: list[str] = Field(default_factory=list, max_length=50)
+    routine: str | None = None  # Claude only: a routine configured in the Claude role, used to start new sessions
 
 
 def load_profiles(path):
@@ -61,7 +62,9 @@ def load_profiles(path):
         if (not SLUG.fullmatch(name) or not safe_approved_text(profile.name)
                 or any(not OPTION.fullmatch(model) for model in profile.models)
                 or (profile.provider == "codex" and (not profile.environment or not OPTION.fullmatch(profile.environment)))
-                or (profile.provider == "claude" and (profile.environment or profile.models or not profile.sessions))):
+                or (profile.routine is not None and (profile.provider != "claude" or not SLUG.fullmatch(profile.routine)))
+                or (profile.provider == "claude" and (profile.environment or profile.models
+                                                      or not (profile.sessions or profile.routine)))):
             raise ValueError("Invalid direct profile")
         profile.sessions = [session_reference(profile.provider, item) for item in profile.sessions]
         if not all(profile.sessions) or len(profile.sessions) != len(set(profile.sessions)):
@@ -87,9 +90,12 @@ class Direct:
     def __init__(self, path, profiles, clients):
         self.path, self.profiles, self.clients = path, profiles, clients
         self.worker = None
+        self.stopping = set()
 
     def initialize(self):
+        from direct_conversations import ensure_tables
         with connect(self.path) as db:
+            ensure_tables(db)
             db.execute("""CREATE TABLE IF NOT EXISTS direct_turns(
                 id TEXT PRIMARY KEY, request TEXT NOT NULL, status TEXT NOT NULL,
                 session TEXT, text TEXT
@@ -123,7 +129,12 @@ class Direct:
                 AND json_extract(request,'$.environment')=?
                 ORDER BY rowid DESC LIMIT 50
             """, (name, profile.environment)))
-        return list(dict.fromkeys(sessions))
+        from direct_conversations import hidden_sessions, imported_sessions, started_sessions
+        sessions.extend(imported_sessions(db, name))
+        if profile.provider == "claude":
+            sessions.extend(started_sessions(db, name))
+        hidden = hidden_sessions(db, name)
+        return [item for item in dict.fromkeys(sessions) if item not in hidden]
 
     async def deliver(self, uid, profile, prompt, session, model):
         def remember(reference):
@@ -134,7 +145,10 @@ class Direct:
 
         text = None
         try:
-            outcome = await self.clients[profile.provider].send(profile.environment, session, model, prompt, remember)
+            if profile.provider == "claude" and not session:
+                outcome = await self.clients["claude"].start(profile.routine, prompt)
+            else:
+                outcome = await self.clients[profile.provider].send(profile.environment, session, model, prompt, remember)
             status = "queued" if profile.provider == "claude" else "completed"
             text = clean_text(outcome.get("text") or "") or None
             if outcome.get("session"):
@@ -142,7 +156,8 @@ class Direct:
         except NotSubmitted:
             status = "rejected"
         except Exception:
-            status = "unknown"
+            status = "stopped" if uid in self.stopping else "unknown"
+        self.stopping.discard(uid)
         with connect(self.path) as db:
             db.execute("UPDATE direct_turns SET status=?,text=? WHERE id=?", (status, text, uid))
 
@@ -189,7 +204,7 @@ class Direct:
                 session = session_reference(profile.provider, body.session)
             except ValueError as exc:
                 raise HTTPException(422, str(exc)) from None
-            if (profile.provider == "claude" and not session) or (body.model and (session or body.model not in profile.models)):
+            if (profile.provider == "claude" and not session and not profile.routine) or (body.model and (session or body.model not in profile.models)):
                 raise HTTPException(422, "This profile cannot send with those session or model settings")
             uid = str(body.id)
             payload = json.dumps({"profile": body.profile, "provider": profile.provider,
@@ -211,4 +226,6 @@ class Direct:
             self.worker = asyncio.create_task(self.deliver(uid, profile, body.prompt, session, body.model))
             return result
 
+        from direct_conversations import conversation_routes
+        conversation_routes(router, self, bounded_body)
         return router

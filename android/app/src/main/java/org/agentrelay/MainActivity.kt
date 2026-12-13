@@ -116,7 +116,7 @@ private fun Chat() {
         }
         if (direct) {
             directState.SaveableStateProvider("direct:$host") {
-                DirectPanel(host, token, ownerKey, connected && ownerReady)
+                DirectChats(host, token, ownerKey, connected && ownerReady)
             }
             return@Column
         }
