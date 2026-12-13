@@ -8,3 +8,12 @@
 | Device pilot | Android 8+ on tailnet, verified HTTPS host, wrong key denied, distinct projects, disconnect and resume, failure behavior and activity recreation |
 | Pi pilot | Ubuntu 24.04 ARM64, volume permissions, reboot and private reachability |
 | Provider gates | See FEASIBILITY.md. Include UID and process-level credential isolation, trusted claims and GitHub reconciliation before any provider rollout. |
+
+Phase 2A server coverage includes concurrent SQLite claims, stale ownership,
+pre- and post-fence SIGKILL recovery, a lost submission response, duplicate
+approval/retry/evidence events, official CLI argument simulation, execution
+bounds, follow-up ambiguity, project policy and GitHub result scope and checks.
+Compose CI waits for the container probe and exercises mock replay over HTTP.
+The Android job continues to run JVM tests and publish the debug APK. Live
+subscription authentication, Pi ARM64 confinement and transport, and on-device
+Android installation remain manual gates.

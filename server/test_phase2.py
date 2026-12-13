@@ -1,0 +1,283 @@
+import asyncio
+import json
+import multiprocessing
+import os
+import signal
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from uuid import uuid4
+
+import pytest
+from fastapi.testclient import TestClient
+
+import dispatch
+import main
+import manager
+from codex_cli import CLIError, CodexCLI, CodexCloud
+from dispatch_contract import DispatchSpec, ExternalRef
+from test_main import AUTH, BODY, KEY, wait_for
+
+SHA = "a" * 40
+RESULT = "b" * 40
+THREAD = "b4d153ec-1dba-45c7-9e40-0a589668536d"
+POLICY = manager.ProjectPolicy(12, "main", SHA, ("src",), frozenset({"codex"}), (("test", 4),), frozenset({7}))
+PROJECT = "example/demo"
+TASK = {"id": "build", "objective": "Build feature", "agent": "codex", "dependencies": [],
+        "allowed_paths": ["src/module.py"], "acceptance_criteria": ["Feature works"],
+        "testing": ["Run existing tests"]}
+PLAN = {"project": PROJECT, "objective": "Add feature", "requirements": ["Keep compatibility"],
+        "tasks": [TASK], "integration_order": ["build"]}
+
+
+def seed(path):
+    main.initialize(path)
+    plan = manager.Plan.model_validate(PLAN)
+    with dispatch.connect(path) as db:
+        plan_id = str(uuid4())
+        manager.save_plan(db, plan_id, PROJECT, plan, POLICY)
+        return manager.approve_plan(db, plan_id, plan, POLICY)["build"]
+
+
+def test_atomic_lease_expiration_and_stale_workers(tmp_path):
+    path = tmp_path / "relay.db"
+    seed(path)
+    with ThreadPoolExecutor(10) as pool:
+        claimed = list(pool.map(lambda i: dispatch.claim_work(path, str(i), ("codex",), now=10), range(10)))
+    first, = [work for work in claimed if work]
+    after_expiry = 11 + dispatch.LEASE_SECONDS
+    next_claim = dispatch.claim_work(path, "next", ("codex",), now=after_expiry)
+    assert first.attempt_id == next_claim.attempt_id
+    assert not dispatch.fence(path, first, now=after_expiry)
+    assert dispatch.fence(path, next_claim, now=after_expiry)
+    assert not dispatch.fence(path, next_claim, now=after_expiry)
+    assert dispatch.claim_work(path, "another", ("codex",), now=after_expiry + dispatch.LEASE_SECONDS) is None
+    assert not dispatch.finish(path, next_claim, "submitted", ExternalRef("codex_thread", THREAD),
+                               now=after_expiry + dispatch.LEASE_SECONDS)
+    with dispatch.connect(path) as db:
+        assert db.execute("SELECT status FROM events ORDER BY rowid").fetchall() == [
+            ("queued",), ("running",), ("unknown",)
+        ]
+
+
+def crash_worker(path, marker, stage):
+    with dispatch.instance_lock(path):
+        claim = dispatch.claim_work(path, "crashed", ("codex",))
+        if stage != "pre_fence":
+            assert dispatch.fence(path, claim)
+        if stage == "post_submit":
+            marker.write_text(claim.attempt_id)
+            dispatch.remember_reference(path, claim, ExternalRef("codex_thread", THREAD))
+        os.kill(os.getpid(), signal.SIGKILL)
+
+
+@pytest.mark.parametrize("stage", ["pre_fence", "post_fence", "post_submit"])
+def test_process_death_at_submission_boundary(tmp_path, stage):
+    path = tmp_path / "relay.db"
+    marker = tmp_path / "cloud-submission"
+    uid = seed(path)
+    process = multiprocessing.get_context("spawn").Process(target=crash_worker, args=(path, marker, stage))
+    process.start()
+    process.join(timeout=10)
+    if process.is_alive():
+        process.kill()
+        process.join()
+    assert process.exitcode == -signal.SIGKILL
+
+    class Adapter:
+        calls = 0
+
+        async def submit(self, spec):
+            self.calls += 1
+            return ExternalRef("codex_thread", THREAD)
+
+    adapter = Adapter()
+    with TestClient(main.create_app(path, KEY, adapters={"codex": adapter}), headers=AUTH) as client:
+        body = client.get(f"/requests/{uid}/events").raise_for_status().text
+        events = [json.loads(line) for line in body.splitlines()]
+        assert [item["status"] for item in events] == [
+            "queued", "running", "submitted" if stage == "pre_fence" else "unknown"
+        ]
+        assert adapter.calls == (1 if stage == "pre_fence" else 0)
+        if stage == "post_submit":
+            attempt = marker.read_text()
+            assert client.get(f"/executions/{uid}/{attempt}").json() == {
+                "status": "unknown", "reference": {"kind": "codex_thread", "identifier": THREAD}
+            }
+        with pytest.raises(RuntimeError, match="Another relay"):
+            with TestClient(main.create_app(path, KEY)):
+                pytest.fail("a second instance acquired the lock")
+
+
+def fake_cli(tmp_path, script, *, timeout=10):
+    exe = tmp_path / "codex"
+    exe.write_text(f"#!{sys.executable}\nimport json, os, sys, time\n"
+                   "from pathlib import Path\n"
+                   "if sys.argv[1:] == ['--version']:\n"
+                   "    print('codex-cli 0.177.4')\n"
+                   "    raise SystemExit\n" + script)
+    exe.chmod(0o700)
+    return CodexCLI(exe, tmp_path, tmp_path, enabled=True, timeout=timeout)
+
+
+def test_codex_adapter_argv_events_resume_and_credentials(tmp_path, monkeypatch):
+    for name in ("OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN", "RELAY_KEY", "GH_TOKEN"):
+        monkeypatch.setenv(name, "must-not-inherit")
+    payload = (
+        "assert set(os.environ) <= {'HOME','CODEX_HOME','PATH','LANG','LC_CTYPE'}\n"
+        "with open('calls', 'a') as calls:\n"
+        "    calls.write(json.dumps([sys.argv[1:], sys.stdin.read()]) + '\\n')\n"
+        f"print(json.dumps({{'type':'thread.started','thread_id':{THREAD!r}}}), flush=True)\n"
+        "print(json.dumps({'type':'turn.completed'}))\n"
+    )
+    cli = fake_cli(tmp_path, payload)
+    adapter = CodexCloud(cli, {12: "approved-env"})
+    spec = DispatchSpec(str(uuid4()), str(uuid4()), PROJECT, 12, "main", SHA,
+                        "agentrelay/result", SHA, "digest", "$(touch unwanted)", ("src",))
+    observed, refs = [], []
+    ref = asyncio.run(adapter.submit_observed(spec, observe=observed.append, remember=refs.append))
+    assert refs == [ref] == [ExternalRef("codex_thread", THREAD)]
+    assert [event["type"] for event in observed] == ["thread.started", "turn.completed"]
+    assert asyncio.run(adapter.reconcile(spec, ref)) is None
+    asyncio.run(adapter.follow_up(ref, "--env other"))
+    first, second = [json.loads(line) for line in (tmp_path / "calls").read_text().splitlines()]
+    assert first[0] == ["exec", "--cloud", "--env", "approved-env", "--json", "-"]
+    assert "$(touch unwanted)" in first[1]
+    assert second == [["exec", "--cloud", "--json", "resume", THREAD, "-"], "--env other"]
+    assert not (tmp_path / "unwanted").exists()
+    with pytest.raises(CLIError, match="disabled"):
+        asyncio.run(CodexCloud(replace(cli, enabled=False), {12: "approved-env"}).submit(spec))
+
+
+def test_lost_submission_response_is_never_dispatched_again(tmp_path):
+    path = tmp_path / "relay.db"
+    uid = seed(path)
+    cli = fake_cli(tmp_path, "Path('submission').open('a').write('accepted\\n')\nraise SystemExit(1)\n")
+    adapter = CodexCloud(cli, {12: "env"})
+    for _ in range(2):
+        with TestClient(main.create_app(path, KEY, adapters={"codex": adapter}), headers=AUTH) as client:
+            events = [json.loads(line) for line in client.get(f"/requests/{uid}/events").text.splitlines()]
+            assert [event["status"] for event in events] == ["queued", "running", "unknown"]
+            route = f"/executions/{uid}/{events[-1]['attempt_id']}"
+            assert client.post(route + "/reconcile").json()["status"] == "unknown"
+            assert client.post(f"/requests/{uid}/attempts/1/retry").status_code == 409
+            assert (tmp_path / "submission").read_text() == "accepted\n"
+
+
+@pytest.mark.parametrize("change", [
+    {"project": "other/project"},
+    {"tasks": [TASK | {"agent": "claude"}]},
+    {"tasks": [TASK | {"allowed_paths": ["src/../secrets"]}]},
+    {"tasks": [TASK | {"allowed_paths": ["src-other/file"]}]},
+    {"tasks": [TASK | {"dependencies": ["build"]}]},
+    {"integration_order": []},
+    {"tasks": [TASK | {"command": "sh"}]},
+])
+def test_manager_policy_rejects_invalid_proposals(change):
+    with pytest.raises(ValueError):
+        manager.validate(manager.Plan.model_validate(PLAN | change), PROJECT, POLICY)
+
+
+class Reader:
+    def __init__(self):
+        self.spec = None
+        self.rename = None
+        self.check_sha = RESULT
+
+    def get(self, path):
+        if "check-runs" in path:
+            return {"total_count": 1, "check_runs": [
+                {"name": "test", "app": {"id": 4}, "head_sha": self.check_sha, "conclusion": "success"}
+            ]}
+        if "/compare/" in path:
+            return {"status": "ahead", "merge_base_commit": {"sha": SHA}}
+        if "/git/ref/" in path:
+            return {"object": {"sha": RESULT}}
+        if "/files?" in path:
+            file = {"filename": "src/module.py"}
+            if self.rename:
+                file["previous_filename"] = self.rename
+            return [file]
+        spec = self.spec
+        return {"base": {"repo": {"id": 12}, "ref": "main", "sha": SHA},
+                "head": {"repo": {"id": 12}, "ref": spec.result_branch, "sha": RESULT},
+                "body": f"Task: {spec.task_id}\nAttempt: {spec.attempt_id}\nSpec: {spec.spec_digest}",
+                "state": "open", "draft": False, "changed_files": 1, "user": {"id": 7}}
+
+
+def test_plan_review_approval_dependency_and_github_verification(tmp_path):
+    tests = TASK | {"id": "validate", "dependencies": ["build"]}
+    full = PLAN | {"tasks": [TASK, tests], "integration_order": ["build", "validate"]}
+    cli = fake_cli(tmp_path, f"plan = {full!r}\n"
+                   "assert '--sandbox' in sys.argv and '--output-schema' in sys.argv\n"
+                   "assert 'request' in sys.stdin.read()\n"
+                   "Path(sys.argv[sys.argv.index('--output-last-message') + 1]).write_text(json.dumps(plan))\n")
+    reader = Reader()
+    calls = []
+
+    class Adapter:
+        async def submit(self, spec):
+            calls.append(spec)
+            return ExternalRef("simulated", spec.attempt_id)
+
+    path = tmp_path / "relay.db"
+    with TestClient(main.create_app(path, KEY, planner=manager.CodexManager(cli),
+                                    projects={PROJECT: POLICY}, adapters={"codex": Adapter()},
+                                    github=reader)) as client:
+        assert client.get("/live").status_code == 204
+        assert client.post("/plans", json=BODY).status_code == 401
+        client.headers.update(AUTH)
+        assert client.post("/plans", json=BODY | {"project": "other/project"}).status_code == 403
+        proposal = client.post("/plans", json=BODY).raise_for_status().json()
+        assert proposal["plan"] == full
+        with dispatch.connect(path) as db:
+            assert db.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 0
+        url = f"/plans/{proposal['id']}/approve/"
+        assert client.post(url + "wrong").status_code == 409
+        with ThreadPoolExecutor(4) as pool:
+            approvals = list(pool.map(lambda _: client.post(url + proposal["digest"]).raise_for_status().json(), range(4)))
+        assert all(reply == approvals[0] for reply in approvals)
+        uid = approvals[0]["tasks"]["build"]
+        wait_for(lambda: len(calls) == 1)
+        reader.spec = calls[0]
+        route = f"/executions/{uid}/{reader.spec.attempt_id}"
+        wait_for(lambda: client.get(route).json()["status"] == "submitted")
+        reader.check_sha = SHA
+        assert client.post(route + "/verify/1").status_code == 409
+        reader.check_sha = RESULT
+        reader.rename = "outside/file"
+        assert client.post(route + "/verify/1").status_code == 409
+        assert len(calls) == 1
+        reader.rename = None
+        for _ in range(2):
+            assert client.post(route + "/verify/1").json() == {"status": "completed", "head_sha": RESULT}
+        wait_for(lambda: len(calls) == 2)
+        with dispatch.connect(path) as db:
+            assert db.execute("SELECT COUNT(*) FROM events WHERE status='completed'").fetchone()[0] == 1
+
+
+def test_codex_follow_up_lost_response_blocks_replay_and_successors(tmp_path):
+    path = tmp_path / "relay.db"
+    uid = seed(path)
+    cli = fake_cli(tmp_path,
+                   "if 'resume' in sys.argv:\n"
+                   "    Path('follow-ups').open('a').write('accepted\\n')\n"
+                   "    raise SystemExit(1)\n"
+                   f"print(json.dumps({{'type':'thread.started','thread_id':{THREAD!r}}}))\n")
+    adapter = CodexCloud(cli, {12: "env"})
+    once = str(uuid4())
+    for _ in range(2):
+        with TestClient(main.create_app(path, KEY, adapters={"codex": adapter}), headers=AUTH) as client:
+            events = [json.loads(line) for line in client.get(f"/requests/{uid}/events").text.splitlines()]
+            endpoint = f"/executions/{uid}/{events[-1]['attempt_id']}/follow-ups/"
+            assert client.post(endpoint + once, json={"prompt": "Add test"}).json() == {"status": "unknown"}
+            assert client.post(endpoint + once, json={"prompt": "Other"}).status_code == 409
+            assert client.post(endpoint + str(uuid4()), json={"prompt": "Retry?"}).status_code == 409
+            assert (tmp_path / "follow-ups").read_text() == "accepted\n"
+
+
+def test_cli_timeout_and_output_limits(tmp_path):
+    with pytest.raises(CLIError):
+        asyncio.run(fake_cli(tmp_path, "time.sleep(30)\n", timeout=0.1).run(("exec",)))
+    with pytest.raises(CLIError, match="limit"):
+        asyncio.run(fake_cli(tmp_path, "for _ in range(200): print('x' * 8192)\n").run(("exec",)))
