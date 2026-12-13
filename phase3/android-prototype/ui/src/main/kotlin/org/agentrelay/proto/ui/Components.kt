@@ -5,6 +5,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -54,6 +56,13 @@ fun Tag(text: String, bg: Color = Color(0xFFE8EAF0), fg: Color = Ink) {
         Text(text, color = fg, fontSize = 10.sp, softWrap = false, maxLines = 1,
             modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp))
     }
+}
+
+/** Tags wrap onto further lines instead of being clipped on a narrow phone. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun TagFlow(content: @Composable () -> Unit) {
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) { content() }
 }
 
 @Composable

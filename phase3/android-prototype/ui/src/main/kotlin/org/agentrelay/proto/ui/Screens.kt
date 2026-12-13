@@ -160,19 +160,21 @@ fun ConnectionsScreen() {
             Sample.connections.values.forEach { c ->
                 val provider = Sample.providers.getValue(c.provider)
                 InfoCard {
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Text(c.name, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                    Text(c.name, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                    TagFlow {
                         Tag(c.role.name.lowercase())
                         val ok = c.auth == AuthStatus.VERIFIED
                         Tag(c.auth.label, if (ok) Color(0xFFD9F2D9) else Color(0xFFFFEFC7), if (ok) Color(0xFF1E6B1E) else Color(0xFF7A5200))
                     }
                     Text("${c.identity ?: "Identity not discoverable"} · last connected ${c.lastConnected ?: "never"}", fontSize = 11.sp, color = Muted)
-                    val caps = listOf("discover_models" to "Models", "set_effort_on_start" to "Effort", "follow_up" to "Follow-up", "branch" to "Branch")
-                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        caps.forEach { (cap, _) -> SupportTag(provider.cell(cap).support) }
-                    }
-                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        caps.forEach { (_, name) -> Text(name, fontSize = 9.sp, color = Muted, modifier = Modifier.weight(1f)) }
+                    TagFlow {
+                        listOf("discover_models" to "Models", "set_effort_on_start" to "Effort", "follow_up" to "Follow-up", "branch" to "Branch")
+                            .forEach { (cap, name) ->
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                                    Text(name, fontSize = 10.sp, color = Muted)
+                                    SupportTag(provider.cell(cap).support)
+                                }
+                            }
                     }
                     if (c.auth != AuthStatus.VERIFIED) Text("Sign-in happens on the relay host or the provider's site, never here.", fontSize = 10.sp, color = Muted)
                 }
@@ -187,16 +189,14 @@ fun ProfilesScreen() {
         Section("Reusable, project-independent") {
             Sample.profiles.forEach { p ->
                 InfoCard {
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Text(p.name, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = if (p.enabled) Ink else Muted)
+                    Text(p.name, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = if (p.enabled) Ink else Muted)
+                    TagFlow {
                         if (!p.enabled) Tag("disabled", Color(0xFFE8EAF0), Muted)
                         Tag(p.role)
                     }
                     Text(p.description, fontSize = 11.sp, color = Muted)
-                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TagFlow {
                         Tag("provider ${p.provider}"); Tag("model ${p.model}"); Tag(p.permissions)
-                    }
-                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                         Tag("approval ${p.approval.replace('_', ' ')}"); Tag("max ${p.concurrency}"); Tag("${p.timeoutMinutes} min")
                     }
                     Text("Edit · Duplicate · ${if (p.enabled) "Disable" else "Enable"} · Delete", fontSize = 11.sp, color = Accent)
@@ -219,8 +219,8 @@ fun ConversationsScreen() {
             Sample.conversations.values.forEach { c ->
                 val bad = !c.state.sendable
                 InfoCard {
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Text(c.title, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = if (bad) Muted else Ink)
+                    Text(c.title, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = if (bad) Muted else Ink)
+                    TagFlow {
                         Tag(c.state.label, if (bad) Color(0xFFF8DADA) else if (c.state.name == "UNVERIFIED") Color(0xFFFFEFC7) else Color(0xFFD9F2D9),
                             if (bad) Color(0xFF8C1D1D) else Ink)
                     }
