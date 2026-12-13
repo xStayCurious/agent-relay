@@ -58,3 +58,11 @@ The issue #2 pilot must verify cross-repo read and write scope, App bot
 filtering, protected dispatch refs, trusted claims before writes, duplicate and
 dropped events, and behavior on connection lapse. The CLI subscription path
 and proposed Claude trigger each retain their independent terms and account gates.
+
+The direct auth guide remained blocked in the review environment. The pinned
+official v0.177.4 source verifies `codex login --device-auth`, permits the
+file-auth configuration on Cloud mode, and requires
+`--skip-git-repo-check` for isolated Cloud CLI working directories without a
+checkout. The Cloud environment or resume UUID still selects the remote
+target. The ARM64 asset name and SHA-256 were checked against the official
+release metadata. None of this exercises an account or clears terms.

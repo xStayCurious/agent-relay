@@ -19,5 +19,23 @@ Docker Compose built and started the relay, Tailscale Serve supplied private
 HTTPS, and the earlier Phase 2A Android APK authenticated and observed a
 Phase 1 mock task reach queued, running and completed. Orchestration routes
 require the Phase 2A server. Follow the [Pi simulation upgrade and rollback](deploy/raspberry-pi.md)
-to preserve the existing volume and Serve listener. Phase 2A operation on the
-Pi and live provider authorization remain unverified.
+to preserve the existing volume and Serve listener. The owner has verified
+Phase 2A simulation on the Pi. Live provider authorization is still pending.
+
+## Owner-confirmed Phase 2A physical deployment
+
+The owner deployed exact commit
+`a9f6405594175b95ce2b5757f7e606d759511437` to Raspberry Pi 5 using the simulation
+Compose overlay. The container built and became healthy. An Android phone
+over private Tailscale HTTPS submitted an orchestration request, approved the
+plan with the separate owner key, and displayed **Verified simulated evidence**.
+This verifies the physical simulation deployment and phone-to-relay workflow.
+Installed provider role isolation, real authentication, and live results still
+require their dedicated checks.
+
+Next is the [one-task Codex Cloud pilot](deploy/codex-first-pilot.md).
+Use the provider-free Pi preparation script while leaving the working
+simulation running. PR #6's two adapter findings remain open on its reviewed
+head; the Codex-only pilot keeps that dispatcher disabled. Phase 3's isolated
+proposal is independent of this pilot. See issue #7 for the versioned contract
+handoff.

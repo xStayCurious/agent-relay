@@ -177,7 +177,7 @@ class CodexCloud:
             f"Allowed paths: {json.dumps(spec.allowed_paths)}\n"
             f"Approved work:\n{spec.prompt}"
         )
-        await self.cli.run(("exec", "-c", 'cli_auth_credentials_store="file"', "--cloud", "--env", env, "--json", "-"),
+        await self.cli.run(("exec", "-c", 'cli_auth_credentials_store="file"', "--cloud", "--env", env, "--skip-git-repo-check", "--json", "-"),
                            prompt=prompt, on_event=on_event)
         if reference is None:
             raise CLIError("Cloud did not report a thread reference")
@@ -193,7 +193,7 @@ class CodexCloud:
             raise CLIError("Invalid Cloud follow-up")
         session = thread_id(reference.identifier)
         await self.cli.verify_account()
-        await self.cli.run(("exec", "--cloud", "--json", "-c", 'cli_auth_credentials_store="file"', "resume", session, "-"),
+        await self.cli.run(("exec", "--cloud", "--skip-git-repo-check", "--json", "-c", 'cli_auth_credentials_store="file"', "resume", session, "-"),
                            prompt=prompt, on_event=observe)
 
 

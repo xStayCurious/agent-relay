@@ -15,3 +15,8 @@ bearer-authenticated owner approval before execution. GitHub evidence verifies
 results on the pinned head and releases dependent tasks. Provider tests use a
 simulated executable. The default factory remains mock-only. See issue #4
 and its linked PR for CI and APK evidence.
+
+The owner verified the Phase 2A simulation end to end on a Raspberry Pi 5 and
+Android over private Tailscale HTTPS at `a9f6405594175b95ce2b5757f7e606d759511437`.
+This includes the separate approval key and verified simulated evidence. The
+next gate is the [Codex-only disposable-repository pilot](deploy/codex-first-pilot.md).

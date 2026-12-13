@@ -56,3 +56,17 @@ shell history.
 - Verify a result with `POST /executions/{task}/{attempt_uuid}/verify/{pr_number}`.
   Once the prerequisite PRs are merged preserving commits, authorize a
   blocked task with `POST /tasks/{task}/base/{protected_tip_sha}/{operation_uuid}`.
+
+## Physical milestone and first Codex preparation
+
+At `a9f6405594175b95ce2b5757f7e606d759511437` the owner verified the Phase 2A
+simulation on Pi 5 and Android over private Tailscale HTTPS, including the
+separate approval key and verified simulated evidence. This does not clear
+provider authorization or role isolation.
+
+The existing merge sequence remains #3, corrected #6, then #5, with owner
+approval. PR #6 is still held for the independently reproduced competing-ref
+and commit/head SHA findings at `afc524a`. A separately authorized pinned
+Codex-only pilot may proceed once its own security/provider gates pass, with
+the dispatcher disabled. [PR #8](https://github.com/xStayCurious/agent-relay/pull/8)
+is prototype-only and coordinated in [issue #7](https://github.com/xStayCurious/agent-relay/issues/7).

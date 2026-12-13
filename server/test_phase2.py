@@ -148,9 +148,9 @@ def test_codex_adapter_argv_events_resume_and_credentials(tmp_path, monkeypatch)
     assert asyncio.run(adapter.reconcile(spec, ref)).status is ReconciliationStatus.INDETERMINATE
     asyncio.run(adapter.follow_up(ref, "--env other"))
     first, second = [json.loads(line) for line in (tmp_path / "calls").read_text().splitlines()]
-    assert first[0] == ["exec", "-c", 'cli_auth_credentials_store="file"', "--cloud", "--env", "approved-env", "--json", "-"]
+    assert first[0] == ["exec", "-c", 'cli_auth_credentials_store="file"', "--cloud", "--env", "approved-env", "--skip-git-repo-check", "--json", "-"]
     assert "$(touch unwanted)" in first[1]
-    assert second == [["exec", "--cloud", "--json", "-c", 'cli_auth_credentials_store="file"',
+    assert second == [["exec", "--cloud", "--skip-git-repo-check", "--json", "-c", 'cli_auth_credentials_store="file"',
                        "resume", THREAD, "-"], "--env other"]
     assert not (tmp_path / "unwanted").exists()
     with pytest.raises(NotSubmitted, match="preflight"):

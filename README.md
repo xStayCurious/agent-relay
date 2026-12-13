@@ -35,3 +35,8 @@ tab, including separate owner approval, simulated Codex and Claude tasks and
 local evidence verification. It keeps provider access disabled. See the
 [Pi deployment](deploy/raspberry-pi.md) and the
 [Claude trigger pilot checklist](docs/claude-trigger.md).
+
+The owner verified the simulation on Pi 5 and Android over private Tailscale
+HTTPS at `a9f6405`. For the next qualification, follow the
+[first Codex Cloud pilot](deploy/codex-first-pilot.md). Phase 3 and the Claude
+dispatcher are separate from this Codex-only pilot.

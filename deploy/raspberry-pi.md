@@ -2,8 +2,8 @@
 
 The owner verified Phase 1 on a Pi 5 with Ubuntu 24.04 ARM64, Docker Compose,
 private Tailscale Serve HTTPS, and an earlier Android APK that observed a mock
-task complete. Phase 2A Compose has a separate simulated deployment. The Pi
-upgrade, installed roles, and live providers require their own verification.
+task complete. owner also verified Phase 2A simulation on the Pi. Installed roles and live
+providers require their own verification.
 
 ## 1. Back up Phase 1
 
@@ -251,3 +251,12 @@ atomic token rotation so each sees the new file. Before an owner-approved pilot,
 use only the simulation or role-check command above.
 
 See the [review dispositions and merge sequence](phase-2a-review.md).
+
+## Owner-confirmed simulation
+
+The owner completed the simulation steps at
+`a9f6405594175b95ce2b5757f7e606d759511437` on Raspberry Pi 5. Compose built and
+reported healthy. An Android phone over private Tailscale HTTPS submitted a
+request, approved with the separate owner key, and reached **Verified
+simulated evidence**. Keep this working deployment in service while preparing
+the roles with the [first Codex Cloud pilot runbook](codex-first-pilot.md).
