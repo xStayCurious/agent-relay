@@ -10,6 +10,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -39,6 +40,7 @@ private fun Chat() {
     var project by rememberSaveable { mutableStateOf("") }
     var prompt by rememberSaveable { mutableStateOf("") }
     var mock by rememberSaveable { mutableStateOf(false) }
+    var direct by rememberSaveable { mutableStateOf(true) }
     var activePlanId by rememberSaveable { mutableStateOf("") }
     var planRequestKey by rememberSaveable { mutableStateOf("") }
     var planState by remember { mutableStateOf<JSONObject?>(null) }
@@ -46,6 +48,7 @@ private fun Chat() {
     var failure by remember { mutableStateOf(if (saved.isFailure) "Saved credentials unavailable. Re-enter connection." else "") }
     var busy by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
+    val directState = rememberSaveableStateHolder()
     var mockId by rememberSaveable(host.lowercase(), project.lowercase(), prompt.trim()) {
         mutableStateOf(java.util.UUID.randomUUID().toString())
     }
@@ -66,7 +69,7 @@ private fun Chat() {
     val ownerReady = ownerKey.matches(Regex("[a-f0-9]{64}")) && ownerKey != token
 
     suspend fun loadPlan() {
-        if (!connected || activePlanId.isBlank() || mock) return
+        if (!connected || activePlanId.isBlank() || mock || direct) return
         val id = activePlanId
         try {
             val result = get(URI("https://$host/plans/$id"), token)
@@ -77,8 +80,8 @@ private fun Chat() {
             }
         }
     }
-    LaunchedEffect(host, mock, activePlanId) {
-        if (connected && !mock && activePlanId.isNotBlank()) {
+    LaunchedEffect(host, mock, direct, activePlanId) {
+        if (connected && !mock && !direct && activePlanId.isNotBlank()) {
             while (true) {
                 loadPlan()
                 delay(3000)
@@ -90,8 +93,10 @@ private fun Chat() {
         .padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text("AgentRelay", style = MaterialTheme.typography.headlineSmall)
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            FilterChip(selected = !mock, onClick = { mock = false }, label = { Text("Orchestration") })
-            FilterChip(selected = mock, onClick = { mock = true }, label = { Text("Mock") })
+            FilterChip(selected = direct, onClick = { direct = true; mock = false }, label = { Text("Direct") })
+            FilterChip(selected = !mock && !direct, onClick = { direct = false; mock = false },
+                label = { Text("Orchestration") })
+            FilterChip(selected = mock, onClick = { direct = false; mock = true }, label = { Text("Mock") })
         }
         OutlinedTextField(host, { host = it; activePlanId = ""; planState = null }, enabled = !busy, singleLine = true,
             label = { Text("Relay hostname (.ts.net)") })
@@ -108,6 +113,12 @@ private fun Chat() {
                 runCatching { store.clear() }
                 host = ""; token = ""; ownerKey = ""; activePlanId = ""; planState = null
             }) { Text("Forget connection") }
+        }
+        if (direct) {
+            directState.SaveableStateProvider("direct:$host") {
+                DirectPanel(host, token, ownerKey, connected && ownerReady)
+            }
+            return@Column
         }
         OutlinedTextField(project, { project = it }, enabled = !busy, singleLine = true,
             label = { Text("Owner/repository") })
@@ -262,7 +273,9 @@ private suspend fun get(uri: URI, key: String): JSONObject = request(uri, key, n
 private suspend fun post(uri: URI, key: String, body: String, owner: String? = null): JSONObject =
     request(uri, key, body, owner)
 
-private suspend fun request(uri: URI, key: String, body: String?, owner: String?): JSONObject =
+internal class RelayHttpError(val status: Int, message: String) : IOException(message)
+
+internal suspend fun request(uri: URI, key: String, body: String?, owner: String?): JSONObject =
     withContext(Dispatchers.IO) {
         var result: JSONObject? = null
         exchange(uri, key, body, owner) { result = JSONObject(it) }
@@ -320,7 +333,7 @@ private suspend fun exchange(uri: URI, key: String, body: String?, owner: String
                 if (size > 0) runCatching { JSONObject(String(buffer, 0, size)).optString("detail") }.getOrNull()
                 else null
             }
-            throw IOException(detail?.takeIf { it.isNotBlank() } ?: "Relay returned HTTP $status.")
+            throw RelayHttpError(status, detail?.takeIf { it.isNotBlank() } ?: "Relay returned HTTP $status.")
         }
         connection.inputStream.bufferedReader().use { reader ->
             while (true) consume(reader.readLine() ?: break)

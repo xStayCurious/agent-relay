@@ -1,0 +1,32 @@
+services:
+  relay:
+    environment:
+      RELAY_MODE: direct
+      RELAY_KEY: ""
+      RELAY_KEY_FILE: /run/secrets/relay-key
+      RELAY_OWNER_KEY_FILE: /run/secrets/owner-key
+      RELAY_ENABLE_LIVE: ${AGENTRELAY_ENABLE_LIVE:?set owner-approved to enable the direct profile}
+      RELAY_DIRECT_PROFILES_FILE: /run/agentrelay/direct.json
+    secrets:
+      - source: relay_key
+        target: relay-key
+      - source: owner_key
+        target: owner-key
+    volumes:
+      - type: bind
+        source: ${AGENTRELAY_DIRECT_PROFILES_FILE:?set the protected direct-profile JSON path}
+        target: /run/agentrelay/direct.json
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /run/agentrelay-codex.sock
+        target: /run/agentrelay-codex.sock
+        read_only: true
+        bind:
+          create_host_path: false
+secrets:
+  relay_key:
+    file: ${AGENTRELAY_RELAY_KEY_FILE:?set the relay key file path}
+  owner_key:
+    file: ${AGENTRELAY_OWNER_KEY_FILE:?set the distinct owner key file path}

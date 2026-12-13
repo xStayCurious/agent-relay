@@ -1,0 +1,95 @@
+# Direct Cloud on the Pi
+
+Use the Android **Direct** tab. The Codex profile starts in one owner-selected
+saved Cloud environment and shows replies. You can continue its threads or
+add an existing Cloud UUID to the profile. The Claude profile queues
+messages into existing sessions and opens the official Claude session for
+replies. Start a Claude session on Claude's site first. The CLI does not
+return the reply or create a fresh non-interactive session in this mode.
+
+## Set up once
+
+1. Use rootful Docker without UID remapping for the role sockets. Keep Tailscale Serve on the existing private hostname and retain the relay
+   and owner keys. Check out the reviewed direct branch revision and run
+   `sudo bash deploy/install-roles.sh` on the Pi. This installs isolated users
+   and role services with activation off.
+2. For Codex, use the pinned ARM64 CLI installation and official device sign-in
+   in [the Codex setup](codex-first-pilot.md#2-install-and-sign-in-with-the-official-cli).
+   Only sign in as `agentrelay-codex` for Direct. A planner login, GitHub reader
+   token and Phase 3 setup are unnecessary. In Codex Cloud, choose a saved
+   environment limited to a disposable or explicitly authorized repository.
+3. For Claude, confirm your account and intended private use are authorized
+   under [Anthropic's credential rules](https://code.claude.com/docs/en/legal-and-compliance#authentication-and-credential-use).
+   Use the [official native CLI](https://code.claude.com/docs/en/setup) and
+   `claude auth login` as `agentrelay-claude`, with its own HOME
+   `/var/lib/agentrelay-claude`. Install the verified executable as
+   `/opt/agentrelay/bin/claude`, root-owned and mode 0755. Use your own
+   claude.ai login in the unmodified CLI. Leave Claude off if the intended use
+   is not authorized. No login codes, tokens, or API keys go into the relay
+   or app. Verify `claude auth status` locally as that role.
+4. In each intended Cloud environment or existing conversation, check the
+   repository and collaborators. Protect the default branch with provider/GitHub
+   rules. Grant only the access needed for that conversation.
+
+## Enable the selected roles
+
+Run only for profiles you want enabled. Set `roles=(codex)` for Codex first
+or `roles=(codex claude)` after both provider logins are ready.
+
+```bash
+roles=(codex)
+for role in "${roles[@]}"; do
+  sudo python3 - "$role" <<'PY' || exit 1
+import hashlib, json, sys
+from pathlib import Path
+role = sys.argv[1]
+binary = Path("/opt/agentrelay/bin") / role
+with binary.open("rb") as source:
+    digest = hashlib.file_digest(source, "sha256").hexdigest()
+config = Path("/etc/agentrelay") / (role + ".json")
+data = json.loads(config.read_text())
+data.update(binary=str(binary), binary_sha256=digest, enable_live=True, enable_direct=True)
+config.write_text(json.dumps(data, indent=2) + "\n")
+PY
+  sudo systemctl enable --now "agentrelay-role@$role.socket" || exit 1
+  sudo systemctl restart "agentrelay-role@$role.service" || exit 1
+done
+```
+
+Create `/etc/agentrelay/direct.json` with `sudoedit`. Example for both
+providers. Remove the Claude entry until its role and session are ready.
+Models are optional owner choices for **new Codex threads**. Continuing a
+thread uses its existing model and environment. Cloud effort overrides are
+not supported by this CLI path.
+
+```json
+{
+  "codex-dev": {"name":"Codex development","provider":"codex","environment":"REPLACE_WITH_SAVED_ID","models":[],"sessions":[]},
+  "claude-dev": {"name":"Claude development","provider":"claude","sessions":["REPLACE_WITH_SESSION_ID_OR_URL"]}
+}
+```
+
+```bash
+sudo chown root:10001 /etc/agentrelay/direct.json
+sudo chmod 0440 /etc/agentrelay/direct.json
+read -rp 'Existing Compose project name: ' relay_project
+export AGENTRELAY_RELAY_KEY_FILE=/etc/agentrelay/relay.key
+export AGENTRELAY_OWNER_KEY_FILE=/etc/agentrelay/owner.key
+export AGENTRELAY_DIRECT_PROFILES_FILE=/etc/agentrelay/direct.json
+export AGENTRELAY_ENABLE_LIVE=owner-approved
+overlays=(-f compose.yaml -f compose.direct.yaml)
+# Once Claude is configured: overlays+=(-f compose.direct.claude.yaml)
+docker compose -p "$relay_project" "${overlays[@]}" up -d --build --wait relay
+curl -f -o /dev/null http://127.0.0.1:8765/live
+```
+
+In Android, select a Direct profile and **Check account**. Send a short owner
+message to Codex with the thread field blank. Continue using the returned
+thread ID. For Claude, choose the approved existing session and send a
+message. A queued acknowledgement is expected. Open **Read reply in Claude**
+for the provider's conversation. If delivery is uncertain, check that existing
+conversation before sending new instructions.
+
+To restore simulation, restart the same Compose project with
+`-f compose.yaml -f compose.simulation.yaml` and its original simulation
+registry. That profile does not mount direct sockets or send messages.

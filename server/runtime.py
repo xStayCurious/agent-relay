@@ -9,11 +9,12 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from direct import Direct, load_profiles
 from dispatch_contract import is_sha, safe_approved_text, safe_path, valid_branch
 from github_evidence import GitHubReader, is_installation_token
 from manager import ProjectPolicy
 from projects import canonical_project
-from role_ipc import ClaudeClient, CodexClient, PlannerClient, exchange
+from role_ipc import ClaudeClient, CodexClient, DirectClient, PlannerClient, exchange
 from simulation import Simulation, SimulatedAdapter, SimulatedPlanner
 
 
@@ -87,11 +88,12 @@ def load_registry(filename):
     return policies
 
 
-def role_wiring(required_roles):
+def role_wiring(required_roles, roles=None):
     relay_uid = os.getuid()
     if relay_uid != 10001:
         raise ValueError("Role mode requires relay UID 10001")
-    roles = {"manager": 10002, "codex": 10003, "dispatch": 10004}
+    if roles is None:
+        roles = {"manager": 10002, "codex": 10003, "dispatch": 10004}
     paths = {}
     for role in roles:
         path = Path("/run") / f"agentrelay-{role}.sock"
@@ -117,13 +119,13 @@ def role_wiring(required_roles):
 def options(env=None):
     env = os.environ if env is None else env
     mode = env.get("RELAY_MODE", "mock")
-    if mode not in {"mock", "simulation", "role-check", "pilot"}:
+    if mode not in {"mock", "simulation", "role-check", "pilot", "direct"}:
         raise ValueError("Unknown relay mode")
     if env.get("RELAY_ENABLE_LIVE") and (
-        mode != "pilot" or env["RELAY_ENABLE_LIVE"] != "owner-approved"
+        mode not in {"pilot", "direct"} or env["RELAY_ENABLE_LIVE"] != "owner-approved"
     ):
         raise ValueError("Invalid live execution gate")
-    if mode == "pilot" and env.get("RELAY_ENABLE_LIVE") != "owner-approved":
+    if mode in {"pilot", "direct"} and env.get("RELAY_ENABLE_LIVE") != "owner-approved":
         raise ValueError("Live execution requires explicit owner activation")
     key = credential(env, "RELAY_KEY", required=True, file_only=mode != "mock")
     owner = credential(env, "RELAY_OWNER_KEY", required=mode != "mock", file_only=mode != "mock")
@@ -134,6 +136,15 @@ def options(env=None):
     kwargs = {"owner_key": owner, "runtime_mode": mode}
     if mode == "mock":
         return env.get("RELAY_DB", "relay.db"), key, kwargs
+    if mode == "direct":
+        path = env.get("RELAY_DB", "relay.db")
+        profiles = load_profiles(env["RELAY_DIRECT_PROFILES_FILE"])
+        providers = {p.provider for p in profiles.values()}
+        uids = {"codex": 10003, "claude": 10005}
+        paths, probes = role_wiring(providers, {provider: uids[provider] for provider in providers})
+        kwargs.update(direct=Direct(path, profiles, {name: DirectClient(sock) for name, sock in paths.items()}),
+                      probes=probes)
+        return path, key, kwargs
     policies = load_registry(env["RELAY_PROJECTS_FILE"])
     kwargs["projects"] = policies
     if mode == "simulation":
