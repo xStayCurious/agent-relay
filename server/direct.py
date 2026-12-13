@@ -49,7 +49,10 @@ class Profile(BaseModel):
 
 def load_profiles(path):
     with open(path, "rb") as source:
-        values = json.loads(source.read(64 * 1024 + 1))
+        data = source.read(64 * 1024 + 1)
+    if len(data) > 64 * 1024:
+        raise ValueError("Direct profile file exceeds the size limit")
+    values = json.loads(data)
     if not isinstance(values, dict) or not 1 <= len(values) <= 25:
         raise ValueError("Direct requires owner-configured profiles")
     profiles = {}

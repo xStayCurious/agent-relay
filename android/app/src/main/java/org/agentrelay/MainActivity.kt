@@ -10,6 +10,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -47,6 +48,7 @@ private fun Chat() {
     var failure by remember { mutableStateOf(if (saved.isFailure) "Saved credentials unavailable. Re-enter connection." else "") }
     var busy by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
+    val directState = rememberSaveableStateHolder()
     var mockId by rememberSaveable(host.lowercase(), project.lowercase(), prompt.trim()) {
         mutableStateOf(java.util.UUID.randomUUID().toString())
     }
@@ -113,7 +115,9 @@ private fun Chat() {
             }) { Text("Forget connection") }
         }
         if (direct) {
-            key(host) { DirectPanel(host, token, ownerKey, connected && ownerReady) }
+            directState.SaveableStateProvider("direct:$host") {
+                DirectPanel(host, token, ownerKey, connected && ownerReady)
+            }
             return@Column
         }
         OutlinedTextField(project, { project = it }, enabled = !busy, singleLine = true,
@@ -269,6 +273,8 @@ private suspend fun get(uri: URI, key: String): JSONObject = request(uri, key, n
 private suspend fun post(uri: URI, key: String, body: String, owner: String? = null): JSONObject =
     request(uri, key, body, owner)
 
+internal class RelayHttpError(val status: Int, message: String) : IOException(message)
+
 internal suspend fun request(uri: URI, key: String, body: String?, owner: String?): JSONObject =
     withContext(Dispatchers.IO) {
         var result: JSONObject? = null
@@ -327,7 +333,7 @@ private suspend fun exchange(uri: URI, key: String, body: String?, owner: String
                 if (size > 0) runCatching { JSONObject(String(buffer, 0, size)).optString("detail") }.getOrNull()
                 else null
             }
-            throw IOException(detail?.takeIf { it.isNotBlank() } ?: "Relay returned HTTP $status.")
+            throw RelayHttpError(status, detail?.takeIf { it.isNotBlank() } ?: "Relay returned HTTP $status.")
         }
         connection.inputStream.bufferedReader().use { reader ->
             while (true) consume(reader.readLine() ?: break)

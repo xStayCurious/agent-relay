@@ -9,7 +9,7 @@ return the reply or create a fresh non-interactive session in this mode.
 
 ## Set up once
 
-1. Keep Tailscale Serve on the existing private hostname and retain the relay
+1. Use rootful Docker without UID remapping for the role sockets. Keep Tailscale Serve on the existing private hostname and retain the relay
    and owner keys. Check out the reviewed direct branch revision and run
    `sudo bash deploy/install-roles.sh` on the Pi. This installs isolated users
    and role services with activation off.

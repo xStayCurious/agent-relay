@@ -61,7 +61,18 @@ internal fun DirectPanel(host: String, token: String, owner: String, ready: Bool
         error = ""
         scope.launch {
             try {
-                receipt = call("messages", body).toString()
+                val accepted = try {
+                    call("messages", body)
+                } catch (failure: RelayHttpError) {
+                    if (failure.status in setOf(401, 403, 404, 422)) {
+                        pendingId = ""
+                        sentBody = ""
+                        error = failure.message ?: "Relay rejected message"
+                        return@launch
+                    }
+                    throw failure
+                }
+                receipt = accepted.toString()
                 watch(id)
             } catch (failure: IOException) {
                 error = (failure.message ?: "Connection interrupted") + " · Check or resend the same request."
