@@ -34,7 +34,9 @@ numeric repository ID, base ref and commit, result ref, provider assignment,
 approved prompt, allowed paths, prerequisite task UUIDs, acceptance criteria,
 and testing requirements. UTF-8-safe ASCII JSON uses sorted keys, compact
 separators, escaped Unicode and no trailing newline. Arrays preserve their
-approved order. `spec_digest` is the lowercase SHA-256 of these exact bytes.
+approved order. Approved free text permits newlines and tabs. Unicode control,
+format (including bidirectional controls), and surrogate characters are rejected.
+`spec_digest` is the lowercase SHA-256 of these exact bytes.
 Attempt UUID, digest and publication commit are transport metadata and excluded.
 
 The relay validates the digest before any external call. The dispatcher App

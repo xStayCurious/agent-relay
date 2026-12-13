@@ -47,3 +47,18 @@ def test_reconciliation_cannot_smuggle_a_reference_into_absence():
         Reconciliation(ReconciliationStatus.NOT_OBSERVED, ExternalRef("github_dispatch_pr", "12:5"))
     with pytest.raises(ValueError):
         Reconciliation(ReconciliationStatus.FOUND, ExternalRef("github_dispatch_pr", "some URL"))
+
+
+@pytest.mark.parametrize("char", ["\x00", "\r", "\x1f", "\x7f", "\x85", "\u061c", "\u202e",
+                                  "\u2067", "\ufeff", "\ud800"])
+@pytest.mark.parametrize("field", ["prompt", "acceptance_criteria", "testing"])
+def test_unsafe_approved_text_fails_even_with_matching_digest(char, field):
+    value = f"Before{char}after"
+    altered = replace(VECTOR, **{field: value if field == "prompt" else (value,)})
+    with pytest.raises(ValueError):
+        validate_spec(replace(altered, spec_digest=spec_digest(altered)), published=True)
+
+
+def test_approved_text_preserves_tabs_newlines_and_international_text():
+    spec = replace(VECTOR, prompt="سلام\n\tCafé", testing=("Line one\nLine two",))
+    validate_spec(replace(spec, spec_digest=spec_digest(spec)), published=True)
