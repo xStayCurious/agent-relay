@@ -79,20 +79,62 @@ class CodexClient:
         await exchange(self.path, {"method": "follow_up", "reference": asdict(reference), "prompt": prompt})
 
 
+class ClaudeClient:
+    """The relay never receives the dispatcher's GitHub installation tokens."""
+
+    def __init__(self, socket_path):
+        self.path = socket_path
+
+    async def publish(self, spec):
+        return await exchange(self.path, {"method": "publish", "spec": asdict(spec)})
+
+    async def submit(self, spec):
+        result = await exchange(self.path, {"method": "submit", "spec": asdict(spec)})
+        return ExternalRef(**result)
+
+    async def reconcile(self, spec, reference):
+        result = await exchange(self.path, {"method": "reconcile", "spec": asdict(spec),
+                                            "reference": asdict(reference) if reference else None})
+        return Reconciliation(ReconciliationStatus(result["status"]),
+                              ExternalRef(**result["reference"]) if result["reference"] else None)
+
+
+def make_dispatcher(config):
+    from claude_trigger import ClaudeTriggerAdapter, ClaudeTriggerConfig
+    from github_dispatch import ScopedGitHub, SpecPublisher
+
+    credentials = Path(os.environ["CREDENTIALS_DIRECTORY"])
+    dispatch_token = (credentials / "dispatch-token").read_text().strip()
+    target_token = (credentials / "target-read-token").read_text().strip()
+    repositories = {int(repo): name for repo, name in config["repositories"].items()}
+    dispatch_id = config["dispatch_repository_id"]
+    trigger = ClaudeTriggerConfig(dispatch_id, config["app_user_id"],
+                                  frozenset(repositories) - {dispatch_id},
+                                  dispatch_base_branch=config["dispatch_base_branch"])
+    github = ScopedGitHub(dispatch_id, repositories, dispatch_token, target_token, enabled=True)
+    return SpecPublisher(github, dispatch_id, trigger.dispatch_base_branch), ClaudeTriggerAdapter(trigger, github)
+
+
 def service(role, config):
-    relay_uid = config["relay_uid"]
-    cli = CodexCLI(Path(config["binary"]), Path(config["home"]), Path(config["cwd"]),
-                   enabled=config.get("enable_live") is True, role_uid=config["role_uid"],
-                   relay_uid=relay_uid, binary_sha256=config["binary_sha256"])
-    planner = CodexManager(cli)
-    cloud = CodexCloud(cli, {int(repo): env for repo, env in config.get("environments", {}).items()})
+    relay_uid, role_uid = config["relay_uid"], config["role_uid"]
+    enabled = config.get("enable_live") is True
+    if role == "dispatch":
+        if enabled and (role_uid in (None, 0, relay_uid) or relay_uid in (None, 0) or os.geteuid() != role_uid):
+            raise RuntimeError("GitHub dispatcher must run under its isolated role")
+        publisher, claude = make_dispatcher(config) if enabled else (None, None)
+    else:
+        cli = CodexCLI(Path(config["binary"]), Path(config["home"]), Path(config["cwd"]),
+                       enabled=enabled, role_uid=role_uid, relay_uid=relay_uid,
+                       binary_sha256=config["binary_sha256"])
+        planner = CodexManager(cli)
+        cloud = CodexCloud(cli, {int(repo): env for repo, env in config.get("environments", {}).items()})
     lock = asyncio.Lock()
 
     async def handle(reader, writer):
         client = writer.get_extra_info("socket")
         _, uid, _ = struct.unpack("3i", client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
         try:
-            if uid != relay_uid or lock.locked() or not cli.enabled:
+            if uid != relay_uid or lock.locked() or not enabled:
                 raise NotSubmitted("Role is unavailable")
             async with lock, asyncio.timeout(240):
                 async with asyncio.timeout(5):
@@ -109,6 +151,18 @@ def service(role, config):
                     reference = await cloud.submit_observed(
                         spec, remember=lambda ref: writer.write(frame({"reference": asdict(ref)})))
                     value = asdict(reference)
+                elif role == "dispatch" and method in {"publish", "submit", "reconcile"}:
+                    raw = data["spec"]
+                    spec = decode_spec(json.dumps(raw), raw["attempt_id"])
+                    if method == "publish":
+                        value = await publisher.publish(spec)
+                    elif method == "submit":
+                        value = asdict(await claude.submit(spec))
+                    else:
+                        reference = ExternalRef(**data["reference"]) if data.get("reference") else None
+                        if reference is not None:
+                            validate_reference(reference)
+                        value = asdict(await claude.reconcile(spec, reference))
                 elif role == "codex" and method == "follow_up":
                     reference = ExternalRef(**data["reference"])
                     validate_reference(reference)
@@ -144,6 +198,6 @@ if __name__ == "__main__":
     role = sys.argv[1]
     config_path = Path(sys.argv[2])
     metadata = config_path.stat()
-    if role not in {"manager", "codex"} or metadata.st_uid != 0 or metadata.st_mode & 0o022:
+    if role not in {"manager", "codex", "dispatch"} or metadata.st_uid != 0 or metadata.st_mode & 0o022:
         raise RuntimeError("Role configuration must be root-controlled")
     asyncio.run(serve(role, json.loads(config_path.read_text())))

@@ -65,14 +65,20 @@ units in `deploy/systemd` are for a separately reviewed provider pilot. Do not
 install or start these units during the mock upgrade.
 
 - Reserve a Linux user and group each for `agentrelay`, `agentrelay-manager`
-  and `agentrelay-codex`. Give each role its own private state and working
+  `agentrelay-codex` and `agentrelay-dispatch`. Give each role its own private state and working
   directory. Use a root-owned application tree and pinned release binaries.
-- Role config lives in `/etc/agentrelay/{manager,codex}.json` and is root-owned.
+- Role config lives in `/etc/agentrelay/{manager,codex,dispatch}.json` and is root-owned.
   Configure `role_uid`, `relay_uid`, `binary`, `binary_sha256`, `home`,
   `cwd` and `enable_live: false`. Manager `projects` holds the allowlisted
   context for each project. Codex `environments` maps numeric repository IDs
   to saved environments. The relay can use `PlannerClient` and `CodexClient`
   from `server/role_ipc.py` after running under the designated relay UID.
+  Use `ClaudeClient` for both the publisher and Claude adapter. Its dispatcher
+  service reads a protected dispatch-repository ID and branch, App bot ID,
+  and a map of numeric repository IDs to names. Supply `dispatch-token` and
+  `target-read-token` through a root-owned systemd drop-in with
+  `LoadCredential=` only on the dispatch service. Use scoped, short-lived
+  installation tokens and rotate the service before expiry during qualification.
 - For a later approved pilot, perform official interactive sign-in under each
   role and verify local ChatGPT file-mode auth. Keep login, relay database,
   GitHub credentials, owner capability and Docker access in separate privilege
