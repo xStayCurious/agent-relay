@@ -49,8 +49,18 @@ class ScopedGitHub:
         except HTTPError as exc:
             if exc.code == 404 and missing and method == "GET":
                 return None
-            # A validation failure on create may signal an existing PR.
-            raise GitHubRejected(exc.code, already_exists=exc.code in {409, 422}) from None
+            competing = exc.code == 409
+            if exc.code == 422:
+                try:
+                    error = json.loads(exc.read(16 * 1024))
+                    details = error["errors"]
+                    competing = not details or any(
+                        item.get("code") not in {"missing", "missing_field", "invalid"}
+                        or "already exist" in item.get("message", "").lower() for item in details
+                    )
+                except (ValueError, TypeError, KeyError, AttributeError, OSError):
+                    competing = True
+            raise GitHubRejected(exc.code, already_exists=competing) from None
         except (OSError, ValueError):
             raise GitHubUnavailable("GitHub transport or response failure") from None
 
@@ -102,7 +112,16 @@ class ScopedGitHub:
         pointers = [file["filename"] for file in files if file["filename"].startswith("agentrelay/dispatch/")]
         pointer = await self.get_file(repo_id, pointers[0], head["sha"]) if len(pointers) == 1 else None
         final = await self.request(repo_id, "GET", prefix)
-        if final != data or len(files) != data["changed_files"] or len(commits) != data["commits"]:
+        def identity(pr):
+            return (
+                pr["number"], pr["state"], pr["draft"], pr["merged"], pr["user"]["id"],
+                tuple(((pr[key]["repo"] or {}).get("id"), pr[key]["ref"], pr[key]["sha"])
+                      for key in ("base", "head")),
+                pr["body"], pr["changed_files"], pr["commits"],
+            )
+
+        if (identity(final) != identity(data) or len(files) != data["changed_files"]
+                or len(commits) != data["commits"] or not commits or commits[-1]["sha"] != head["sha"]):
             raise GitHubUnavailable("Could not obtain a stable PR snapshot")
         return PullSnapshot(number, data["state"], data["draft"], data["merged"], data["user"]["id"],
                             data["base"]["repo"]["id"], data["base"]["ref"],

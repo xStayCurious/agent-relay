@@ -208,6 +208,9 @@ private fun Chat() {
 private fun PlanView(view: JSONObject) {
     val context = LocalContext.current
     val plan = view.getJSONObject("plan")
+    val simulated = view.optBoolean("simulated")
+    if (simulated) Text("Simulation · no provider jobs or GitHub changes",
+        color = MaterialTheme.colorScheme.primary)
     Text(plan.getString("objective"), style = MaterialTheme.typography.titleLarge)
     Text(plan.getString("project"))
     Text("Plan status · ${view.getString("state")}")
@@ -236,7 +239,10 @@ private fun PlanView(view: JSONObject) {
         }
         val pr = state?.optInt("pr") ?: 0
         val project = plan.getString("project")
-        if (pr > 0 && validProject(project)) {
+        if (simulated && state != null && !state.isNull("head_sha")) {
+            Text("Verified simulated evidence · ${state.getString("head_sha").take(12)}")
+        }
+        if (!simulated && pr > 0 && validProject(project)) {
             TextButton(onClick = {
                 val link = "https://github.com/$project/pull/$pr"
                 runCatching {

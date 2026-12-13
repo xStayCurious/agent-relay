@@ -106,7 +106,7 @@ class Claim:
     prerequisites: tuple
 
 
-def claim_work(path, owner, providers=(), *, revisions=None, now=None):
+def claim_work(path, owner, providers=(), *, revisions=None, now=None, runtime_mode="mock"):
     now = time.time() if now is None else now
     owner = f"{owner}:{uuid4()}"
     revisions = {} if revisions is None else revisions
@@ -121,7 +121,7 @@ def claim_work(path, owner, providers=(), *, revisions=None, now=None):
             LEFT JOIN execution_attempts a ON a.task_id=t.id AND a.ordinal=t.attempt
             WHERE t.status IN ('queued','running') AND a.owner IS NULL
             AND (p.provider IS NULL OR (
-                p.provider IN (SELECT value FROM json_each(?)) AND plan.approved=1
+                p.provider IN (SELECT value FROM json_each(?)) AND plan.approved=1 AND plan.runtime_mode=?
                 AND EXISTS (SELECT 1 FROM json_each(?) WHERE key=plan.project AND value=plan.policy_revision)
             ))
             AND NOT EXISTS (
@@ -129,7 +129,7 @@ def claim_work(path, owner, providers=(), *, revisions=None, now=None):
                 WHERE d.task_id=t.id AND earlier.status<>'completed'
             )
             ORDER BY r.rowid LIMIT 1
-        """, (json.dumps(providers), json.dumps(revisions))).fetchone()
+        """, (json.dumps(providers), runtime_mode, json.dumps(revisions))).fetchone()
         if row is None:
             return None
         uid, project, prompt, ordinal, status, provider, spec, attempt_id = row

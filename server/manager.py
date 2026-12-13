@@ -9,14 +9,21 @@ from tempfile import TemporaryDirectory
 from typing import Annotated, Literal
 from uuid import UUID, uuid5
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, StringConstraints
 
 from dispatch import transition
-from dispatch_contract import DispatchSpec, safe_path, spec_digest, validate_spec
+from dispatch_contract import DispatchSpec, safe_approved_text, safe_path, spec_digest, validate_spec
 from projects import canonical_project
 
 Identifier = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9-]{0,31}$")]
-Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)]
+def approved_text(value):
+    if not safe_approved_text(value):
+        raise ValueError("Text contains unsafe characters")
+    return value
+
+
+Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000),
+                 BeforeValidator(approved_text)]
 Checks = Annotated[list[Text], Field(min_length=1, max_length=12)]
 
 
@@ -139,15 +146,18 @@ def install(db):
             digest TEXT NOT NULL, policy_revision TEXT NOT NULL, approved INTEGER NOT NULL DEFAULT 0
         )
     """)
-    if "request_digest" not in {row[1] for row in db.execute("PRAGMA table_info(plans)")}:
+    columns = {row[1] for row in db.execute("PRAGMA table_info(plans)")}
+    if "request_digest" not in columns:
         db.execute("ALTER TABLE plans ADD COLUMN request_digest TEXT")
+    if "runtime_mode" not in columns:
+        db.execute("ALTER TABLE plans ADD COLUMN runtime_mode TEXT NOT NULL DEFAULT 'mock'")
 
 
-def save_plan(db, plan_id, project, plan, policy, request_digest=None):
+def save_plan(db, plan_id, project, plan, policy, request_digest=None, runtime_mode="mock"):
     body = canonical(plan.model_dump())
     fingerprint = digest(body)
-    db.execute("INSERT INTO plans VALUES (?,?,?,?,?,0,?)",
-               (plan_id, project, body, fingerprint, policy_revision(policy), request_digest))
+    db.execute("INSERT INTO plans VALUES (?,?,?,?,?,0,?,?)",
+               (plan_id, project, body, fingerprint, policy_revision(policy), request_digest, runtime_mode))
     return fingerprint
 
 

@@ -2,7 +2,7 @@
 
 import json
 import re
-from urllib.parse import quote
+from urllib.parse import quote, unquote, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from manager import safe_path, within
@@ -18,11 +18,19 @@ class NoRedirect(HTTPRedirectHandler):
 
 
 class GitHubReader:
-    def __init__(self, token):
+    def __init__(self, token, projects):
         self.token = token
+        self.projects = frozenset(projects)
         self.opener = build_opener(NoRedirect())
 
     def get(self, path):
+        parsed = urlsplit(path)
+        components = unquote(parsed.path).split("/")
+        if (parsed.scheme or parsed.netloc or parsed.fragment or len(components) < 3
+                or components[0] != "repos" or "/".join(components[1:3]) not in self.projects
+                or any(part in {".", ".."} for part in components)
+                or any(char in path for char in ("\r", "\n", "\\"))):
+            raise EvidenceError("Evidence path is outside the configured repositories")
         request = Request("https://api.github.com/" + path, headers={
             "Authorization": f"Bearer {self.token}",
             "Accept": "application/vnd.github+json",

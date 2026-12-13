@@ -70,14 +70,15 @@ def initialize(path):
                 db.execute(f"ALTER TABLE {table} ADD COLUMN attempt INTEGER NOT NULL DEFAULT 1")
 
 
-def pick_work(path, owner, providers, revisions):
-    return dispatch.claim_work(path, owner, providers, revisions=revisions)
+def pick_work(path, owner, providers, revisions, runtime_mode):
+    return dispatch.claim_work(path, owner, providers, revisions=revisions, runtime_mode=runtime_mode)
 
 finish_work = dispatch.finish
 
 
 def create_app(path: str, key: str, provider: Provider = Mock(), *,
-               planner=None, projects=None, adapters=None, github=None, owner_key=None, publisher=None):
+               planner=None, projects=None, adapters=None, github=None, owner_key=None, publisher=None,
+               runtime_mode="mock", simulator=None, probes=None):
     registry = dict(projects or {})
     adapters = dict(adapters or {})
     revisions = {project: manager.policy_revision(policy) for project, policy in registry.items()}
@@ -107,7 +108,9 @@ def create_app(path: str, key: str, provider: Provider = Mock(), *,
                     # just because writing its final state failed.
                     finish_work(path, *pending)
                     pending = None
-                row = pick_work(path, owner, tuple(adapters), revisions)
+                if simulator is not None:
+                    simulator.advance(path)
+                row = pick_work(path, owner, tuple(adapters), revisions, runtime_mode)
             except sqlite3.Error as exc:
                 if not app.state.worker_db_error:
                     LOG.error("Worker database operation failed (%s); retrying", type(exc).__name__)
@@ -178,6 +181,8 @@ def create_app(path: str, key: str, provider: Provider = Mock(), *,
     @asynccontextmanager
     async def lifespan(app):
         with dispatch.instance_lock(path):
+            if probes is not None:
+                await probes()
             initialize(path)
             with connect(path) as db:
                 db.execute("BEGIN IMMEDIATE")
@@ -332,19 +337,22 @@ def create_app(path: str, key: str, provider: Provider = Mock(), *,
         if planner is None:
             raise HTTPException(503, "Project manager disabled")
         try:
-            request = Request.model_validate_json(await bounded_body(http_request))
-        except ValidationError:
-            raise HTTPException(422, "Invalid plan request") from None
+            body = await bounded_body(http_request)
+            incoming = json.loads(body)
+            manager.approved_text(incoming["prompt"])
+            request = Request.model_validate_json(body)
+        except (ValueError, TypeError, KeyError):
+            raise HTTPException(422, "Invalid plan request or unsafe text formatting") from None
         policy = registry.get(request.project)
         if policy is None:
             raise HTTPException(403, "Project is outside the configured registry")
         plan_id = str(request.id)
         request_digest = manager.digest(manager.canonical([request.project, request.prompt]))
         with connect(path) as db:
-            saved = db.execute("SELECT body,digest,approved,request_digest FROM plans WHERE id=?",
+            saved = db.execute("SELECT body,digest,approved,request_digest,runtime_mode FROM plans WHERE id=?",
                                (plan_id,)).fetchone()
         if saved:
-            if saved[3] != request_digest:
+            if saved[3] != request_digest or saved[4] != runtime_mode:
                 raise HTTPException(409, "Plan request ID already used")
             return {"id": plan_id, "digest": saved[1], "approved": saved[2] == 1, "plan": json.loads(saved[0])}
         if app.state.planner_lock.locked():
@@ -361,7 +369,7 @@ def create_app(path: str, key: str, provider: Provider = Mock(), *,
                 raise HTTPException(422, "Proposed plan violates policy") from None
             plan_id = str(request.id)
             with connect(path) as db:
-                digest = manager.save_plan(db, plan_id, request.project, plan, policy, request_digest)
+                digest = manager.save_plan(db, plan_id, request.project, plan, policy, request_digest, runtime_mode)
         return {"id": plan_id, "digest": digest, "approved": False, "plan": plan.model_dump()}
 
     @owner_routes.post("/plans/{plan_id}/approve/{digest}", dependencies=[Depends(require_owner)])
@@ -369,8 +377,8 @@ def create_app(path: str, key: str, provider: Provider = Mock(), *,
         plan_id = str(plan_id)
         with connect(path) as db:
             db.execute("BEGIN IMMEDIATE")
-            row = db.execute("SELECT project,body,digest,policy_revision,approved FROM plans WHERE id=?",
-                             (plan_id,)).fetchone()
+            row = db.execute("SELECT project,body,digest,policy_revision,approved FROM plans WHERE id=? AND runtime_mode=?",
+                             (plan_id, runtime_mode)).fetchone()
             if row is None:
                 raise HTTPException(404)
             project, body, expected, revision, approved = row
@@ -399,7 +407,7 @@ def create_app(path: str, key: str, provider: Provider = Mock(), *,
         uid = str(plan_id)
         with connect(path) as db:
             db.execute("BEGIN IMMEDIATE")
-            row = db.execute("SELECT digest,approved FROM plans WHERE id=?", (uid,)).fetchone()
+            row = db.execute("SELECT digest,approved FROM plans WHERE id=? AND runtime_mode=?", (uid, runtime_mode)).fetchone()
             if row is None:
                 raise HTTPException(404)
             if row[0] != digest or row[1] == 1:
@@ -412,7 +420,7 @@ def create_app(path: str, key: str, provider: Provider = Mock(), *,
     def get_plan(plan_id: UUID):
         uid = str(plan_id)
         with connect(path) as db:
-            row = db.execute("SELECT body,digest,approved FROM plans WHERE id=?", (uid,)).fetchone()
+            row = db.execute("SELECT body,digest,approved,runtime_mode FROM plans WHERE id=?", (uid,)).fetchone()
             if row is None:
                 raise HTTPException(404)
             tasks = db.execute("""
@@ -421,7 +429,10 @@ def create_app(path: str, key: str, provider: Provider = Mock(), *,
                 LEFT JOIN execution_attempts a ON a.task_id=t.id AND a.ordinal=t.attempt
                 LEFT JOIN results r ON r.attempt_id=a.attempt_id WHERE p.plan_id=?
             """, (uid,)).fetchall()
-        return {"id": uid, "plan": json.loads(row[0]), "digest": row[1],
+        simulated = row[3] == "simulation"
+        if simulated:
+            tasks = [(*task[:-2], None, task[-1]) for task in tasks]
+        return {"id": uid, "plan": json.loads(row[0]), "digest": row[1], "simulated": simulated,
                 "state": {-1: "rejected", 0: "proposed", 1: "approved"}[row[2]],
                 "tasks": [dict(zip(("name", "id", "status", "attempt", "attempt_id", "pr", "head_sha"), task))
                           for task in tasks]}
@@ -438,8 +449,8 @@ def create_app(path: str, key: str, provider: Provider = Mock(), *,
     def current_policy(db, task_id, project):
         revision = db.execute("""
             SELECT p.policy_revision FROM plans p JOIN planned_tasks t ON t.plan_id=p.id
-            WHERE t.task_id=?
-        """, (task_id,)).fetchone()
+            WHERE t.task_id=? AND p.runtime_mode=?
+        """, (task_id, runtime_mode)).fetchone()
         return revision is not None and revision[0] == revisions.get(project)
 
     @owner_routes.get("/executions/{task_id}/{attempt_id}")
@@ -454,8 +465,9 @@ def create_app(path: str, key: str, provider: Provider = Mock(), *,
         adapter = adapters.get(agent)
         if phase != "unknown":
             return {"status": phase}
-        if adapter is None:
-            raise HTTPException(503, "Execution provider disabled")
+        with connect(path) as db:
+            if adapter is None or not current_policy(db, task_id, spec.project):
+                raise HTTPException(503, "Execution provider disabled or policy changed")
         try:
             async with asyncio.timeout(10):
                 recovered = await adapter.reconcile(spec, reference)
@@ -613,10 +625,21 @@ def create_app(path: str, key: str, provider: Provider = Mock(), *,
                 transition(db, task_id, ordinal, "completed")
         return {"status": "completed", "head_sha": sha}
 
+    @owner_routes.get("/roles/health", dependencies=[Depends(require_owner)])
+    async def roles_health():
+        if probes is None:
+            raise HTTPException(503, "Role sockets are disabled")
+        try:
+            return await probes()
+        except (OSError, RuntimeError, ValueError, TimeoutError, NotSubmitted, SubmissionUncertain):
+            raise HTTPException(503, "Role isolation or socket probe failed") from None
+
     app.include_router(owner_routes)
     return app
 
 
 def factory():
-    return create_app(os.getenv("RELAY_DB", "relay.db"), os.environ["RELAY_KEY"],
-                      owner_key=os.getenv("RELAY_OWNER_KEY"))
+    from runtime import options
+
+    path, key, deployment = options()
+    return create_app(path, key, **deployment)

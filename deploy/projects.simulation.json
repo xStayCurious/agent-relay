@@ -1,0 +1,13 @@
+{
+  "projects": {
+    "xstaycurious/agent-relay": {
+      "repository_id": 1,
+      "base_branch": "main",
+      "base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "allowed_roots": ["server"],
+      "agents": ["codex", "claude"],
+      "required_checks": {"simulated-checks": 1},
+      "result_author_ids": [1]
+    }
+  }
+}

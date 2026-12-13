@@ -134,12 +134,17 @@ def service(role, config):
         client = writer.get_extra_info("socket")
         _, uid, _ = struct.unpack("3i", client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
         try:
-            if uid != relay_uid or lock.locked() or not enabled:
+            if uid != relay_uid:
+                raise NotSubmitted("Role peer is unauthorized")
+            async with asyncio.timeout(5):
+                data = json.loads(await reader.readline())
+            method = data.get("method")
+            if method == "probe":
+                writer.write(frame({"value": {"role": role, "uid": os.geteuid(), "relay_uid": relay_uid}}))
+                return
+            if lock.locked() or not enabled:
                 raise NotSubmitted("Role is unavailable")
             async with lock, asyncio.timeout(240):
-                async with asyncio.timeout(5):
-                    data = json.loads(await reader.readline())
-                method = data.get("method")
                 if role == "manager" and method == "propose":
                     from types import SimpleNamespace
 
@@ -188,6 +193,10 @@ def service(role, config):
 async def serve(role, config):
     if os.environ.get("LISTEN_PID") != str(os.getpid()) or os.environ.get("LISTEN_FDS") != "1":
         raise RuntimeError("Exactly one private systemd socket is required")
+    expected = {"manager": 10002, "codex": 10003, "dispatch": 10004}
+    if (os.geteuid() != expected[role] or config["role_uid"] != expected[role]
+            or config["relay_uid"] != 10001):
+        raise RuntimeError("Role does not have its assigned deployment identity")
     listener = socket.socket(fileno=3)
     server = await asyncio.start_unix_server(service(role, config), sock=listener, limit=MAX_FRAME)
     async with server:
