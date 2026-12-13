@@ -63,10 +63,24 @@ fun ChatScreen(state: ComposerState, advancedOpen: Boolean) {
                     modifier = Modifier.fillMaxWidth(), warning = v.blockers.isNotEmpty())
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                SelectorField("Provider and model", connection?.let { "${it.name.substringBefore(" (")} · ${state.sel.model ?: "choose"}" } ?: "Chosen for you",
+                val providerValue = when {
+                    state.mode == Mode.EXISTING -> conversation?.let { Sample.connections[it.connectionId]?.name?.substringBefore(" (") }
+                        ?.let { "$it · inherited" } ?: "Inherited from the conversation"
+                    connection != null -> "${connection.name.substringBefore(" (")} · ${state.sel.model ?: "choose"}"
+                    state.mode == Mode.MANUAL -> "Per task, on the plan"
+                    else -> "Chosen for you"
+                }
+                SelectorField("Provider and model", providerValue,
                     v.modelControl.enabled || state.mode == Mode.DIRECT, v.modelControl.reason, v.modelControl.support,
                     Modifier.weight(1f), warning = v.blockers.any { it.startsWith("Model") })
-                SelectorField("Effort", state.sel.effort ?: if (v.effortControl.enabled) "Default" else "Not available",
+                val effortValue = state.sel.effort ?: when {
+                    v.effortControl.enabled -> "Default"
+                    state.mode == Mode.EXISTING -> "Inherited"
+                    state.mode == Mode.AUTOMATIC -> "Chosen for you"
+                    state.mode == Mode.MANUAL -> "Per task"
+                    else -> "Not available"
+                }
+                SelectorField("Effort", effortValue,
                     v.effortControl.enabled, v.effortControl.reason, v.effortControl.support, Modifier.weight(1f))
             }
         }

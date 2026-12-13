@@ -51,7 +51,8 @@ fun SupportTag(support: Support) {
 @Composable
 fun Tag(text: String, bg: Color = Color(0xFFE8EAF0), fg: Color = Ink) {
     Surface(shape = RoundedCornerShape(50), color = bg) {
-        Text(text, color = fg, fontSize = 10.sp, modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp))
+        Text(text, color = fg, fontSize = 10.sp, softWrap = false, maxLines = 1,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp))
     }
 }
 
@@ -75,7 +76,7 @@ fun SelectorField(
     ) {
         Column(Modifier.padding(horizontal = 10.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(label, fontSize = 10.sp, color = Muted)
+                Text(label, fontSize = 10.sp, color = Muted, modifier = Modifier.weight(1f, fill = false))
                 if (!enabled && support != null) SupportTag(support)
             }
             Text(value, fontSize = 13.sp, color = if (enabled) Ink else Muted, fontWeight = FontWeight.Medium)
