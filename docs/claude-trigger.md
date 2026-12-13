@@ -6,7 +6,7 @@ Evidence tags: **[doc]** read in Anthropic's official documentation on 2026-12-1
 
 ## What it does
 
-AgentRelay does not call Claude. For each approved attempt the adapter opens **one pointer-only pull request** in a private *dispatch* repository. A **native Claude scheduled task** that the owner configured in their own claude.ai account, with a GitHub event trigger on that repository, starts a hosted Claude Code session when the PR is opened [doc]. The session works in a separate *target* repository and pushes a `claude/` result branch [doc]. AgentRelay later verifies the result PR against exact commits and CI using the shared verifier from PR #5. The adapter never merges, closes, edits or cancels anything.
+AgentRelay does not call Claude. For each approved attempt, after the dispatcher has published the approved specification, the adapter opens **one pointer-only pull request** in a private *dispatch* repository. A **native Claude scheduled task** that the owner configured in their own claude.ai account, with a GitHub event trigger on that repository, starts a hosted Claude Code session when the PR is opened [doc]. The session works in a separate *target* repository and pushes a `claude/` result branch [doc]. AgentRelay later verifies the result PR against exact commits and CI using the shared verifier from PR #5. The adapter uses the shared v1 contract in `server/dispatch_contract.py` for the specification bytes, digest, path, validation, errors and reconciliation statuses. It defines no serializer or digest of its own. The adapter never merges, closes, edits or cancels anything.
 
 ```
 approved task ─► relay fence ─► adapter.submit ─► dispatch PR (App-authored, pointer only)
@@ -24,9 +24,9 @@ What this path **cannot** do [doc]: each GitHub event starts a new, independent 
 | Contract item | Claude adapter |
 | --- | --- |
 | `submit(spec)` | Validates the spec, verifies the approved spec is published on the protected dispatch branch, prepares a deterministic branch with one pointer commit, then makes **one** PR creation call. Returns `ExternalRef("github_dispatch_pr", "<dispatch repo ID>:<PR number>")`. |
-| `reconcile(spec, ref)` | Read-only. Returns the reference only when exactly one PR matches the full attempt identity. Otherwise `None`. `None` never means "safe to resubmit". |
-| Extensions | `inspect()` returns `FOUND / ABSENT / PARTIAL / CONFLICT` with a reason. `assess_delivery()` reports `UNCONFIRMED / PENDING / CLAIMED / RESULT_PRESENT / STALLED / DUPLICATE_CLAIMS / DUPLICATE_RESULTS` from read-only evidence. |
-| Errors | `NotSubmitted` is raised only **before** the PR-creation call or when GitHub definitively refuses it (HTTP 400, 401, 403, 404, 422 without "already exists", 429). `SubmissionUncertain` covers everything else. Until the relay maps `NotSubmitted` (PR #3 R1), the relay treats both as `unknown`. |
+| `reconcile(spec, ref)` | Read-only. Returns the shared `Reconciliation`: `FOUND` with a validated reference only when exactly one PR matches the full attempt identity; `NOT_OBSERVED` when nothing is seen (not proof of absence); `INDETERMINATE` when a branch exists without a PR; `CONFLICT` when evidence disagrees. Only `FOUND` advances an attempt. None of the others authorizes redispatch. |
+| Extensions | `inspect()` returns the same statuses with a reason. `assess_delivery()` reports `UNCONFIRMED / PENDING / CLAIMED / RESULT_PRESENT / STALLED / DUPLICATE_CLAIMS / DUPLICATE_RESULTS` from read-only evidence. |
+| Errors | The shared `NotSubmitted` is raised only **before** the PR-creation call or when GitHub definitively refuses it (HTTP 400, 401, 403, 404, 429, and 422 without "already exists"). The shared `SubmissionUncertain` covers everything else. The relay records `NotSubmitted` as a rejected attempt and `SubmissionUncertain` as `unknown`. |
 
 ### Deterministic identity (all derived from the relay's attempt UUID)
 
@@ -38,7 +38,9 @@ What this path **cannot** do [doc]: each GitHub event starts a new, independent 
 | Claim ref (created by the hosted session) | `agentrelay-claims/<attempt_id>` in the dispatch repository |
 | Spec file | `specs/<task_id>/<spec_digest>.json` at commit `spec_sha` in the dispatch repository |
 
-The pointer holds only identifiers and digests: schema, task, attempt, `spec_sha`, `spec_digest`, spec path, claim ref and the two repository IDs. The approved prompt, file scope, base SHA and result branch live **only** in the published spec file. Its bytes are `spec_document(spec)`: canonical JSON of every approved field except `attempt_id`, and `spec_digest` must equal its SHA-256. `spec_sha` must be a 40-hex commit that contains the file and is an ancestor of the dispatch base branch. **This is the reading proposed on issue #2 and PR #3 (B1).** PR #5 currently sets both fields to `sha256(prompt)`, which this adapter rejects (see the integration table below). Someone other than this adapter must publish the spec file, using the dispatcher App identity.
+The pointer holds only identifiers and digests: schema, task, attempt, `spec_sha`, `spec_digest`, spec path, claim ref and the two repository IDs. The approved prompt, file scope, base, result branch, agent, dependencies, acceptance criteria and tests live **only** in the published specification file.
+
+That file is the shared `agentrelay.task-spec/1` document (`dispatch_contract.spec_document`). Its SHA-256 is `spec_digest`, and `dispatch_contract.specification_path` gives its path `specs/<task_id>/<spec_digest>.json`. `spec_sha` is the 40-hex commit in the **dispatch repository** that contains exactly those bytes. The relay's `SpecPublisher` (PR #5, running under the dispatcher role) writes it to the protected dispatch base branch **before** the adapter is called. The adapter only verifies: the shared validation must pass with a published commit, the bytes at `spec_sha` must equal `spec_document(spec)`, and `spec_sha` must be an ancestor of the dispatch base tip. A spec that fails any check is `NotSubmitted` with zero GitHub writes. The adapter also requires `agent == "claude"`, a `claude/` result branch and a target repository on its allowlist.
 
 ### Failure classification
 
@@ -52,7 +54,7 @@ The pointer holds only identifiers and digests: schema, task, attempt, `spec_sha
 | PR creation answered 422 "already exists", 409, 5xx, timeout or no response | `SubmissionUncertain` | The PR may exist |
 | PR created but the follow-up read fails or mismatches | `SubmissionUncertain` | Never trust an unverified PR |
 
-The adapter also refuses a second `submit` for the same attempt in one process. The relay's persisted fence is the cross-process guard. Never call `submit` again for an unknown attempt. Start a new attempt UUID only after the owner decides, per the owner-reconciliation action requested on PR #5 (L1).
+The adapter also refuses a second `submit` for the same attempt in one process. The relay's persisted fence is the cross-process guard. Never call `submit` again for an unknown attempt. A new attempt UUID comes only from the owner-authorized, audited replacement in the relay (`POST /executions/{task}/{attempt}/replace/{operation}`), which uses a distinct result branch. An abandoned dispatch PR may still start a session, so leave its branch and PR out of integration.
 
 ### What identifies a dispatch PR (any mismatch is `CONFLICT`)
 Author is the dispatcher App's user ID; open or closed but **not merged and not draft**; base and head in the dispatch repository (no fork); base is the configured dispatch branch; head branch is the deterministic one; body is exactly the five marker lines; the PR changes exactly the pointer file with status `added`; exactly one commit authored and committed by the App; the pointer bytes at the PR's head match; no other PR uses the head branch; the recorded reference has the exact `<dispatch repo ID>:<N>` form with no leading zeros.
@@ -75,13 +77,15 @@ Do not start until the permission gate in FEASIBILITY.md is cleared, you have ap
 2. Use private target repositories you control. A hostile target repository can steer a session through files it loads (committed skills and `.mcp.json` are used in cloud sessions [doc]).
 3. Record the **numeric** repository IDs (`gh api repos/<owner>/<name> --jq .id`). The adapter configuration uses IDs, never names.
 
-### 2. Two GitHub Apps owned by you (these are GitHub credentials, not Anthropic credentials)
+### 2. Two scoped GitHub identities (GitHub credentials, not Anthropic credentials)
+The relay design uses one write identity on the dispatch repository and read-only access everywhere else.
+
 | App | Install on | Permissions | Used for |
 | --- | --- | --- | --- |
-| Dispatcher | dispatch repository **only** | Contents: read and write; Pull requests: read and write; Metadata: read | The adapter's writes (branch, pointer commit, PR) and publishing specs |
-| Verifier | dispatch and target repositories | Contents: read; Pull requests: read; Checks: read; Metadata: read | Read-only reconcile, delivery assessment and result verification |
+| Dispatcher | dispatch repository **only** | Contents: read and write; Pull requests: read and write; Metadata: read | Publishing approved specs to the protected branch, the branch, pointer commit and PR, and every read of the dispatch repository (the `dispatch-token` credential) |
+| Target reader | target repositories **only** | Contents: read; Pull requests: read; Checks: read; Metadata: read | Delivery assessment and result verification (the `target-read-token` credential) |
 
-Disable webhooks on both. Store each private key on the relay host with owner-only permissions. Record the dispatcher App's **bot user ID** (`gh api users/<slug>[bot] --jq .id`); it is `app_user_id` in `ClaudeTriggerConfig`. The relay must hold no Anthropic token and no target write credential.
+The two tokens must differ; the relay's `ScopedGitHub` client refuses equal tokens. Disable webhooks on both Apps. Use short-lived installation tokens delivered to the dispatch service by systemd `LoadCredential=`, not environment variables. Record the dispatcher App's **bot user ID** (`gh api users/<slug>[bot] --jq .id`); it is `app_user_id` in the dispatch role configuration. Neither the relay container nor any model-running role holds the dispatch token. **No Anthropic token exists anywhere.**
 
 ### 3. Protect the dispatch repository (repository rulesets) [unverified in the pilot]
 Leave the **bypass list empty except where stated**, and confirm your own account cannot bypass.
@@ -125,14 +129,16 @@ read a specific file for a specific field.
    GitHub REST API (git/refs, pointing at the current dispatch main commit). If the call does
    not succeed, stop and do nothing. Never retry it.
 3. Read the file "spec_path" at commit "spec_sha" in the dispatch repository. Require that
-   spec_sha is an ancestor of the dispatch main branch and that the file's SHA-256 equals
-   "spec_digest". Otherwise stop.
+   spec_sha is an ancestor of the dispatch main branch, that the file's SHA-256 equals
+   "spec_digest", that its "schema" is "agentrelay.task-spec/1" and that its "agent" is
+   "claude". Otherwise stop.
 4. Require that the spec's "repository_id" equals the pointer's "target_repository_id", that
    the repository named by the spec's "project" has that numeric ID, and that it is attached
    to this session. Otherwise stop.
 5. Work only in that target repository. Start from the spec's "base_sha". Create the branch
    named by the spec's "result_branch". Change only files inside the spec's "allowed_paths".
-   Perform the task described by the spec's "prompt". Run the project's tests. Push only that
+   Perform the task described by the spec's "prompt", meeting its "acceptance_criteria" and
+   running its "testing" steps. Run the project's tests. Push only that
    branch. Open one pull request against the spec's "base_branch" whose body is exactly these
    three lines: "Task: <task_id>", "Attempt: <attempt_id>", "Spec: <spec_digest>".
 6. Never merge, delete, force-push, edit workflows, touch another branch or repository, use a
@@ -143,18 +149,9 @@ read a specific file for a specific field.
 This prompt is **not** a security boundary: a session may deviate. Enforcement is in AgentRelay (file scope, exact head SHA, required checks identified by name and App ID, owner review) and in GitHub rulesets.
 
 ### 8. Configure AgentRelay (done by the implementer, not the owner, once gates clear)
-`ClaudeTriggerConfig(dispatch_repository_id, app_user_id, frozenset(target_repository_ids), dispatch_base_branch="main", stall_after_seconds=3600)` and a `DispatchGitHub` client. The client is **not part of this PR**. It must map as follows and re-check that each numeric ID equals the repository it resolved:
+The relay runs the adapter inside the isolated **dispatch** role (`server/role_ipc.py`, PR #5), which builds `ClaudeTriggerConfig(dispatch_repository_id, app_user_id, frozenset(target_repository_ids), dispatch_base_branch)` from the root-owned `/etc/agentrelay/dispatch.json` and the REST client `github_dispatch.ScopedGitHub`. The relay itself uses `ClaudeClient` over a private Unix socket and never holds the dispatcher token. The client conventions the adapter relies on: refs are `heads/<branch>`; `list_refs` takes a `heads/` prefix and returns full `heads/...` names; `create_pull` is called once with no retry; rejections raise `GitHubRejected(status, already_exists=…)` and timeouts or unusable bodies raise `GitHubUnavailable`.
 
-| Client method | GitHub REST (repository by ID) |
-| --- | --- |
-| `get_ref`, `list_refs` | `GET /repos/{r}/git/ref/{ref}`, `GET /repos/{r}/git/matching-refs/heads/{prefix}` |
-| `is_ancestor` | `GET /repos/{r}/compare/{ancestor}...{descendant}`, true for `identical` or `ahead` |
-| `get_file` | `GET /repos/{r}/contents/{path}?ref=` |
-| `list_pulls_by_head` | `GET /repos/{r}/pulls?state=all&head={owner}:{branch}` |
-| `get_pull` | the PR, its files, its commits and the pointer at `head_sha`, composed for one head SHA and re-read to confirm the head did not move |
-| `create_ref`, `put_file`, `create_pull` | `POST /repos/{r}/git/refs`, `PUT /repos/{r}/contents/{path}`, `POST /repos/{r}/pulls` with `draft: false` |
-
-Reads use the verifier credential. Only these three writes use the dispatcher credential. The client must raise `GitHubRejected(status, already_exists=…)` for received error responses and `GitHubUnavailable` for timeouts, server errors and unusable bodies, and must apply a short timeout without any internal retry on `create_pull`.
+Result acceptance additionally needs, in the relay's project policy: `required_checks` (check name plus the numeric App ID that produces it; GitHub Actions normally reports App ID 15368, confirm with `gh api repos/<r>/commits/<sha>/check-runs --jq '.check_runs[].app.id'`) and `result_author_ids`. A Claude session's PRs and commits carry the **owner's** GitHub identity [doc], so the owner's numeric user ID must be an allowed result author. That means authorship proves nothing; the exact head SHA, file scope, required checks and owner review do.
 
 ### 9. Pilot checklist (all items **[unverified]**, record each with date and evidence)
 1. A PR opened by the dispatcher App starts exactly one session; the same PR edited, labeled or reopened starts none.
@@ -169,6 +166,7 @@ Reads use the verifier credential. Only these three writes use the dispatcher cr
 10. Behaviour after GitHub disconnects for more than 72 hours (the task turns off [doc]); add a periodic canary PR and an alarm on silence.
 11. Closing the dispatch PR during a run: whether the run stops.
 12. Whether the Author filter accepts the App's `<slug>[bot]` login.
+13. The author and committer user IDs GitHub reports for a commit made through the contents API with the dispatcher installation token. The adapter requires author and committer to be the App; if GitHub reports its own web-flow user as committer, add that ID to `extra_committer_ids` deliberately, never by default.
 
 Stop at the first unexpected write outside the expected branches. Disable the task in claude.ai, uninstall the Claude GitHub App from the repositories and rotate the App keys.
 
@@ -183,8 +181,7 @@ Stop at the first unexpected write outside the expected branches. Disable the ta
 
 ## Known limitations
 
-- Simulation only. No GitHub client, no live GitHub or Anthropic access and no test of hosted Claude behaviour.
-- The adapter depends on the `spec_sha`/`spec_digest` definition on #2 and #3. Until PR #5 follows it, every spec from `approve_plan` is rejected, by design.
+- Simulation only. The REST client is PR #5's `ScopedGitHub`, which has not run against real GitHub. Nothing about hosted Claude behaviour has been tested.
 - No follow-up, cancellation, session status or session ID. A follow-up is a new attempt.
 - Research-preview behaviour of scheduled tasks may change. Event caps are unpublished.
 - A leftover `agentrelay/…` branch after a failed preparation is inert but is never cleaned up by this module.
@@ -196,3 +193,59 @@ Stop at the first unexpected write outside the expected branches. Disable the ta
 python -m pytest server/test_claude_trigger.py
 ```
 Covers identity determinism, one-call creation, lost responses before and after creation, HTTP rejection classification, branch preparation failures, invalid or unpublished specs with zero writes, tampered pointers and PRs (author, body, files, commits, fork, base, head, merged, draft), mismatched and malformed references, squatted branches and PRs, read-only reconcile and assessment, simulated duplicate deliveries and dropped events, contract signatures and the absence of any credential surface.
+
+## Two-provider pilot checklist (owner)
+
+One harmless task through Codex Cloud and one through Claude, on disposable repositories and a pilot account, nothing else. Evidence tags as above. Stop at the first surprise, switch live off (step 8) and write what you saw in the pilot issue.
+
+**Before you start (all must be true):**
+- Written terms clearance for the intended use, from each provider, recorded in the pilot issue.
+- #3, #6 and #5 reviewed and merged in that order. Write down the exact `main` commit you will deploy and confirm its CI is green.
+- The wiring items in "Blockers before this checklist can run" below are closed.
+- You have approved the pilot in the issue. Live paths stay off until step 6.
+
+1. **Upgrade the existing mock deployment** (still mock-only). Follow the "Mock-only upgrade" in `deploy/raspberry-pi.md` exactly: record the rollback commit, stop only the relay, back up the full volume, `git merge --ff-only`, rebuild, check `/live`, confirm `tailscale serve status` is unchanged. On the phone run one Mock request and reconnect to a known task. Keep the backup until both pass. Stop here if anything differs.
+2. **Create unprivileged accounts and prove isolation.**
+   - Users: `agentrelay` (its UID must equal the relay container's UID; check with `docker compose exec relay id -u`), `agentrelay-manager`, `agentrelay-codex`, `agentrelay-dispatch`. System users, no login shell, no shared groups, none in the `docker` group. Application tree and `/etc/agentrelay/*.json` root-owned (config mode 0640, one group per role). Install the pinned Codex 0.177.4 as root and set the role's `binary` to the **native** executable, not the `codex.js` wrapper (on x86-64 it is `node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex`; the ARM64 path follows the same pattern but is **[unverified]**). Record `sha256sum` of it as `binary_sha256`. Keep `enable_live: false` in all three role configs for now.
+   - Prove it on the Pi, not in simulation (any `LEAK` or unexpected success is a stop):
+     ```sh
+     for u in agentrelay-manager agentrelay-codex agentrelay-dispatch; do
+       for t in /var/lib/agentrelay /var/lib/agentrelay-manager /var/lib/agentrelay-codex \
+                /var/lib/agentrelay-dispatch /run/docker.sock /etc/agentrelay/relay.env; do
+         [ "$t" = "/var/lib/$u" ] && continue
+         sudo -u "$u" test -r "$t" 2>/dev/null && echo "LEAK: $u can read $t"
+       done
+     done
+     sudo -u agentrelay-codex python3 -c "import socket;s=socket.socket(socket.AF_UNIX);s.connect('/run/agentrelay-dispatch.sock')" \
+       && echo "LEAK: a role reached another role's socket"
+     ```
+     Also confirm no role can read the relay's process environment (`/proc/<relay pid>/environ`), reach `127.0.0.1:8765` or the tailnet, or read each other's `/etc/agentrelay/*.json`.
+3. **Authenticate the official Codex CLI** (only the manager and codex roles; never the relay, never an API key).
+   ```sh
+   sudo install -d -m 700 -o agentrelay-codex /var/lib/agentrelay-codex/.codex
+   sudo -u agentrelay-codex env HOME=/var/lib/agentrelay-codex CODEX_HOME=/var/lib/agentrelay-codex/.codex \
+     "$CODEX_BIN" -c 'cli_auth_credentials_store="file"' login --device-auth
+   ```
+   Approve on your phone with the pilot ChatGPT account (a workspace may need an admin to allow device login **[unverified]**). Then run `login status` the same way: expect `Logged in using ChatGPT`. `auth.json` must be mode 600, owned by the role, with `auth_mode` `chatgpt`. Repeat for `agentrelay-manager` with its own home. Do not use `--with-api-key` or `--with-access-token`.
+4. **Create disposable GitHub repositories.** Two private repositories under your account: `agentrelay-pilot-dispatch` (empty, branch `main`) and `agentrelay-pilot-target` (a `src/` directory and a workflow that runs one test job named `test`). Disable forking and issues on both. Record numeric repository IDs, your numeric user ID and the check's App ID (`gh api repos/<r>/commits/<sha>/check-runs --jq '.check_runs[].app.id'`). Apply the rulesets in "Owner setup procedure" step 3 on both.
+5. **Configure the scoped Apps, Codex Cloud and the Claude scheduled task.**
+   - Create the Dispatcher App (dispatch repository only) and the Target-reader App (target repository only) as in setup step 2. Put short-lived installation tokens in the dispatch service's `LoadCredential=` files `dispatch-token` and `target-read-token`. They must differ.
+   - Fill `/etc/agentrelay/dispatch.json` (dispatch repository ID, `main`, dispatcher bot user ID, repository ID to name map) and the relay's project policy (`required_checks` with the App ID, `result_author_ids` including your user ID, allowed roots `src`, agents `codex` and `claude`).
+   - Codex: create a saved cloud environment for the target repository in Codex settings; put its ID in the codex role's `environments` map by repository ID. How the ID is shown is **[unverified]**.
+   - Claude: connect GitHub with the Claude GitHub App on these two repositories only (never `/web-setup`), create the `agentrelay-executor` environment, then create the scheduled task exactly as in setup steps 4 to 7. Confirm it lists one GitHub trigger, no schedule, no API token and no connectors.
+6. **Turn live on and run one harmless task through each provider.** As root set `enable_live: true` in the three role configs and start the three role sockets. On the phone, open Orchestration mode and request a plan for `<you>/agentrelay-pilot-target`: *one task for codex that adds `src/codex-pilot.txt` containing `codex pilot`, one independent task for claude that adds `src/claude-pilot.txt` containing `claude pilot`.* **Read the whole plan** before approving; reject it if an agent, file or dependency differs. Approve with the owner key.
+   - Expected: both tasks go `queued`, `running`, `submitted`. Claude: a dispatch PR `agentrelay/<task>/<attempt>` opened by the dispatcher App in the dispatch repository and exactly one run in claude.ai/code/routines history. Codex: a thread in the Codex cloud UI.
+   - `unknown` means stop. Run `POST /executions/{task}/{attempt}/reconcile`, inspect both UIs and GitHub, and use `replace` only with written evidence. An abandoned job may still finish; keep its branch out of integration.
+7. **Verify the PRs and CI evidence, then merge by hand.** Use the two keys without putting them in shell history (`read -rs RELAY_KEY; read -rs RELAY_OWNER_KEY`):
+   ```sh
+   curl -fsS -X POST -H "Authorization: Bearer $RELAY_KEY" -H "X-AgentRelay-Owner-Key: $RELAY_OWNER_KEY" \
+     "https://<host>/executions/$TASK/$ATTEMPT/verify/$PR"
+   ```
+   Expect `completed` and a head SHA. Then check yourself: the PR head equals that SHA; it changes only the one allowed file; the `test` check is green **on that SHA**; re-run CI cleanly; for Claude the PR body has the three marker lines. Merge in GitHub yourself. AgentRelay never merges. Negative check: push a second commit to a result branch (or open a PR touching another path) and confirm `verify` answers 409.
+8. **Switch off.** Set `enable_live: false`, stop the role sockets, disable the scheduled task in claude.ai, uninstall the Claude GitHub App from the pilot repositories, revoke or let the App tokens expire, and sign Codex out for each role. Keep the backup. Record dates and evidence, including real usage and event caps, in the pilot issue.
+
+### Blockers before this checklist can run (Codex-owned, reported on PR #5)
+1. `factory()` does not build the registry, role clients, publisher or evidence reader; it passes only the owner key. A configuration-driven wiring step is needed before a live task can run at all.
+2. `compose.yaml` passes only `RELAY_KEY`. `RELAY_OWNER_KEY` never reaches the container, so every owner route answers 403 in the shipped deployment.
+3. The relay container does not mount the role sockets, and the peer check requires the container's UID to equal `relay_uid`. Mount the three sockets read-write, use a matching UID and test it.
+4. The relay's evidence reader needs a read-only token whose source and scope are not documented.

@@ -2,7 +2,6 @@
 
 import ast
 import asyncio
-import hashlib
 import itertools
 import json
 from dataclasses import replace
@@ -12,10 +11,11 @@ from uuid import uuid4
 import pytest
 
 import claude_trigger as ct
-from claude_trigger import (Assessment, ClaudeTriggerAdapter, ClaudeTriggerConfig, Delivery, GitHubRejected,
-                            GitHubUnavailable, InvalidSpec, NotSubmitted, Outcome, PullSnapshot,
-                            SubmissionUncertain)
-from dispatch_contract import DispatchSpec, ExternalRef
+import dispatch_contract as shared
+from claude_trigger import (ClaudeTriggerAdapter, ClaudeTriggerConfig, Delivery, GitHubRejected,
+                            GitHubUnavailable, PullSnapshot)
+from dispatch_contract import (DispatchSpec, ExternalRef, NotSubmitted, ReconciliationStatus as RS,
+                               SubmissionUncertain, spec_digest, spec_document, specification_path)
 
 DISPATCH, TARGET, APP, OTHER = 100, 200, 7, 8
 TASK, ATTEMPT = str(uuid4()), str(uuid4())
@@ -27,12 +27,13 @@ def make_spec(**changes):
     task = changes.pop("task_id", TASK)
     fields = dict(task_id=task, attempt_id=ATTEMPT, project="example/demo", repository_id=TARGET,
                   base_branch="main", base_sha=BASE_SHA, result_branch=f"claude/agentrelay-{task}",
-                  spec_sha="b" * 40, spec_digest="", prompt='{"objective":"Build"}',
-                  allowed_paths=("src/module.py",))
+                  spec_sha="b" * 40, spec_digest="", prompt="Update the module.",
+                  allowed_paths=("src/module.py",), dependencies=(), acceptance_criteria=("Module works",),
+                  testing=("Run tests",), agent="claude")
     fields.update(changes)
     spec = DispatchSpec(**fields)
     if not changes.get("spec_digest"):
-        spec = replace(spec, spec_digest=hashlib.sha256(ct.spec_document(spec)).hexdigest())
+        spec = replace(spec, spec_digest=spec_digest(spec))
     return spec
 
 
@@ -66,7 +67,7 @@ class SimGitHub:
         return kind
 
     def publish_spec(self, spec, content=None):
-        self.files[(spec.spec_sha, ct.spec_path(spec))] = ct.spec_document(spec) if content is None else content
+        self.files[(spec.spec_sha, specification_path(spec))] = spec_document(spec) if content is None else content
 
     async def get_ref(self, repo_id, ref):
         self._enter("get_ref")
@@ -74,8 +75,7 @@ class SimGitHub:
 
     async def list_refs(self, repo_id, prefix):
         self._enter("list_refs")
-        return tuple(sorted(name[6:] for name in self.refs.get(repo_id, {})
-                            if name.startswith("heads/") and name[6:].startswith(prefix)))
+        return tuple(sorted(name for name in self.refs.get(repo_id, {}) if name.startswith(prefix)))
 
     async def is_ancestor(self, repo_id, ancestor, descendant):
         self._enter("is_ancestor")
@@ -182,8 +182,8 @@ def test_submit_and_reconcile_round_trip(world):
     sim, spec, _, adapter = world
     reference = run(adapter.submit(spec))
     fresh = ClaudeTriggerAdapter(world[2], sim)  # a new process
-    assert run(fresh.reconcile(spec, reference)) == reference
-    assert run(fresh.reconcile(spec, None)) == reference
+    assert run(fresh.reconcile(spec, reference)).reference == reference
+    assert run(fresh.reconcile(spec, None)).reference == reference
 
 
 # ---- lost responses, duplicates and ambiguous outcomes ---------------------------------------
@@ -199,7 +199,7 @@ def test_lost_response_after_pr_creation_recovers_without_second_creation(world)
     with pytest.raises(SubmissionUncertain):  # new process: identity already exists
         run(ClaudeTriggerAdapter(config, sim).submit(spec))
     assert sim.calls.count("create_pull") == 1 and len(sim.pulls) == 1
-    assert run(adapter.reconcile(spec, None)) == ExternalRef("github_dispatch_pr", f"{DISPATCH}:1")
+    assert run(adapter.reconcile(spec, None)).reference == ExternalRef("github_dispatch_pr", f"{DISPATCH}:1")
 
 
 def test_lost_request_before_creation_stays_unknown_and_never_redispatches(world):
@@ -208,7 +208,7 @@ def test_lost_request_before_creation_stays_unknown_and_never_redispatches(world
     with pytest.raises(SubmissionUncertain):
         run(adapter.submit(spec))
     inspection = run(adapter.inspect(spec, None))
-    assert inspection.outcome is Outcome.PARTIAL and run(adapter.reconcile(spec, None)) is None
+    assert inspection.status is RS.INDETERMINATE and 'without a PR' in inspection.reason and run(adapter.reconcile(spec, None)).reference is None
     with pytest.raises(SubmissionUncertain):
         run(ClaudeTriggerAdapter(config, sim).submit(spec))
     assert sim.calls.count("create_pull") == 1 and not sim.pulls
@@ -257,7 +257,7 @@ def test_unverifiable_created_pr_is_uncertain_and_reconcile_still_finds_nothing_
     sim.fail("get_pull", "unavailable")
     with pytest.raises(SubmissionUncertain):
         run(adapter.submit(spec))
-    assert run(adapter.reconcile(spec, None)).identifier == f"{DISPATCH}:1"  # the PR is genuine
+    assert run(adapter.reconcile(spec, None)).reference.identifier == f"{DISPATCH}:1"  # the PR is genuine
 
 
 def test_precreated_branch_or_squatted_pr_is_uncertain_and_creates_nothing(world):
@@ -277,11 +277,13 @@ def test_precreated_branch_or_squatted_pr_is_uncertain_and_creates_nothing(world
     {"base_sha": "z" * 40}, {"spec_sha": "b" * 64}, {"spec_digest": "e" * 64}, {"prompt": ""},
     {"prompt": "x" * 70000}, {"project": "Example/Demo"}, {"project": "../x"},
     {"allowed_paths": ()}, {"allowed_paths": ("../x",)}, {"allowed_paths": (".github/workflows/x.yml",)},
-    {"allowed_paths": "src"}, {"allowed_paths": ("src", 5)},
+    {"allowed_paths": "src"}, {"allowed_paths": ("src", 5)}, {"agent": "codex"}, {"agent": ""},
+    {"dependencies": (TASK,)}, {"acceptance_criteria": ()}, {"testing": ()}, {"spec_sha": None},
+    {"repository_id": DISPATCH},
 ])
 def test_invalid_specs_are_rejected_before_any_github_call(world, change):
     sim, _, _, adapter = world
-    with pytest.raises(InvalidSpec):
+    with pytest.raises(NotSubmitted):
         run(adapter.submit(make_spec(**change)))
     assert sim.calls == []
 
@@ -297,23 +299,74 @@ def test_spec_digest_must_cover_the_whole_spec(world):
     sim, spec, _, adapter = world
     for tampered in (replace(spec, allowed_paths=("src/other.py",)), replace(spec, base_sha="d" * 40),
                      replace(spec, result_branch="claude/other"), replace(spec, project="other/repo")):
-        with pytest.raises(InvalidSpec):
+        with pytest.raises(NotSubmitted):
             run(adapter.submit(tampered))
     assert sim.calls == []
 
 
-def test_digest_defined_over_prompt_only_is_rejected_as_in_pr5():
+def test_legacy_digest_schemes_are_rejected():
+    import hashlib
     spec = make_spec()
-    prompt_only = replace(spec, spec_sha=hashlib.sha256(spec.prompt.encode()).hexdigest(),
-                          spec_digest=hashlib.sha256(spec.prompt.encode()).hexdigest())
     adapter = ClaudeTriggerAdapter(ClaudeTriggerConfig(DISPATCH, APP, frozenset({TARGET})), SimGitHub())
-    with pytest.raises(InvalidSpec):
-        run(adapter.submit(prompt_only))
+    for legacy in (hashlib.sha256(spec.prompt.encode()).hexdigest(),  # prompt only (PR #5 at 51cc32d)
+                   hashlib.sha256(b"{}").hexdigest()):
+        with pytest.raises(NotSubmitted):
+            run(adapter.submit(replace(spec, spec_digest=legacy)))
+    with pytest.raises(NotSubmitted):  # unpublished: spec_sha must be a commit
+        run(adapter.submit(replace(spec, spec_sha=None)))
+
+
+def test_adapter_uses_the_shared_serializer_and_errors():
+    assert ct.spec_document is shared.spec_document and ct.specification_path is shared.specification_path
+    assert ct.NotSubmitted is shared.NotSubmitted and ct.SubmissionUncertain is shared.SubmissionUncertain
+    assert not hasattr(ct, "InvalidSpec") and not hasattr(ct, "Outcome")
+
+
+GOLDEN_SPEC = DispatchSpec("11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222",
+                           "example/demo", 12, "main", "a" * 40, "claude/agentrelay-result", "b" * 40, "",
+                           "Caf\u00e9\nBuild", ("src/file.py",), (), ("Tests pass",), ("Run pytest",), "claude")
+
+
+def test_shared_golden_vector_is_accepted_end_to_end():
+    """The v1 vector from the shared contract tests: same bytes, same digest, accepted."""
+    spec = replace(GOLDEN_SPEC, spec_digest="30ca7f3ea61e1f013fdc28d147c549b40a9fcbea7e17e9682b2c042bb4850505")
+    assert spec_digest(spec) == spec.spec_digest
+    sim = SimGitHub()
+    sim.publish_spec(spec)
+    adapter = ClaudeTriggerAdapter(ClaudeTriggerConfig(DISPATCH, APP, frozenset({12})), sim)
+    assert run(adapter.submit(spec)).kind == "github_dispatch_pr"
+
+
+BOUND = [("project", "other/repo"), ("repository_id", 201), ("base_branch", "develop"), ("base_sha", "d" * 40),
+         ("result_branch", "claude/other"), ("prompt", "Different work"), ("allowed_paths", ("src/other.py",)),
+         ("dependencies", (str(uuid4()),)), ("acceptance_criteria", ("Other outcome",)),
+         ("testing", ("Other test",)), ("agent", "codex"), ("task_id", str(uuid4()))]
+
+
+@pytest.mark.parametrize("field,value", BOUND)
+def test_tampering_with_any_bound_field_is_rejected_with_zero_calls(world, field, value):
+    sim, spec, _, adapter = world
+    with pytest.raises(NotSubmitted):
+        run(adapter.submit(replace(spec, **{field: value})))  # stale digest
+    assert sim.calls == []
+
+
+@pytest.mark.parametrize("field,value", BOUND)
+def test_a_fully_rederived_digest_still_needs_publication_and_scope(world, field, value):
+    """Even with a consistent new digest, unpublished bytes or an unapproved target never dispatch."""
+    sim, spec, _, adapter = world
+    changed = replace(spec, **{field: value})
+    changed = replace(changed, spec_digest=spec_digest(changed))
+    with pytest.raises(NotSubmitted):
+        run(adapter.submit(changed))
+    assert sim.writes() == []
 
 
 @pytest.mark.parametrize("mutate", [
     lambda sim, spec: sim.files.clear(),
     lambda sim, spec: sim.publish_spec(spec, b"{}"),
+    lambda sim, spec: sim.publish_spec(spec, spec_document(spec) + b" "),
+    lambda sim, spec: sim.publish_spec(spec, spec_document(spec).replace(b"Module", b"module")),
     lambda sim, spec: sim.ancestors.clear(),
     lambda sim, spec: sim.refs[DISPATCH].pop("heads/main"),
 ])
@@ -353,16 +406,38 @@ def test_tampered_pr_is_a_conflict_and_never_recovered(world, name, changes):
     reference = run(adapter.submit(spec))
     sim.tamper(1, **changes)
     inspection = run(adapter.inspect(spec, reference))
-    assert inspection.outcome is Outcome.CONFLICT, name
-    assert run(adapter.reconcile(spec, reference)) is None
-    assert run(adapter.reconcile(spec, None)) is None
+    assert inspection.status is RS.CONFLICT, name
+    assert run(adapter.reconcile(spec, reference)).reference is None
+    assert run(adapter.reconcile(spec, None)).reference is None
+
+
+def test_extra_committer_ids_are_opt_in(world):
+    sim, spec, config, adapter = world
+    reference = run(adapter.submit(spec))
+    sim.tamper(1, commits=((sim.pulls[1].head_sha, APP, 19864447),))
+    assert run(adapter.reconcile(spec, reference)).status is RS.CONFLICT
+    relaxed = ClaudeTriggerAdapter(replace(config, extra_committer_ids=frozenset({19864447})), sim)
+    assert run(relaxed.reconcile(spec, reference)).reference == reference
+
+
+def test_reconcile_statuses_follow_the_shared_contract(world):
+    sim, spec, _, adapter = world
+    assert run(adapter.reconcile(spec, None)).status is RS.NOT_OBSERVED
+    sim.fail("create_pull", "unavailable")
+    with pytest.raises(SubmissionUncertain):
+        run(adapter.submit(spec))
+    assert run(adapter.reconcile(spec, None)).status is RS.INDETERMINATE
+    other = make_spec(attempt_id=str(uuid4()))
+    sim.publish_spec(other)
+    run(adapter.submit(other))
+    assert run(adapter.reconcile(other, None)).status is RS.FOUND
 
 
 def test_closed_unmerged_pr_is_still_the_dispatch_identity(world):
     sim, spec, _, adapter = world
     reference = run(adapter.submit(spec))
     sim.tamper(1, state="closed")
-    assert run(adapter.reconcile(spec, reference)) == reference
+    assert run(adapter.reconcile(spec, reference)).reference == reference
 
 
 def test_squatting_pr_by_another_author_blocks_submit_and_reconcile(world):
@@ -373,8 +448,8 @@ def test_squatting_pr_by_another_author_blocks_submit_and_reconcile(world):
     sim.author = APP
     with pytest.raises(SubmissionUncertain):
         run(adapter.submit(spec))
-    assert run(adapter.inspect(spec, None)).outcome is Outcome.CONFLICT
-    assert run(adapter.reconcile(spec, None)) is None
+    assert run(adapter.inspect(spec, None)).status is RS.CONFLICT
+    assert run(adapter.reconcile(spec, None)).reference is None
     assert sim.calls.count("create_pull") == 1
 
 
@@ -382,8 +457,8 @@ def test_two_prs_on_one_head_branch_are_a_conflict(world):
     sim, spec, _, adapter = world
     reference = run(adapter.submit(spec))
     sim.pulls[2] = replace(sim.pulls[1], number=2, base_ref="release")
-    assert run(adapter.inspect(spec, None)).outcome is Outcome.CONFLICT
-    assert run(adapter.reconcile(spec, reference)) is None
+    assert run(adapter.inspect(spec, None)).status is RS.CONFLICT
+    assert run(adapter.reconcile(spec, reference)).reference is None
 
 
 @pytest.mark.parametrize("reference", [
@@ -395,8 +470,8 @@ def test_two_prs_on_one_head_branch_are_a_conflict(world):
 def test_recorded_reference_with_wrong_identity_is_never_adopted(world, reference):
     sim, spec, _, adapter = world
     run(adapter.submit(spec))
-    assert run(adapter.reconcile(spec, reference)) is None
-    assert run(adapter.inspect(spec, reference)).outcome is Outcome.CONFLICT
+    assert run(adapter.reconcile(spec, reference)).reference is None
+    assert run(adapter.inspect(spec, reference)).status is RS.CONFLICT
 
 
 def test_pr_of_another_attempt_is_not_adopted_even_with_its_number(world):
@@ -404,8 +479,8 @@ def test_pr_of_another_attempt_is_not_adopted_even_with_its_number(world):
     other_spec = make_spec(attempt_id=str(uuid4()))
     sim.publish_spec(other_spec)
     other_reference = run(adapter.submit(other_spec))
-    assert run(adapter.reconcile(spec, other_reference)) is None
-    assert run(adapter.reconcile(spec, None)) is None
+    assert run(adapter.reconcile(spec, other_reference)).reference is None
+    assert run(adapter.reconcile(spec, None)).reference is None
 
 
 def test_second_attempt_for_same_task_is_a_separate_identity(world):
@@ -414,7 +489,7 @@ def test_second_attempt_for_same_task_is_a_separate_identity(world):
     retry = replace(spec, attempt_id=str(uuid4()))
     second = run(adapter.submit(retry))
     assert first != second and len(sim.pulls) == 2
-    assert run(adapter.reconcile(retry, first)) is None
+    assert run(adapter.reconcile(retry, first)).reference is None
 
 
 # ---- read-only reconciliation, dropped events, duplicate sessions ------------------------------
@@ -432,8 +507,8 @@ def test_reconcile_and_assessment_never_write(world):
 
 def test_reconcile_with_nothing_present_is_none_and_not_proof_of_absence(world):
     sim, spec, _, adapter = world
-    assert run(adapter.reconcile(spec, None)) is None
-    assert run(adapter.inspect(spec, None)).outcome is Outcome.ABSENT
+    assert run(adapter.reconcile(spec, None)).reference is None
+    assert run(adapter.inspect(spec, None)).status is RS.NOT_OBSERVED
     assert sim.writes() == []
 
 
@@ -521,8 +596,7 @@ def test_module_has_no_network_process_environment_or_anthropic_credential_surfa
     imported = {alias.name.split(".")[0] for node in ast.walk(tree) if isinstance(node, ast.Import)
                 for alias in node.names}
     imported |= {node.module.split(".")[0] for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)}
-    assert imported <= {"asyncio", "hashlib", "json", "re", "dataclasses", "enum", "typing", "uuid",
-                        "dispatch_contract", "projects"}
+    assert imported <= {"asyncio", "json", "re", "dataclasses", "enum", "typing", "dispatch_contract"}
     names = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
     names |= {node.attr for node in ast.walk(tree) if isinstance(node, ast.Attribute)}
     names |= {node.arg for node in ast.walk(tree) if isinstance(node, ast.arg)}

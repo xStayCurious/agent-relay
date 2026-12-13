@@ -14,42 +14,23 @@ result PR and CI evidence.
 """
 
 import asyncio
-import hashlib
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import Protocol
-from uuid import UUID
 
-from dispatch_contract import DispatchSpec, ExternalRef
-from projects import canonical_project
+from dispatch_contract import (DispatchSpec, ExternalRef, NotSubmitted, Reconciliation, ReconciliationStatus,
+                               SubmissionUncertain, is_sha, spec_document, specification_path,
+                               validate_reference, validate_spec, valid_branch)
 
 KIND = "github_dispatch_pr"
 SCHEMA = "agentrelay.dispatch/1"
 HEAD_NAMESPACE = "agentrelay"
 CLAIM_NAMESPACE = "agentrelay-claims"
-MAX_PROMPT_BYTES = 64 * 1024
 # HTTP statuses that prove GitHub refused to create the PR. Anything else, including
 # a missing response, may mean the PR exists.
 DEFINITE_REJECTIONS = frozenset({400, 401, 403, 404, 422, 429})
-
-
-class AdapterError(Exception):
-    pass
-
-
-class NotSubmitted(AdapterError):
-    """Raised only before any externally visible dispatch call, so the attempt is
-    provably undispatched and the caller may start a new attempt."""
-
-
-class InvalidSpec(NotSubmitted):
-    pass
-
-
-class SubmissionUncertain(AdapterError):
-    """The PR may or may not exist. Never retry. Reconcile read-only."""
 
 
 class GitHubRejected(Exception):
@@ -88,7 +69,11 @@ class PullSnapshot:
 
 
 class DispatchGitHub(Protocol):
-    """Minimal GitHub surface. Reads are idempotent. Writes are used only by submit."""
+    """Minimal GitHub surface. Reads are idempotent. Writes are used only by submit.
+
+    Refs use the Git Database form ``heads/<branch>``. ``list_refs`` takes a ``heads/``
+    prefix and returns full ``heads/...`` names, as GitHub's matching-refs endpoint does.
+    """
 
     async def get_ref(self, repo_id: int, ref: str) -> str | None: ...
     async def list_refs(self, repo_id: int, prefix: str) -> tuple: ...
@@ -108,27 +93,24 @@ class ClaudeTriggerConfig:
     target_repository_ids: frozenset
     dispatch_base_branch: str = "main"
     stall_after_seconds: int = 3600
+    # Extra accepted committer user IDs. GitHub may report its own web-flow user for
+    # API commits. Left empty, only the App itself is accepted (pilot item 13).
+    extra_committer_ids: frozenset = field(default_factory=frozenset)
 
     def __post_init__(self):
         if (not _positive(self.dispatch_repository_id) or not _positive(self.app_user_id)
                 or not self.target_repository_ids
                 or not all(_positive(item) for item in self.target_repository_ids)
                 or self.dispatch_repository_id in self.target_repository_ids
-                or not _branch(self.dispatch_base_branch)
+                or not valid_branch(self.dispatch_base_branch)
+                or not all(_positive(item) for item in self.extra_committer_ids)
                 or not _positive(self.stall_after_seconds)):
             raise ValueError("Invalid Claude trigger configuration")
 
 
-class Outcome(Enum):
-    FOUND = "found"
-    ABSENT = "absent"  # nothing seen. Not proof: a request may still be in flight.
-    PARTIAL = "partial"  # branch exists without a PR. Cannot tell if a PR is coming.
-    CONFLICT = "conflict"  # evidence disagrees with the attempt identity
-
-
 @dataclass(frozen=True)
 class Inspection:
-    outcome: Outcome
+    status: ReconciliationStatus
     reference: ExternalRef | None = None
     reason: str = ""
     snapshot: PullSnapshot | None = None
@@ -154,50 +136,11 @@ def _positive(value):
     return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
 
-def _branch(value):
-    return (isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_./-]{0,199}", value) is not None
-            and ".." not in value and "//" not in value and not value.endswith(("/", ".", ".lock")))
-
-
-def _path(value):
-    return (isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*", value) is not None
-            and all(part not in {".", ".."} and not part.lower().startswith(".git") for part in value.split("/")))
-
-
-def _project(value):
-    try:
-        return isinstance(value, str) and canonical_project(value) == value
-    except ValueError:
-        return False
-
-
-def _uuid(value):
-    try:
-        return isinstance(value, str) and str(UUID(value)) == value
-    except ValueError:
-        return False
-
-
-def _hex(value, length):
-    return isinstance(value, str) and re.fullmatch(f"[0-9a-f]{{{length}}}", value) is not None
-
-
 # Deterministic attempt identity ---------------------------------------------------
 
 
 def canonical(value):
     return json.dumps(value, sort_keys=True, ensure_ascii=True, separators=(",", ":"))
-
-
-def spec_document(spec: DispatchSpec) -> bytes:
-    """Canonical approved specification: every field except the attempt identity.
-    Its SHA-256 is the proposed ``spec_digest`` (see issue #2 and PR #3)."""
-    return canonical({
-        "allowed_paths": list(spec.allowed_paths), "base_branch": spec.base_branch,
-        "base_sha": spec.base_sha, "project": spec.project, "prompt": spec.prompt,
-        "repository_id": spec.repository_id, "result_branch": spec.result_branch,
-        "task_id": spec.task_id,
-    }).encode()
 
 
 def head_branch(spec):
@@ -206,10 +149,6 @@ def head_branch(spec):
 
 def pointer_path(spec):
     return f"{HEAD_NAMESPACE}/dispatch/{spec.attempt_id}.json"
-
-
-def spec_path(spec):
-    return f"specs/{spec.task_id}/{spec.spec_digest}.json"
 
 
 def claim_ref(spec):
@@ -221,7 +160,7 @@ def pointer_bytes(spec, config):
     return canonical({
         "schema": SCHEMA, "task_id": spec.task_id, "attempt_id": spec.attempt_id,
         "spec_sha": spec.spec_sha, "spec_digest": spec.spec_digest,
-        "spec_path": spec_path(spec), "claim_ref": claim_ref(spec),
+        "spec_path": specification_path(spec), "claim_ref": claim_ref(spec),
         "dispatch_repository_id": config.dispatch_repository_id,
         "target_repository_id": spec.repository_id,
     }).encode()
@@ -295,9 +234,9 @@ class ClaudeTriggerAdapter:
             raise SubmissionUncertain(f"Created PR failed identity verification: {reason}")
         return self.reference(number)
 
-    async def reconcile(self, spec: DispatchSpec, reference: ExternalRef | None) -> ExternalRef | None:
+    async def reconcile(self, spec: DispatchSpec, reference: ExternalRef | None) -> Reconciliation:
         inspection = await self.inspect(spec, reference)
-        return inspection.reference if inspection.outcome is Outcome.FOUND else None
+        return Reconciliation(inspection.status, inspection.reference)
 
     # Read-only extensions -----------------------------------------------------
 
@@ -310,36 +249,37 @@ class ClaudeTriggerAdapter:
         if reference is not None:
             number = self.parse_reference(reference)
             if number is None:
-                return Inspection(Outcome.CONFLICT, reason="Recorded reference is not a dispatch PR of this repository")
+                return Inspection(ReconciliationStatus.CONFLICT, reason="Recorded reference is not a dispatch PR of this repository")
             if set(numbers) - {number}:
-                return Inspection(Outcome.CONFLICT, reason="Another PR uses this attempt's head branch")
+                return Inspection(ReconciliationStatus.CONFLICT, reason="Another PR uses this attempt's head branch")
             numbers = (number,)
         if len(set(numbers)) > 1:
-            return Inspection(Outcome.CONFLICT, reason="Multiple PRs use this attempt's head branch")
+            return Inspection(ReconciliationStatus.CONFLICT, reason="Multiple PRs use this attempt's head branch")
         if not numbers:
             if reference is not None:
-                return Inspection(Outcome.CONFLICT, reason="Recorded PR is missing")
+                return Inspection(ReconciliationStatus.CONFLICT, reason="Recorded PR is missing")
             tip = await gh.get_ref(repo, f"heads/{branch}")
-            return Inspection(Outcome.PARTIAL if tip else Outcome.ABSENT,
-                              reason="Branch exists without a PR" if tip else "No dispatch evidence found")
+            if tip:
+                return Inspection(ReconciliationStatus.INDETERMINATE, reason="Branch exists without a PR")
+            return Inspection(ReconciliationStatus.NOT_OBSERVED, reason="No dispatch evidence found")
         snapshot = await gh.get_pull(repo, numbers[0])
         reason = self.mismatch(spec, snapshot, numbers[0])
         if reason:
-            return Inspection(Outcome.CONFLICT, reason=reason, snapshot=snapshot)
-        return Inspection(Outcome.FOUND, self.reference(numbers[0]), snapshot=snapshot)
+            return Inspection(ReconciliationStatus.CONFLICT, reason=reason, snapshot=snapshot)
+        return Inspection(ReconciliationStatus.FOUND, self.reference(numbers[0]), snapshot=snapshot)
 
     async def assess_delivery(self, spec: DispatchSpec, reference: ExternalRef | None, *, now: float) -> Assessment:
         """Read-only view of what hosted execution left behind. Every state other than
         RESULT_PRESENT means: do not dispatch again."""
         inspection = await self.inspect(spec, reference)
-        if inspection.outcome is not Outcome.FOUND:
+        if inspection.status is not ReconciliationStatus.FOUND:
             return Assessment(Delivery.UNCONFIRMED, inspection.reason)
         gh = self.github
-        claims = tuple(await gh.list_refs(self.config.dispatch_repository_id, claim_ref(spec)))
-        if set(claims) - {claim_ref(spec)}:
+        claims = tuple(await gh.list_refs(self.config.dispatch_repository_id, f"heads/{claim_ref(spec)}"))
+        if set(claims) - {f"heads/{claim_ref(spec)}"}:
             return Assessment(Delivery.DUPLICATE_CLAIMS, "More than one claim ref for this attempt")
-        results = tuple(await gh.list_refs(spec.repository_id, spec.result_branch))
-        if set(results) - {spec.result_branch}:
+        results = tuple(await gh.list_refs(spec.repository_id, f"heads/{spec.result_branch}"))
+        if set(results) - {f"heads/{spec.result_branch}"}:
             return Assessment(Delivery.DUPLICATE_RESULTS, "Result branches beyond the approved branch exist")
         if results:
             return Assessment(Delivery.RESULT_PRESENT, "Verify the result PR against exact head and CI")
@@ -355,42 +295,37 @@ class ClaudeTriggerAdapter:
         return ExternalRef(KIND, f"{self.config.dispatch_repository_id}:{number}")
 
     def parse_reference(self, reference):
-        match = re.fullmatch(r"([1-9][0-9]*):([1-9][0-9]*)", reference.identifier or "")
+        try:
+            validate_reference(reference)
+        except (ValueError, TypeError, AttributeError):
+            return None
+        match = re.fullmatch(r"([1-9][0-9]*):([1-9][0-9]*)", reference.identifier)
         if reference.kind != KIND or match is None or int(match[1]) != self.config.dispatch_repository_id:
             return None
         return int(match[2])
 
     def validate(self, spec):
+        """Shared v1 validation plus this adapter's own limits. Runs before any call."""
         config = self.config
-        if not isinstance(spec, DispatchSpec):
-            raise InvalidSpec("Not a DispatchSpec")
-        checks = (
-            (_uuid(spec.task_id) and _uuid(spec.attempt_id), "task or attempt ID"),
-            (_positive(spec.repository_id) and spec.repository_id in config.target_repository_ids, "target repository"),
-            (_branch(spec.base_branch), "base branch"),
-            (isinstance(spec.result_branch, str) and _branch(spec.result_branch)
-             and spec.result_branch.startswith("claude/"), "result branch"),
-            (_hex(spec.base_sha, 40) and _hex(spec.spec_sha, 40), "SHA"),
-            (_hex(spec.spec_digest, 64), "spec digest"),
-            (isinstance(spec.prompt, str) and 0 < len(spec.prompt.encode()) <= MAX_PROMPT_BYTES, "prompt"),
-            (_project(spec.project), "project"),
-            (isinstance(spec.allowed_paths, (tuple, list)) and 0 < len(spec.allowed_paths) <= 25
-             and all(_path(path) for path in spec.allowed_paths), "allowed paths"),
-        )
-        problems = [name for ok, name in checks if not ok]
-        if problems:
-            raise InvalidSpec("Invalid " + ", ".join(problems))
-        if hashlib.sha256(spec_document(spec)).hexdigest() != spec.spec_digest:
-            raise InvalidSpec("Spec digest does not match the canonical approved specification")
+        try:
+            if not isinstance(spec, DispatchSpec):
+                raise ValueError("Not a DispatchSpec")
+            validate_spec(spec, published=True)
+        except Exception as exc:  # malformed input of any shape is a pre-dispatch rejection
+            raise NotSubmitted("Invalid or unpublished approved specification") from exc
+        if (spec.agent != "claude" or not spec.result_branch.startswith("claude/")
+                or spec.repository_id not in config.target_repository_ids
+                or spec.repository_id == config.dispatch_repository_id):
+            raise NotSubmitted("Specification is not assigned to an approved Claude target")
 
     async def _require_published_spec(self, spec):
         config, gh = self.config, self.github
-        content = await gh.get_file(config.dispatch_repository_id, spec_path(spec), spec.spec_sha)
+        content = await gh.get_file(config.dispatch_repository_id, specification_path(spec), spec.spec_sha)
         if content != spec_document(spec):
-            raise InvalidSpec("Approved spec is not published at spec_sha with the expected content")
+            raise NotSubmitted("Approved spec is not published at spec_sha with the expected content")
         tip = await gh.get_ref(config.dispatch_repository_id, f"heads/{config.dispatch_base_branch}")
         if tip is None or not await gh.is_ancestor(config.dispatch_repository_id, spec.spec_sha, tip):
-            raise InvalidSpec("spec_sha is not on the protected dispatch base branch")
+            raise NotSubmitted("spec_sha is not on the protected dispatch base branch")
 
     def mismatch(self, spec, snapshot, number):
         """Return why a PR is not exactly this attempt's pointer PR, or None."""
@@ -414,8 +349,9 @@ class ClaudeTriggerAdapter:
         if tuple(snapshot.files) != ((pointer_path(spec), "added"),):
             return "PR changes more than the pointer file"
         app = config.app_user_id
-        if (not _hex(snapshot.head_sha, 40) or len(snapshot.commits) != 1
-                or tuple(snapshot.commits[0][1:]) != (app, app)):
+        if (not is_sha(snapshot.head_sha) or len(snapshot.commits) != 1
+                or snapshot.commits[0][1] != app
+                or snapshot.commits[0][2] not in ({app} | set(config.extra_committer_ids))):
             return "PR commits are not a single App-authored pointer commit"
         if snapshot.pointer != pointer_bytes(spec, config):
             return "Pointer content does not match the approved identifiers"
