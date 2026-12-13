@@ -49,6 +49,13 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends fonts-dejavu-core fontconfig libfreetype6 libgl1
       - name: Render the Compose prototype screens
         run: gradle -p phase3/android-prototype :ui:renderScreens --max-workers=2
+      - name: Print the renders so they can be reviewed from the job log
+        run: |
+          for f in docs/phase3/screenshots/compose/*.png; do
+            echo "BEGIN-PNG $(basename "$f")"
+            base64 -w 120 "$f"
+            echo "END-PNG"
+          done
       - uses: actions/upload-artifact@v6
         with:
           name: phase3-compose-screens
