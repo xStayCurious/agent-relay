@@ -586,8 +586,9 @@ def create_app(path: str, key: str, provider: Provider = Mock(), *,
             if not current_policy(db, task_id, spec.project):
                 raise HTTPException(409, "Project policy changed")
         try:
+            validate_spec(spec, published=spec.agent == "claude")
             sha = verify(github, spec, policy, pr_number)
-        except (EvidenceError, KeyError, TypeError):
+        except (EvidenceError, ValueError, KeyError, TypeError):
             raise HTTPException(409, "Result did not satisfy GitHub evidence policy") from None
         with connect(path) as db:
             db.execute("BEGIN IMMEDIATE")
@@ -596,6 +597,12 @@ def create_app(path: str, key: str, provider: Provider = Mock(), *,
             if existing is not None and existing != (pr_number, sha):
                 raise HTTPException(409, "A different result was already accepted")
             if existing is None:
+                current = db.execute("""
+                    SELECT t.attempt,a.phase FROM tasks t JOIN execution_attempts a
+                    ON a.task_id=t.id AND a.ordinal=t.attempt WHERE t.id=?
+                """, (task_id,)).fetchone()
+                if current not in ((ordinal, "unknown"), (ordinal, "submitted")):
+                    raise HTTPException(409, "The attempt changed during verification")
                 if db.execute("SELECT 1 FROM follow_ups WHERE attempt_id=? AND phase='submitting'",
                               (attempt_id,)).fetchone():
                     raise HTTPException(409, "Cloud follow-up is still submitting")

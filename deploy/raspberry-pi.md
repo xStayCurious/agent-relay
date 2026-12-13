@@ -83,3 +83,8 @@ install or start these units during the mock upgrade.
   against the installed ARM64 system, including the actual mounts and groups.
   Scope egress on the pilot host. The sample units provide filesystem, process
   and UID isolation, with the role boundary checked at the Unix socket.
+
+Keep `/etc/agentrelay` root-owned and grant each role access only to its own
+config. Use mode `0640` with a role-specific group. Configure GitHub write and
+read grants with distinct scoped App installation tokens. The owner-operation
+and merge sequence is in [the review disposition](phase-2a-review.md).

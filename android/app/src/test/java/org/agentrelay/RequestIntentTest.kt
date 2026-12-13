@@ -29,3 +29,21 @@ class RequestIntentTest {
             .forEach { assertFalse(it, validProject(it)) }
     }
 }
+
+class RequestRestorationTest {
+    @Test fun restoresCursorAndSeparatesProviderStatesFromFailure() {
+        for (status in listOf("submitted", "unknown", "blocked")) {
+            val original = RequestIntent()
+            original.submitted = true
+            original.observe(1)
+            original.advance(2, "running")
+            original.advance(3, status)
+            val restored = RequestIntent(original.id, original.submitted, original.attempt,
+                original.cursor, original.terminal)
+            assertEquals(original.id, restored.id)
+            assertEquals(3L, restored.cursor)
+            assertEquals(status, restored.terminal)
+            assertEquals(RequestAction.RESUME, restored.action)
+        }
+    }
+}

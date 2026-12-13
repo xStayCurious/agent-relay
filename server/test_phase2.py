@@ -190,6 +190,7 @@ class Reader:
     def __init__(self):
         self.spec = None
         self.rename = None
+        self.head = RESULT
         self.check_sha = RESULT
 
     def get(self, path):
@@ -200,17 +201,17 @@ class Reader:
         if path == "repos/example/demo":
             return {"id": 12}
         if "/compare/" in path:
-            return {"status": "ahead", "merge_base_commit": {"sha": SHA}}
+            return {"status": "ahead", "merge_base_commit": {"sha": path.split("/compare/")[1].split("...")[0]}}
         if "/git/ref/" in path:
-            return {"object": {"sha": RESULT}}
+            return {"object": {"sha": self.head}}
         if "/files?" in path:
             file = {"filename": "src/module.py"}
             if self.rename:
                 file["previous_filename"] = self.rename
             return [file]
         spec = self.spec
-        return {"base": {"repo": {"id": 12}, "ref": "main", "sha": SHA},
-                "head": {"repo": {"id": 12}, "ref": spec.result_branch, "sha": RESULT},
+        return {"base": {"repo": {"id": 12}, "ref": "main", "sha": spec.base_sha},
+                "head": {"repo": {"id": 12}, "ref": spec.result_branch, "sha": self.head},
                 "body": f"Task: {spec.task_id}\nAttempt: {spec.attempt_id}\nSpec: {spec.spec_digest}",
                 "state": "open", "draft": False, "changed_files": 1, "user": {"id": 7}}
 
@@ -347,3 +348,116 @@ def test_audited_owner_recovery_creates_new_attempt_and_branch(tmp_path):
             assert db.execute("SELECT actor,subject FROM owner_actions").fetchall() == [
                 ("configured-owner", old)
             ]
+
+
+def test_two_provider_workflow_through_phone_api(tmp_path):
+    from dispatch_contract import Reconciliation, spec_document, specification_path
+    from github_dispatch import SpecPublisher
+
+    path = tmp_path / "relay.db"
+    second = TASK | {"id": "claude-test", "agent": "claude", "dependencies": ["build"]}
+    full = PLAN | {"tasks": [TASK, second], "integration_order": ["build", "claude-test"]}
+    policy = replace(POLICY, agents=frozenset({"codex", "claude"}))
+    root = tmp_path / "cli"
+    root.mkdir()
+    cli = fake_cli(root,
+                   f"plan = {full!r}\n"
+                   "if '--output-last-message' in sys.argv:\n"
+                   "    Path(sys.argv[sys.argv.index('--output-last-message') + 1]).write_text(json.dumps(plan))\n"
+                   "else:\n"
+                   f"    print(json.dumps({{'type':'thread.started','thread_id':{THREAD!r}}}))\n")
+    reader = Reader()
+    git_commit = "c" * 40
+    stored = {}
+
+    class DispatchRepository:
+        async def get_ref(self, repository, ref):
+            assert repository == 100 and ref == "heads/main"
+            return git_commit
+
+        async def get_file(self, repository, path, ref):
+            return stored.get(path)
+
+        async def put_file(self, repository, branch, path, content, message):
+            assert repository == 100 and branch == "main" and path not in stored
+            stored[path] = content
+            return git_commit
+
+        async def is_ancestor(self, repository, ancestor, descendant):
+            return ancestor == descendant == git_commit
+
+    class SimulatedClaudeTrigger:
+        spec = None
+        calls = 0
+
+        async def submit(self, spec):
+            self.calls += 1
+            self.spec = spec
+            from dispatch_contract import validate_spec
+
+            validate_spec(spec, published=True)
+            assert spec.spec_sha == git_commit
+            assert stored[specification_path(spec)] == spec_document(spec)
+            raise TimeoutError("Simulated GitHub lost the PR response")
+
+        async def reconcile(self, spec, reference):
+            assert spec == self.spec
+            return Reconciliation(ReconciliationStatus.FOUND, ExternalRef("github_dispatch_pr", "100:7"))
+
+    claude = SimulatedClaudeTrigger()
+    adapters = {"codex": CodexCloud(cli, {12: "env"}), "claude": claude}
+    with TestClient(main.create_app(path, KEY, planner=manager.CodexManager(cli),
+                                    owner_key=OWNER, projects={PROJECT: policy}, adapters=adapters,
+                                    github=reader, publisher=SpecPublisher(DispatchRepository(), 100, "main")),
+                    headers=OWNER_AUTH) as client:
+        proposal = client.post("/plans", json=BODY).raise_for_status().json()
+        assert client.post("/plans", json=BODY).json() == proposal
+        assert client.post("/plans", json=BODY | {"prompt": "Wrong replay"}).status_code == 409
+        plan_url = f"/plans/{proposal['id']}"
+        tasks = client.post(f"{plan_url}/approve/{proposal['digest']}").raise_for_status().json()["tasks"]
+        first = tasks["build"]
+        events = [json.loads(line) for line in client.get(f"/requests/{first}/events").text.splitlines()]
+        assert events[-1]["status"] == "submitted"
+        with dispatch.connect(path) as db:
+            stored_spec = dispatch.get_attempt(db, first, events[-1]["attempt_id"])[-1]
+        from owner_actions import decode_spec
+
+        reader.spec = decode_spec(stored_spec, events[-1]["attempt_id"])
+        endpoint = f"/executions/{first}/{reader.spec.attempt_id}"
+        client.post(endpoint + "/verify/1").raise_for_status()
+        later = tasks["claude-test"]
+        client.post(f"/tasks/{later}/base/{RESULT}/{uuid4()}").raise_for_status()
+        events = [json.loads(line) for line in client.get(f"/requests/{later}/events").text.splitlines()]
+        assert events[-1]["status"] == "unknown"
+        endpoint = f"/executions/{later}/{events[-1]['attempt_id']}"
+        assert client.post(endpoint + "/reconcile").json()["reference"]["identifier"] == "100:7"
+        assert claude.calls == 1
+        reader.spec = claude.spec
+        reader.check_sha = RESULT
+        # Evidence fixture needs a distinct result head for a task based on RESULT.
+        reader.head = "e" * 40
+        reader.check_sha = reader.head
+        assert client.post(endpoint + "/verify/2").raise_for_status().json()["status"] == "completed"
+        assert all(item["status"] == "completed" for item in client.get(plan_url).json()["tasks"])
+
+
+def test_role_socket_rejects_untrusted_peer(tmp_path):
+    from role_ipc import exchange, service
+
+    async def probe():
+        config = {
+            "relay_uid": os.getuid() + 1,
+            "role_uid": os.getuid() + 2,
+            "binary": str(tmp_path / "never-executed"),
+            "home": str(tmp_path),
+            "cwd": str(tmp_path),
+            "binary_sha256": "a" * 64,
+            "enable_live": True,
+        }
+        path = tmp_path / "role.sock"
+        srv = await asyncio.start_unix_server(service("manager", config), path)
+        async with srv:
+            with pytest.raises(NotSubmitted):
+                await exchange(path, {"method": "propose", "prompt": "must be denied"})
+
+    asyncio.run(probe())

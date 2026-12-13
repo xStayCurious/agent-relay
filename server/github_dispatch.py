@@ -15,10 +15,13 @@ from projects import canonical_project
 class ScopedGitHub:
     """Accept a short-lived installation credential from a trusted caller."""
 
-    def __init__(self, dispatch_id, repositories, installation_token, *, enabled=False):
+    def __init__(self, dispatch_id, repositories, dispatch_token, target_read_token, *, enabled=False):
         self.dispatch_id = dispatch_id
         self.repositories = {key: canonical_project(value) for key, value in repositories.items()}
-        self.token = installation_token
+        if enabled and (not dispatch_token or not target_read_token or dispatch_token == target_read_token):
+            raise ValueError("Separate dispatch-write and target-read credentials are required")
+        self.dispatch_token = dispatch_token
+        self.target_read_token = target_read_token
         self.enabled = enabled
         self.opener = build_opener(NoRedirect())
 
@@ -27,11 +30,12 @@ class ScopedGitHub:
 
         if not self.enabled or repo not in self.repositories or (method != "GET" and repo != self.dispatch_id):
             raise GitHubRejected(403)
+        token = self.dispatch_token if repo == self.dispatch_id else self.target_read_token
         request = Request(
             f"https://api.github.com/repos/{self.repositories[repo]}/{path}",
             data=None if body is None else json.dumps(body).encode(),
             headers={"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28",
-                     "Authorization": f"Bearer {self.token}", "Content-Type": "application/json"},
+                     "Authorization": f"Bearer {token}", "Content-Type": "application/json"},
             method=method,
         )
         try:
