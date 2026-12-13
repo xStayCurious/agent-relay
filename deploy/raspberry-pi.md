@@ -8,18 +8,20 @@ upgrade, installed roles, and live providers require their own verification.
 ## 1. Back up Phase 1
 
 Run from the existing Pi checkout and keep this shell open. Use the current
-Compose project name so the same volume and port are selected. These commands
+Compose project name so the same volume and port are selected. If the existing
+service used an explicit `-p` flag, pass that flag to the initial `ps` command. These commands
 leave Tailscale Serve untouched.
 
 ```bash
 git status --short --branch
+test -z "$(git status --porcelain --untracked-files=no)" || exit 1
 relay_container=$(docker compose ps -q relay)
-test -n "$relay_container"
+test -n "$relay_container" || exit 1
 relay_project=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$relay_container")
 relay_volume=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Name}}{{end}}{{end}}' "$relay_container")
 previous_commit=$(git rev-parse HEAD)
 relay_image=$(docker inspect -f '{{.Image}}' "$relay_container")
-test -n "$relay_volume" && test -n "$relay_project"
+{ test -n "$relay_volume" && test -n "$relay_project"; } || exit 1
 backup_dir=$(mktemp -d "$HOME/agentrelay-backup.XXXXXXXX")
 chmod 700 "$backup_dir"
 printf '%s\n' "$previous_commit" > "$backup_dir/commit"
@@ -54,20 +56,27 @@ this mock-safe deployment. Use the full reviewed SHA from GitHub.
 
 ```bash
 read -rp 'Full reviewed Phase 2A commit SHA: ' release_commit
-git fetch origin main feat/2a-01-durable-codex-dispatch
-git cat-file -e "$release_commit^{commit}"
-git merge-base --is-ancestor "$previous_commit" "$release_commit"
-git switch --detach "$release_commit"
+[[ "$release_commit" =~ ^[0-9a-f]{40}$ ]] || exit 1
+git fetch origin main || exit 1
+git cat-file -e "$release_commit^{commit}" 2>/dev/null || git fetch origin "$release_commit" || exit 1
+git merge-base --is-ancestor "$previous_commit" "$release_commit" || exit 1
+git switch --detach "$release_commit" || exit 1
+test "$(git rev-parse HEAD)" = "$release_commit" || exit 1
+test -z "$(git status --porcelain --untracked-files=no)" || exit 1
 
 sudo install -d -o root -g root -m 0755 /etc/agentrelay
 sudo install -m 0644 deploy/projects.simulation.json /etc/agentrelay/projects.simulation.json
-sudo install -o root -g 10001 -m 0440 /dev/null /etc/agentrelay/relay.key
-sudo install -o root -g 10001 -m 0440 /dev/null /etc/agentrelay/owner.key
-read -rsp 'Existing 64-character relay key: ' relay_key; printf '\n'
-[[ "$relay_key" =~ ^[0-9a-f]{64}$ ]]
-printf '%s\n' "$relay_key" | sudo tee /etc/agentrelay/relay.key >/dev/null
-unset relay_key
-openssl rand -hex 32 | sudo tee /etc/agentrelay/owner.key >/dev/null
+if ! sudo test -f /etc/agentrelay/relay.key; then
+  read -rsp 'Existing 64-character relay key: ' relay_key; printf '\n'
+  [[ "$relay_key" =~ ^[0-9a-f]{64}$ ]] || exit 1
+  sudo install -o root -g 10001 -m 0440 /dev/null /etc/agentrelay/relay.key || exit 1
+  printf '%s\n' "$relay_key" | sudo tee /etc/agentrelay/relay.key >/dev/null || exit 1
+  unset relay_key
+fi
+if ! sudo test -f /etc/agentrelay/owner.key; then
+  sudo install -o root -g 10001 -m 0440 /dev/null /etc/agentrelay/owner.key || exit 1
+  openssl rand -hex 32 | sudo tee /etc/agentrelay/owner.key >/dev/null || exit 1
+fi
 
 export AGENTRELAY_RELAY_KEY_FILE=/etc/agentrelay/relay.key
 export AGENTRELAY_OWNER_KEY_FILE=/etc/agentrelay/owner.key
@@ -123,7 +132,8 @@ result = json.load(urlopen(request, timeout=20))
 assert {item["role"]: (item["uid"], item["relay_uid"]) for item in result["roles"]} == {
     "manager": (10002, 10001), "codex": (10003, 10001), "dispatch": (10004, 10001),
 }
-print("Container peer and all three role identities verified")
+assert all(item["enabled"] is False for item in result["roles"])
+print("Container peer and all three disabled role identities verified")
 PY
 for role in manager codex dispatch; do
   sudo -u "agentrelay-$role" test ! -r /etc/agentrelay/relay.key

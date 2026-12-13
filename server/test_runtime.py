@@ -76,3 +76,81 @@ def test_registry_rejects_duplicate_repo_ids(tmp_path):
     path.write_text(json.dumps({"projects": {"example/demo": raw, "example/second": raw}}))
     with pytest.raises(ValueError, match="Invalid project registry"):
         load_registry(path)
+
+
+def test_role_probe_exposes_disabled_state_to_authorized_peer(tmp_path):
+    import asyncio
+    import os
+    from role_ipc import exchange, service
+    from dispatch_contract import NotSubmitted
+
+    async def probe():
+        path = tmp_path / "role.sock"
+        uid = os.getuid()
+        server = await asyncio.start_unix_server(
+            service("dispatch", {"role_uid": uid, "relay_uid": uid, "enable_live": False}), path
+        )
+        async with server:
+            assert await exchange(path, {"method": "probe"}) == {
+                "role": "dispatch", "uid": uid, "relay_uid": uid, "enabled": False,
+            }
+            with pytest.raises(NotSubmitted):
+                await exchange(path, {"method": "submit"})
+
+    asyncio.run(probe())
+
+
+@pytest.mark.parametrize("changes", [{"state": "closed"}, {"draft": True}, {"body": ""}, {"user": {"id": 999}}])
+def test_result_pr_identity_is_rechecked_after_evidence_reads(changes):
+    import github_evidence
+    from dataclasses import replace
+    from uuid import uuid4
+    from dispatch_contract import DispatchSpec, spec_digest
+    from test_phase2 import Reader, SHA
+
+    class MutatingPR(Reader):
+        reads = 0
+
+        def get(self, path):
+            current = super().get(path)
+            if path.endswith("/pulls/1"):
+                self.reads += 1
+                if self.reads > 1:
+                    return current | changes
+            return current
+
+    reader = MutatingPR()
+    spec = DispatchSpec(str(uuid4()), str(uuid4()), PROJECT, POLICY.repository_id, "main", SHA,
+                        "codex/branch", None, "", "Work", ("src/module.py",), (),
+                        ("Check",), ("Test",), "codex")
+    reader.spec = replace(spec, spec_digest=spec_digest(spec))
+    with pytest.raises(EvidenceError, match="identity changed"):
+        github_evidence.verify(reader, reader.spec, POLICY, 1)
+
+
+def test_pilot_planning_requires_owner_but_simulation_can_propose(tmp_path):
+    from fastapi.testclient import TestClient
+    from test_main import AUTH, BODY, KEY
+    from test_phase2 import OWNER, OWNER_AUTH, PLAN
+    from manager import Plan
+
+    class Planner:
+        async def propose(self, project, prompt, policy):
+            return Plan.model_validate(PLAN)
+
+    shared = {"planner": Planner(), "projects": {PROJECT: POLICY}, "owner_key": OWNER}
+    with TestClient(main.create_app(tmp_path / "pilot", KEY, runtime_mode="pilot", **shared)) as client:
+        assert client.post("/plans", json=BODY, headers=AUTH).status_code == 403
+        assert client.post("/plans", json=BODY, headers=OWNER_AUTH).status_code == 201
+    with TestClient(main.create_app(tmp_path / "simulation", KEY, runtime_mode="simulation", **shared)) as client:
+        assert client.post("/plans", json=BODY, headers=AUTH).status_code == 201
+
+
+def test_dispatcher_rejects_a_pat_before_github_client_construction(tmp_path, monkeypatch):
+    from role_ipc import make_dispatcher
+
+    (tmp_path / "dispatch-token").write_text("ghp_this-is-a-pat")
+    (tmp_path / "target-read-token").write_text("ghs_123456789012345")
+    monkeypatch.setenv("CREDENTIALS_DIRECTORY", str(tmp_path))
+    with pytest.raises(ValueError, match="installation tokens"):
+        make_dispatcher({})

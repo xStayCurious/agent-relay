@@ -27,3 +27,14 @@ Android installation remain manual gates.
 | Earlier Phase 2A APK to Phase 1 relay | Owner verified authentication and mock queued, running and completed |
 | Phase 2A server on Pi 5 and updated APK on device | Pending |
 | Provider login, effective deployed isolation and live two-provider execution | Pending, disabled |
+
+### Deployable orchestration profile
+
+Compose CI exercises the actual simulation overlay through HTTP as the
+Android client uses it. It covers project and text validation, a stable
+proposal ID, separate owner authorization, Codex-to-Claude dependency
+progression and labeled synthetic evidence without GitHub PR links. The
+default Compose smoke still covers the original mock API. The combined
+server suite includes the exact Claude branch and the v1 publisher
+conformance test. The updated debug APK is a CI artifact. Verify Phase 2A
+deployment separately on the owner's Pi before qualifying a live account.

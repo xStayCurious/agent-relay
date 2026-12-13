@@ -17,6 +17,10 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
+def is_installation_token(value):
+    return isinstance(value, str) and re.fullmatch(r"ghs_[A-Za-z0-9_]{12,512}", value) is not None
+
+
 class GitHubReader:
     def __init__(self, token, projects):
         self.token = token
@@ -47,12 +51,21 @@ class GitHubReader:
             raise EvidenceError("GitHub evidence unavailable") from exc
 
 
+def result_identity(pr):
+    return (
+        pr["state"], pr["draft"], pr["user"]["id"], pr["body"], pr["changed_files"],
+        tuple(((pr[key]["repo"] or {}).get("id"), pr[key]["ref"], pr[key]["sha"])
+              for key in ("base", "head")),
+    )
+
+
 def verify(reader, spec, policy, pr_number):
     if not isinstance(pr_number, int) or pr_number < 1 or not policy.required_checks or not policy.result_author_ids:
         raise EvidenceError("Configured PR authors and check identities are required")
     repo = f"repos/{spec.project}"
     prefix = f"{repo}/pulls/{pr_number}"
     pr = reader.get(prefix)
+    identity = result_identity(pr)
     base, head = pr["base"], pr["head"]
     expected = {(spec.repository_id, spec.base_branch), (spec.repository_id, spec.result_branch)}
     actual = {(base["repo"]["id"], base["ref"]), ((head["repo"] or {}).get("id"), head["ref"])}
@@ -90,8 +103,8 @@ def verify(reader, spec, policy, pr_number):
         if len(matches) != 1 or matches[0]["head_sha"] != head_sha or matches[0]["conclusion"] != "success":
             raise EvidenceError("Required CI is not green on the result SHA")
     fresh = reader.get(prefix)
-    if fresh["head"]["sha"] != head_sha or fresh["base"]["sha"] != spec.base_sha:
-        raise EvidenceError("PR moved during verification")
+    if result_identity(fresh) != identity:
+        raise EvidenceError("PR identity changed during verification")
     return head_sha
 
 

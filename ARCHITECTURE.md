@@ -93,3 +93,20 @@ The optional private role sockets use distinct UIDs, separate homes, peer
 credential checks and root-owned hash-pinned binaries. The shipped factory
 does not start or connect a live role. Deployment verification is a separate
 gate. See the [Raspberry Pi procedure](deploy/raspberry-pi.md).
+
+## Deployment modes
+
+`factory()` defaults to the Phase 1-compatible mock. The explicit simulation
+overlay reads a protected project registry and separate key files, serves
+the orchestration routes, and constructs deterministic local providers.
+Result and prerequisite verification use synthetic repository data, and plan
+snapshots label the evidence as simulated. SQLite binds a plan to its runtime
+mode so a simulation plan cannot be claimed by a live worker.
+
+The role-check overlay mounts only the three Unix sockets. It requires the
+fixed Linux peer UIDs and verifies that all three roles are disabled. The
+separate owner-gated pilot overlay wires the role clients, the GitHub
+specification publisher through the dispatcher, and a repository-allowlisted
+read-only GitHub App installation credential. Only the enabled roles in the
+pilot registry may start. Keep pilot credentials and activation flags out of
+simulation and default Compose deployments.

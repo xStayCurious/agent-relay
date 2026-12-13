@@ -59,6 +59,7 @@ def mint(args):
     if (not isinstance(token, str) or not token.startswith("ghs_")
             or any(grants.get(name) != level for name, level in permissions.items())
             or any(name not in set(permissions) | {"metadata"} for name in grants)
+            or grants.get("metadata", "read") != "read"
             or {repo["id"] for repo in result.get("repositories", [])} != set(args.repo)):
         raise ValueError("GitHub returned unexpected token grants")
     return token, result["expires_at"]

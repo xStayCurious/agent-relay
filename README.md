@@ -29,3 +29,9 @@ a simulated CLI and GitHub evidence.
 For the existing Raspberry Pi install, use the [mock-only upgrade
 procedure](deploy/raspberry-pi.md). It preserves the named SQLite volume and
 the Tailscale Serve configuration.
+
+The optional simulation Compose profile supports the Android **Orchestration**
+tab, including separate owner approval, simulated Codex and Claude tasks and
+local evidence verification. It keeps provider access disabled. See the
+[Pi deployment](deploy/raspberry-pi.md) and the
+[Claude trigger pilot checklist](docs/claude-trigger.md).

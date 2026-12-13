@@ -102,10 +102,13 @@ class ClaudeClient:
 def make_dispatcher(config):
     from claude_trigger import ClaudeTriggerAdapter, ClaudeTriggerConfig
     from github_dispatch import ScopedGitHub, SpecPublisher
+    from github_evidence import is_installation_token
 
     credentials = Path(os.environ["CREDENTIALS_DIRECTORY"])
     dispatch_token = (credentials / "dispatch-token").read_text().strip()
     target_token = (credentials / "target-read-token").read_text().strip()
+    if not all(is_installation_token(token) for token in (dispatch_token, target_token)):
+        raise ValueError("Dispatcher credentials must be GitHub App installation tokens")
     repositories = {int(repo): name for repo, name in config["repositories"].items()}
     dispatch_id = config["dispatch_repository_id"]
     trigger = ClaudeTriggerConfig(dispatch_id, config["app_user_id"],
@@ -140,7 +143,8 @@ def service(role, config):
                 data = json.loads(await reader.readline())
             method = data.get("method")
             if method == "probe":
-                writer.write(frame({"value": {"role": role, "uid": os.geteuid(), "relay_uid": relay_uid}}))
+                writer.write(frame({"value": {"role": role, "uid": os.geteuid(), "relay_uid": relay_uid,
+                                              "enabled": enabled}}))
                 return
             if lock.locked() or not enabled:
                 raise NotSubmitted("Role is unavailable")

@@ -18,14 +18,25 @@ refer to earlier heads. The updated heads need another independent review.
 | #5 L7 | Android handles submitted, unknown, blocked and failed, polls task snapshots, shows verified PRs, and saves request identity across recreation. Android Keystore protects saved credentials. |
 | #5 L8 | Open live gates include CLI schema compatibility, Cloud turn duration, pinned GitHub behavior and App-identified checks on real disposable repositories. |
 | #5 L9 | Require human review and a clean rerun of trusted CI. Check identity and SHA alone cannot establish that in-scope test changes preserve test coverage. |
-| #6 contract compatibility | [Issue #2](https://github.com/xStayCurious/agent-relay/issues/2) assigns the update to Claude. The existing #6 head uses its previous serialization and local exceptions. The relay has a scoped REST client, immutable publisher and a credential-free two-provider simulation. The current #6 head is not part of that simulation. The conformance test in the integration suite runs when that module is present and intentionally fails with the pre-v1 adapter. |
+| #6 contract compatibility | [Issue #2](https://github.com/xStayCurious/agent-relay/issues/2) assigns the update to Claude. The reviewed #6 head uses the v1 serializer and shared outcomes. The combined suite includes the publisher/adapter conformance test. |
+
+## Deployment wiring review
+
+| Finding | Disposition |
+| --- | --- |
+| Factory, registry, owner key | Explicit Compose modes use the packaged factory, with protected config and distinct file-mounted relay and owner keys. Missing inputs or invalid role activation prevent startup. |
+| Pi sockets | Role-check uses UID/GID 10001 for the relay, fixed role UIDs, strict Unix socket ownership, an authenticated probe and a disabled-state check. Run the Pi verification before any live provider pilot. |
+| GitHub evidence credential | Target reader is a scoped, expiring App token without write permissions. The dispatcher writer is separate and confined to the dispatch repository. See the mint/install procedure. |
+| Approved text / Android approval | Shared validation rejects control and bidi formatting characters before plan approval and before dispatch. Pilot proposal generation also needs the owner key. |
+| GitHub snapshot consistency | Dispatch and result readers recheck the security-relevant PR identity after reading evidence. Lazy GitHub mergeability changes are excluded. Known validation rejections can be definite; ambiguous failures remain uncertain. |
+| Independent #6 review | At `afc524a`, 174 tests passed independently. A competing create-ref outcome can be falsely definite, and an inconsistent commit SHA can reconcile as FOUND. Both regressions are recorded on #6 and #2, under Claude ownership. The v1 shared-contract conformance itself passes. |
 
 ## Merge sequence
 
-1. Independently review the updated contract in [#3](https://github.com/xStayCurious/agent-relay/pull/3), re-run checks and obtain owner approval before merging it.
-2. Claude updates only the three paths assigned in [#2](https://github.com/xStayCurious/agent-relay/issues/2), then retargets [#6](https://github.com/xStayCurious/agent-relay/pull/6) to current main. Retarget [#5](https://github.com/xStayCurious/agent-relay/pull/5) to current main once #3 is included. Test both updated adapter implementations together with the shared publisher in a temporary integration checkout. Obtain independent review on the updated #6 and owner approval before merging #6.
-3. Update #5 from main so its CI includes the merged Claude adapter. Review the final combined diff independently, run the full simulation and Android checks, and obtain owner approval before merging #5. Keep the shipped service mock-only.
-4. After the [mock-only Pi upgrade](raspberry-pi.md), verify the deployed server and current APK separately. A live disposable-repository pilot is a separate owner authorization after the documented terms, permissions, provider authentication and isolation checks.
+1. Review the updated Unicode contract in [#3](https://github.com/xStayCurious/agent-relay/pull/3), confirm its checks and obtain owner approval.
+2. Resolve the independent findings in [#6](https://github.com/xStayCurious/agent-relay/pull/6). Rebase or retarget #6 after #3 enters main. Re-run the independent review on the revised head and obtain owner approval.
+3. After #6 is included in main, retarget [#5](https://github.com/xStayCurious/agent-relay/pull/5) to main and update it from main so the Claude-owned commits disappear from the review diff. Run combined tests, Compose, and Android CI; obtain independent review of deployment changes and owner approval before merging #5.
+4. Exercise the [mock-safe Pi simulation](raspberry-pi.md) and installed role-check separately. Qualify each live provider only after the documented App permissions, account, terms and effective Pi isolation gates and separate authorization.
 
 ## Owner API operations
 

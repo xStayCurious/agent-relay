@@ -10,7 +10,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from dispatch_contract import is_sha, safe_approved_text, safe_path, valid_branch
-from github_evidence import GitHubReader
+from github_evidence import GitHubReader, is_installation_token
 from manager import ProjectPolicy
 from projects import canonical_project
 from role_ipc import ClaudeClient, CodexClient, PlannerClient, exchange
@@ -87,7 +87,7 @@ def load_registry(filename):
     return policies
 
 
-def role_wiring():
+def role_wiring(required_roles):
     relay_uid = os.getuid()
     if relay_uid != 10001:
         raise ValueError("Role mode requires relay UID 10001")
@@ -104,8 +104,9 @@ def role_wiring():
         async def check(role, uid):
             async with asyncio.timeout(5):
                 result = await exchange(paths[role], {"method": "probe"})
-            if result != {"role": role, "uid": uid, "relay_uid": relay_uid}:
-                raise ValueError("Unexpected role UID")
+            if result != {"role": role, "uid": uid, "relay_uid": relay_uid,
+                          "enabled": role in required_roles}:
+                raise ValueError("Unexpected role UID or activation state")
             return result
 
         return {"roles": await asyncio.gather(*(check(role, uid) for role, uid in roles.items()))}
@@ -142,11 +143,17 @@ def options(env=None):
         kwargs.update(planner=SimulatedPlanner(), github=simulation, publisher=simulation, simulator=simulation,
                       adapters={name: SimulatedAdapter(name) for name in ("codex", "claude")})
     else:
-        paths, probes = role_wiring()
+        required = set()
+        if mode == "pilot":
+            agents = set().union(*(policy.agents for policy in policies.values()))
+            required = {"manager"} | ({"codex"} if "codex" in agents else set()) | (
+                {"dispatch"} if "claude" in agents else set()
+            )
+        paths, probes = role_wiring(required)
         kwargs["probes"] = probes
         if mode == "pilot":
             token = credential(env, "RELAY_GITHUB_READ_TOKEN", required=True, file_only=True)
-            if not re.fullmatch(r"ghs_[A-Za-z0-9_]{12,512}", token):
+            if not is_installation_token(token):
                 raise ValueError("Use a short-lived GitHub App installation token")
             claude = ClaudeClient(paths["dispatch"])
             kwargs.update(planner=PlannerClient(paths["manager"]),

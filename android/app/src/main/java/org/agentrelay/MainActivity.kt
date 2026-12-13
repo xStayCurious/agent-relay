@@ -129,7 +129,7 @@ private fun Chat() {
                 scope.launch {
                     try {
                         val request = JSONObject().put("id", id).put("project", project).put("prompt", prompt)
-                        post(URI("https://$host/plans"), token, request.toString())
+                        post(URI("https://$host/plans"), token, request.toString(), ownerKey.takeIf { ownerReady })
                         loadPlan()
                     } catch (e: IOException) {
                         failure = e.message ?: "Could not submit the request."

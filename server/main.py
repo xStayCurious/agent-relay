@@ -334,6 +334,8 @@ def create_app(path: str, key: str, provider: Provider = Mock(), *,
 
     @owner_routes.post("/plans", status_code=201)
     async def propose(http_request: HttpRequest):
+        if runtime_mode == "pilot":
+            require_owner(http_request.headers.get("X-AgentRelay-Owner-Key", ""))
         if planner is None:
             raise HTTPException(503, "Project manager disabled")
         try:
