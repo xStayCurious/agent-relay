@@ -1,18 +1,16 @@
 # Resume here
 
-PR #1 is ready for independent follow-up once both Check jobs are green. Keep it open until that review is complete. Compare the current head with the review disposition on the PR. Android now distinguishes resuming a connection from retrying a failed attempt. Both preserve the task ID in the current activity.
+PR #1 merged at `6c7a27a`. The shared v1 provider contract is in
+[PR #3](https://github.com/xStayCurious/agent-relay/pull/3). The server and
+Android integration are in [PR #5](https://github.com/xStayCurious/agent-relay/pull/5).
+Claude owns the three [issue #2](https://github.com/xStayCurious/agent-relay/issues/2)
+paths in [PR #6](https://github.com/xStayCurious/agent-relay/pull/6). The
+published #6 head needs to adopt the v1 contract before the two adapters can
+pass combined conformance. See the [review dispositions and merge sequence](deploy/phase-2a-review.md).
 
-Keep live adapters disabled. Read FEASIBILITY.md and ARCHITECTURE.md for the provider, repository scope and OS confinement gates. The next independent tasks remain P0-01 (verify provider terms, scheduled task scopes and limits) and P1-01 (preserve mock request identity across activity recreation) in .agents/tasks. No real account test is authorized by the mock PR.
-
-## Phase 2A
-
-PR #1 merged at `6c7a27a`. Prerequisite [PR #3](https://github.com/xStayCurious/agent-relay/pull/3)
-defines the adapter contract. Claude has independent file ownership in
-[issue #2](https://github.com/xStayCurious/agent-relay/issues/2).
-[Issue #4](https://github.com/xStayCurious/agent-relay/issues/4) tracks durable
-dispatch, Codex Cloud and the manager. Review the prerequisite before the
-stacked implementation. Keep live providers disabled pending documented
-account, terms, permissions and Raspberry Pi isolation verification.
+Keep the shipped relay mock-only. Live activation requires the documented
+account, permissions, terms and Raspberry Pi isolation verification plus
+independent review and owner approval.
 
 ## Owner deployment evidence
 

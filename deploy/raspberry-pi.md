@@ -64,12 +64,13 @@ The default Compose and app factory are mock-only. The example systemd socket
 units in `deploy/systemd` are for a separately reviewed provider pilot. Do not
 install or start these units during the mock upgrade.
 
-- Reserve a Linux user and group each for `agentrelay`, `agentrelay-manager`
+- Reserve a Linux user and group each for `agentrelay`, `agentrelay-manager`,
   `agentrelay-codex` and `agentrelay-dispatch`. Give each role its own private state and working
   directory. Use a root-owned application tree and pinned release binaries.
 - Role config lives in `/etc/agentrelay/{manager,codex,dispatch}.json` and is root-owned.
-  Configure `role_uid`, `relay_uid`, `binary`, `binary_sha256`, `home`,
-  `cwd` and `enable_live: false`. Manager `projects` holds the allowlisted
+  Configure `role_uid`, `relay_uid` and `enable_live: false` for every role.
+  The manager and Codex roles also require `binary`, `binary_sha256`, `home`
+  and `cwd`. Manager `projects` holds the allowlisted
   context for each project. Codex `environments` maps numeric repository IDs
   to saved environments. The relay can use `PlannerClient` and `CodexClient`
   from `server/role_ipc.py` after running under the designated relay UID.
