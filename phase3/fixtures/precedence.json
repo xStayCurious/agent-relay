@@ -1,0 +1,27 @@
+{
+  "layers_low_to_high": ["account", "project", "profile", "session", "task"],
+  "cases": [
+    {"name": "defaults only", "layers": {"account": {"model": "m-a", "effort": "low"}},
+     "values": {"model": "m-a", "effort": "low"}, "provenance": {"model": "account", "effort": "account"}},
+    {"name": "project beats account", "layers": {"account": {"model": "m-a"}, "project": {"model": "m-b"}},
+     "values": {"model": "m-b"}, "provenance": {"model": "project"}},
+    {"name": "profile beats project", "layers": {"project": {"model": "m-b"}, "profile": {"model": "m-c"}},
+     "values": {"model": "m-c"}, "provenance": {"model": "profile"}},
+    {"name": "session beats profile", "layers": {"profile": {"model": "m-c"}, "session": {"model": "m-d"}},
+     "values": {"model": "m-d"}, "provenance": {"model": "session"}},
+    {"name": "task beats everything", "layers": {"account": {"model": "m-a"}, "project": {"model": "m-b"},
+      "profile": {"model": "m-c"}, "session": {"model": "m-d"}, "task": {"model": "m-e"}},
+     "values": {"model": "m-e"}, "provenance": {"model": "task"}},
+    {"name": "fields resolve independently", "layers": {"profile": {"model": "m-c", "effort": "high"},
+      "task": {"model": "m-e"}},
+     "values": {"model": "m-e", "effort": "high"}, "provenance": {"model": "task", "effort": "profile"}},
+    {"name": "null does not unset a lower value", "layers": {"project": {"effort": "low"}, "task": {"effort": null}},
+     "values": {"effort": "low"}, "provenance": {"effort": "project"}},
+    {"name": "auto is a real value that overrides", "layers": {"project": {"model": "m-b"}, "task": {"model": "auto"}},
+     "values": {"model": "auto"}, "provenance": {"model": "task"}}
+  ],
+  "errors": [
+    {"name": "unknown layer", "layers": {"mystery": {"model": "m-a"}}},
+    {"name": "unknown field", "layers": {"task": {"temperature": 0.2}}}
+  ]
+}

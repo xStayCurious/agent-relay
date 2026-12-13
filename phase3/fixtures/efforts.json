@@ -1,0 +1,25 @@
+{
+  "catalog": [
+    {"id": "model-wide", "source": "discovered", "availability": "available",
+     "efforts": ["low", "medium", "high", "max"], "default_effort": "medium"},
+    {"id": "model-narrow", "source": "discovered", "availability": "available",
+     "efforts": ["low", "high"], "default_effort": "high"},
+    {"id": "model-noeffort", "source": "discovered", "availability": "available", "efforts": [], "default_effort": null},
+    {"id": "model-gone", "source": "discovered", "availability": "unavailable", "efforts": ["low"], "default_effort": "low"},
+    {"id": "model-manual", "source": "manual", "availability": "unverified", "efforts": ["low"], "default_effort": "low"}
+  ],
+  "cases": [
+    {"model": "model-wide", "effort": "max", "allow_unverified": false, "outcome": "ok", "effective": "max"},
+    {"model": "model-wide", "effort": null, "allow_unverified": false, "outcome": "ok", "effective": "medium"},
+    {"model": "model-narrow", "effort": "medium", "allow_unverified": false, "outcome": "effort_unsupported"},
+    {"model": "model-narrow", "effort": "max", "allow_unverified": false, "outcome": "effort_unsupported"},
+    {"model": "model-noeffort", "effort": "low", "allow_unverified": false, "outcome": "effort_unsupported"},
+    {"model": "model-noeffort", "effort": null, "allow_unverified": false, "outcome": "ok", "effective": null},
+    {"model": "model-gone", "effort": "low", "allow_unverified": true, "outcome": "unavailable"},
+    {"model": "model-manual", "effort": "low", "allow_unverified": false, "outcome": "unavailable"},
+    {"model": "model-manual", "effort": "low", "allow_unverified": true, "outcome": "ok", "effective": "low"},
+    {"model": "model-missing", "effort": null, "allow_unverified": true, "outcome": "unknown_model"},
+    {"model": "model-wide", "effort": "Max", "allow_unverified": false, "outcome": "effort_unsupported"},
+    {"model": "model-wide", "effort": "", "allow_unverified": false, "outcome": "effort_unsupported"}
+  ]
+}

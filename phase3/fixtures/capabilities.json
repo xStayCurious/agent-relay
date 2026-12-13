@@ -1,0 +1,394 @@
+{
+ "claude_followup": {
+  "cells": {
+   "account_identity": {
+    "note": "",
+    "support": "unknown"
+   },
+   "auth_status": {
+    "note": "claude auth status",
+    "support": "documented"
+   },
+   "branch": {
+    "note": "--fork-session cannot fork a cloud session",
+    "support": "unsupported"
+   },
+   "cancel": {
+    "note": "",
+    "support": "unsupported"
+   },
+   "change_model_on_follow_up": {
+    "note": "The CLI only queues a message",
+    "support": "unknown"
+   },
+   "confirm_effective_config": {
+    "note": "",
+    "support": "unknown"
+   },
+   "discover_environments": {
+    "note": "",
+    "support": "unknown"
+   },
+   "discover_models": {
+    "note": "Interactive picker only; the models API needs an API key",
+    "support": "unsupported"
+   },
+   "executor_slots": {
+    "note": "",
+    "support": "unsupported"
+   },
+   "follow_up": {
+    "note": "Queues one message, no reply returned",
+    "support": "documented"
+   },
+   "import_by_id": {
+    "note": "session_ or cse_ identifier",
+    "support": "documented"
+   },
+   "import_by_url": {
+    "note": "claude.ai/code/<id>",
+    "support": "documented"
+   },
+   "inspect_conversation": {
+    "note": "A send is the only probe",
+    "support": "unsupported"
+   },
+   "list_conversations": {
+    "note": "Interactive picker and claude.ai only",
+    "support": "unsupported"
+   },
+   "open_in_provider": {
+    "note": "https://claude.ai/code/<id>",
+    "support": "documented"
+   },
+   "set_effort_on_start": {
+    "note": "Existing sessions only",
+    "support": "unsupported"
+   },
+   "set_model_on_start": {
+    "note": "Existing sessions only",
+    "support": "unsupported"
+   }
+  },
+  "display_name": "Claude Cloud follow-up (official CLI)",
+  "gates": [
+   "terms_clearance",
+   "isolated_role",
+   "relay_host_claude_login_decision"
+  ],
+  "policy_disabled": "",
+  "relay_login_required": true
+ },
+ "claude_local": {
+  "cells": {
+   "account_identity": {
+    "note": "",
+    "support": "unknown"
+   },
+   "auth_status": {
+    "note": "",
+    "support": "documented"
+   },
+   "branch": {
+    "note": "--fork-session",
+    "support": "documented"
+   },
+   "cancel": {
+    "note": "",
+    "support": "unsupported"
+   },
+   "change_model_on_follow_up": {
+    "note": "",
+    "support": "documented"
+   },
+   "confirm_effective_config": {
+    "note": "",
+    "support": "unknown"
+   },
+   "discover_environments": {
+    "note": "",
+    "support": "unsupported"
+   },
+   "discover_models": {
+    "note": "",
+    "support": "unsupported"
+   },
+   "executor_slots": {
+    "note": "",
+    "support": "unsupported"
+   },
+   "follow_up": {
+    "note": "",
+    "support": "documented"
+   },
+   "import_by_id": {
+    "note": "",
+    "support": "documented"
+   },
+   "import_by_url": {
+    "note": "",
+    "support": "unsupported"
+   },
+   "inspect_conversation": {
+    "note": "",
+    "support": "unknown"
+   },
+   "list_conversations": {
+    "note": "claude --resume picker",
+    "support": "documented"
+   },
+   "open_in_provider": {
+    "note": "",
+    "support": "unsupported"
+   },
+   "set_effort_on_start": {
+    "note": "--effort",
+    "support": "documented"
+   },
+   "set_model_on_start": {
+    "note": "--model",
+    "support": "documented"
+   }
+  },
+  "display_name": "Claude local session (relay host)",
+  "gates": [],
+  "policy_disabled": "model-driven code on the relay host is out of the Phase 2A security model",
+  "relay_login_required": true
+ },
+ "claude_trigger": {
+  "cells": {
+   "account_identity": {
+    "note": "",
+    "support": "unknown"
+   },
+   "auth_status": {
+    "note": "No relay-visible signal",
+    "support": "unknown"
+   },
+   "branch": {
+    "note": "",
+    "support": "unsupported"
+   },
+   "cancel": {
+    "note": "",
+    "support": "unsupported"
+   },
+   "change_model_on_follow_up": {
+    "note": "",
+    "support": "unsupported"
+   },
+   "confirm_effective_config": {
+    "note": "Slot values are owner-declared",
+    "support": "unsupported"
+   },
+   "discover_environments": {
+    "note": "Declare executor slots manually",
+    "support": "unsupported"
+   },
+   "discover_models": {
+    "note": "Model is fixed on the owner's scheduled task",
+    "support": "unsupported"
+   },
+   "executor_slots": {
+    "note": "One scheduled task per model and effort",
+    "support": "documented"
+   },
+   "follow_up": {
+    "note": "Every event starts a new session",
+    "support": "unsupported"
+   },
+   "import_by_id": {
+    "note": "Not applicable to new automated sessions",
+    "support": "unsupported"
+   },
+   "import_by_url": {
+    "note": "",
+    "support": "unsupported"
+   },
+   "inspect_conversation": {
+    "note": "",
+    "support": "unsupported"
+   },
+   "list_conversations": {
+    "note": "Sessions are not returned to AgentRelay",
+    "support": "unsupported"
+   },
+   "open_in_provider": {
+    "note": "No session handle",
+    "support": "unsupported"
+   },
+   "set_effort_on_start": {
+    "note": "Per scheduled task; pick an executor slot",
+    "support": "unsupported"
+   },
+   "set_model_on_start": {
+    "note": "Per scheduled task; pick an executor slot",
+    "support": "unsupported"
+   }
+  },
+  "display_name": "Claude Cloud (GitHub trigger)",
+  "gates": [
+   "terms_clearance",
+   "scoped_apps",
+   "owner_approved_pilot"
+  ],
+  "policy_disabled": "",
+  "relay_login_required": false
+ },
+ "codex_cloud": {
+  "cells": {
+   "account_identity": {
+    "note": "",
+    "support": "unknown"
+   },
+   "auth_status": {
+    "note": "login status",
+    "support": "locally_verified"
+   },
+   "branch": {
+    "note": "Cloud exec rejects fork",
+    "support": "unsupported"
+   },
+   "cancel": {
+    "note": "Interrupt only while connected",
+    "support": "locally_verified"
+   },
+   "change_model_on_follow_up": {
+    "note": "Cloud resume ignores a model override",
+    "support": "unsupported"
+   },
+   "confirm_effective_config": {
+    "note": "exec --json prints only the thread ID",
+    "support": "unknown"
+   },
+   "discover_environments": {
+    "note": "No CLI listing; enter the environment ID manually",
+    "support": "unknown"
+   },
+   "discover_models": {
+    "note": "Only a bundled, non-account catalog is visible offline",
+    "support": "unknown"
+   },
+   "executor_slots": {
+    "note": "",
+    "support": "unsupported"
+   },
+   "follow_up": {
+    "note": "Resume by thread UUID; fails while a turn is active",
+    "support": "locally_verified"
+   },
+   "import_by_id": {
+    "note": "Thread UUID only",
+    "support": "locally_verified"
+   },
+   "import_by_url": {
+    "note": "URL format undocumented; paste the thread UUID",
+    "support": "unknown"
+   },
+   "inspect_conversation": {
+    "note": "",
+    "support": "unknown"
+   },
+   "list_conversations": {
+    "note": "",
+    "support": "unknown"
+   },
+   "open_in_provider": {
+    "note": "",
+    "support": "unknown"
+   },
+   "set_effort_on_start": {
+    "note": "The cloud CLI passes no reasoning effort",
+    "support": "unsupported"
+   },
+   "set_model_on_start": {
+    "note": "Applied at thread creation only",
+    "support": "locally_verified"
+   }
+  },
+  "display_name": "Codex Cloud (official CLI)",
+  "gates": [
+   "terms_clearance",
+   "isolated_role",
+   "owner_approved_pilot"
+  ],
+  "policy_disabled": "",
+  "relay_login_required": false
+ },
+ "codex_local": {
+  "cells": {
+   "account_identity": {
+    "note": "account/read in app-server schema",
+    "support": "locally_verified"
+   },
+   "auth_status": {
+    "note": "",
+    "support": "locally_verified"
+   },
+   "branch": {
+    "note": "thread/fork",
+    "support": "locally_verified"
+   },
+   "cancel": {
+    "note": "",
+    "support": "locally_verified"
+   },
+   "change_model_on_follow_up": {
+    "note": "",
+    "support": "locally_verified"
+   },
+   "confirm_effective_config": {
+    "note": "Thread start response",
+    "support": "locally_verified"
+   },
+   "discover_environments": {
+    "note": "",
+    "support": "unsupported"
+   },
+   "discover_models": {
+    "note": "model/list in app-server schema",
+    "support": "locally_verified"
+   },
+   "executor_slots": {
+    "note": "",
+    "support": "unsupported"
+   },
+   "follow_up": {
+    "note": "",
+    "support": "locally_verified"
+   },
+   "import_by_id": {
+    "note": "",
+    "support": "locally_verified"
+   },
+   "import_by_url": {
+    "note": "",
+    "support": "unsupported"
+   },
+   "inspect_conversation": {
+    "note": "thread/read",
+    "support": "locally_verified"
+   },
+   "list_conversations": {
+    "note": "thread/list",
+    "support": "locally_verified"
+   },
+   "open_in_provider": {
+    "note": "",
+    "support": "unsupported"
+   },
+   "set_effort_on_start": {
+    "note": "",
+    "support": "locally_verified"
+   },
+   "set_model_on_start": {
+    "note": "",
+    "support": "locally_verified"
+   }
+  },
+  "display_name": "Codex local session (relay host)",
+  "gates": [],
+  "policy_disabled": "model-driven code on the relay host is out of the Phase 2A security model",
+  "relay_login_required": true
+ }
+}

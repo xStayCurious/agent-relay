@@ -1,0 +1,63 @@
+name: Phase 3 prototypes
+on:
+  push:
+    paths: ['phase3/**', 'docs/phase3/**', '.github/workflows/phase3.yml']
+  pull_request:
+    paths: ['phase3/**', 'docs/phase3/**', '.github/workflows/phase3.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  python-models:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: python -m pip install pytest==8.4.1
+      - run: python -m pytest -q
+        working-directory: phase3/python
+      - name: Capability fixture is up to date
+        run: |
+          python -m agentrelay_config.export
+          git diff --exit-code -- ../fixtures/capabilities.json
+        working-directory: phase3/python
+  kotlin-core:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v5
+        with:
+          gradle-version: '8.9'
+      - run: gradle -p phase3/android-prototype :core:test --max-workers=2
+  compose-screens:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v5
+        with:
+          gradle-version: '8.9'
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends fonts-dejavu-core fontconfig libfreetype6 libgl1
+      - name: Render the Compose prototype screens
+        run: gradle -p phase3/android-prototype :ui:renderScreens --max-workers=2
+      - name: Print the renders so they can be reviewed from the job log
+        run: |
+          for f in docs/phase3/screenshots/compose/*.png; do
+            echo "BEGIN-PNG $(basename "$f")"
+            base64 -w 120 "$f"
+            echo "END-PNG"
+          done
+      - uses: actions/upload-artifact@v6
+        with:
+          name: phase3-compose-screens
+          path: docs/phase3/screenshots/compose/*.png
+          if-no-files-found: error
