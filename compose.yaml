@@ -1,0 +1,16 @@
+services:
+  relay:
+    build: ./server
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      RELAY_KEY: ${RELAY_KEY:?set a private relay key}
+    ports:
+      - "127.0.0.1:8765:8765"
+    volumes:
+      - data:/data
+volumes:
+  data:
