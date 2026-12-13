@@ -44,7 +44,7 @@ POLICY = OwnerPolicy(allowed_repositories=frozenset({REPO}), approval_floor=Appr
 CSS = """
 body{margin:0;background:#e9ebf0;font-family:Inter,'DejaVu Sans',sans-serif}
 .wrap{display:flex;flex-wrap:wrap;gap:24px;padding:24px}
-.phone{width:360px;height:740px;background:#fff;border:1px solid #c5c8d0;border-radius:18px;overflow:hidden;display:flex;flex-direction:column;box-shadow:0 2px 8px #0002}
+.phone{width:360px;min-height:740px;background:#fff;border:1px solid #c5c8d0;border-radius:18px;overflow:hidden;display:flex;flex-direction:column;box-shadow:0 2px 8px #0002}
 .bar{background:#2f5da8;color:#fff;padding:14px;font-size:17px;font-weight:600}
 .body{flex:1;overflow:hidden;font-size:13px;color:#1b1b1f}
 .nav{display:flex;border-top:1px solid #d0d3da;background:#f3f4f8}
@@ -222,9 +222,17 @@ def conversations_screen():
         cls = "bad" if bad else ("warnt" if c.state is State.UNVERIFIED else "ok")
         project = {PROJECT: "Example demo", OTHER: "Example docs", None: "Not bound to a project"}[c.project_id]
         link = "Open in claude.ai" if c.provider == "claude_followup" else "Open in Codex (link format unknown)"
+        if bad:
+            actions = "Cannot receive instructions"
+        elif c.project_id is None:
+            actions = "Bind to a project first · Rename · Folder · " + link
+        elif c.project_id != PROJECT:
+            actions = "Belongs to another project · Rename · Folder · " + link
+        else:
+            actions = "Use · Rename · Folder · " + link
         cards += (f'<div class="card"><b>{e(c.title)}</b> {tag(c.state.value.title(), cls)}'
                   f'<div class="m">{e(descriptor(c.provider).display_name)} · {project} · {c.origin}</div>'
-                  f'<div class="link">{"Cannot receive instructions" if bad else "Use · Rename · Move · " + link}</div></div>')
+                  f'<div class="link">{actions}</div></div>')
     top = ('<div class="sec"><div class="h">Import by identifier</div>' + sel("Codex thread UUID or Claude session ID / claude.ai/code URL",
            "https://claude.ai/code/session_01AB…") + '<div class="m">Import only records the reference. It is unverified and unbound until you choose a project.</div></div>')
     return phone("Cloud conversations", "More", top + '<div class="sec"><div class="h">Saved conversations</div>' + cards + "</div>")

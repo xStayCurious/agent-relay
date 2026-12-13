@@ -213,7 +213,13 @@ fun ConversationsScreen() {
                     val project = c.projectId?.let { if (it == "proj-demo") "Example demo" else "Example docs" } ?: "Not bound to a project"
                     Text("${Sample.providers.getValue(c.provider).displayName} · $project · ${c.origin}", fontSize = 11.sp, color = Muted)
                     val open = if (c.provider == "claude_followup") "Open in claude.ai" else "Open in Codex (link format unknown)"
-                    Text(if (bad) "Cannot receive instructions" else "Use · Rename · Move · $open", fontSize = 11.sp, color = if (bad) Muted else Accent)
+                    val actions = when {
+                        bad -> "Cannot receive instructions"
+                        c.projectId == null -> "Bind to a project first · Rename · Folder · $open"
+                        c.projectId != "proj-demo" -> "Belongs to another project · Rename · Folder · $open"
+                        else -> "Use · Rename · Folder · $open"
+                    }
+                    Text(actions, fontSize = 11.sp, color = if (bad) Muted else Accent)
                 }
             }
         }

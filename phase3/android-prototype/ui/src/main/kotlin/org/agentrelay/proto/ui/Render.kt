@@ -9,8 +9,8 @@ import org.agentrelay.proto.Selections
 import org.jetbrains.skia.EncodedImageFormat
 import java.io.File
 
-private fun render(dir: File, name: String, content: @Composable () -> Unit) {
-    val scene = ImageComposeScene(width = 720, height = 1480, density = Density(2f)) { content() }
+private fun render(dir: File, name: String, height: Int = 1480, content: @Composable () -> Unit) {
+    val scene = ImageComposeScene(width = 720, height = height, density = Density(2f)) { content() }
     scene.render()
     val image = scene.render()
     File(dir, "$name.png").writeBytes(image.encodeToData(EncodedImageFormat.PNG)!!.bytes)
@@ -28,9 +28,9 @@ fun main(args: Array<String>) {
     render(dir, "04-chat-existing-cross-project") {
         ChatScreen(ComposerState(Mode.EXISTING, "proj-demo", Selections(conversationId = "cv-4")), false)
     }
-    render(dir, "05-plan-approval") { PlanScreen() }
-    render(dir, "06-connections") { ConnectionsScreen() }
-    render(dir, "07-agent-profiles") { ProfilesScreen() }
-    render(dir, "08-cloud-conversations") { ConversationsScreen() }
+    render(dir, "05-plan-approval", 1800) { PlanScreen() }
+    render(dir, "06-connections", 1700) { ConnectionsScreen() }
+    render(dir, "07-agent-profiles", 1700) { ProfilesScreen() }
+    render(dir, "08-cloud-conversations", 1800) { ConversationsScreen() }
     render(dir, "09-navigation") { NavigationScreen() }
 }

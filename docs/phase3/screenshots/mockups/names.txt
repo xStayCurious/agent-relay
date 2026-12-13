@@ -1,9 +1,0 @@
-01-chat-direct
-02-chat-direct-unavailable-model
-03-chat-automatic
-04-chat-existing-cross-project
-05-plan-approval
-06-connections
-07-agent-profiles
-08-cloud-conversations
-09-navigation

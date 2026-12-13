@@ -14,7 +14,9 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.ProvideTextStyle
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -22,6 +24,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import org.agentrelay.proto.Support
@@ -99,6 +102,8 @@ val NAV = listOf("Chats", "Projects", "Tasks", "Approvals", "More")
 @Composable
 fun ScreenFrame(title: String, selected: String, content: @Composable () -> Unit) {
     MaterialTheme {
+      // Default Material line heights are sized for body text and look loose at the small sizes used here.
+      ProvideTextStyle(LocalTextStyle.current.copy(lineHeight = TextUnit.Unspecified)) {
         Column(Modifier.fillMaxSize().background(Color.White)) {
             Surface(color = Accent) {
                 Text(title, color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.SemiBold,
@@ -112,6 +117,7 @@ fun ScreenFrame(title: String, selected: String, content: @Composable () -> Unit
                 }
             }
         }
+      }
     }
 }
 
