@@ -24,7 +24,20 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-        setContent { MaterialTheme { Chat() } }
+        setContent { MaterialTheme { Root() } }
+    }
+}
+
+/** Agents: real Codex and Claude conversations. Orchestration: the Phase 2A plan workflow. */
+@Composable
+private fun Root() {
+    var tab by rememberSaveable { mutableIntStateOf(0) }
+    Column(Modifier.safeDrawingPadding()) {
+        TabRow(selectedTabIndex = tab) {
+            Tab(selected = tab == 0, onClick = { tab = 0 }, text = { Text("Agents") })
+            Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text("Orchestration") })
+        }
+        if (tab == 0) LiveAgents() else Chat()
     }
 }
 
