@@ -56,32 +56,32 @@ PY
 done
 ```
 
-Create `/etc/agentrelay/direct.json` with `sudoedit`. Example for both
-providers. Remove the Claude entry until its role and session are ready.
-Models are optional owner choices for **new Codex threads**. Continuing a
-thread uses its existing model and environment. Cloud effort overrides are
-not supported by this CLI path.
-
-```json
-{
-  "codex-dev": {"name":"Codex development","provider":"codex","environment":"REPLACE_WITH_SAVED_ID","models":[],"sessions":[]},
-  "claude-dev": {"name":"Claude development","provider":"claude","sessions":["REPLACE_WITH_SESSION_ID_OR_URL"]}
-}
-```
+Save or edit the relay hostname and the two existing keys in Android under
+**Connection settings**. Profiles now live in SQLite and can be created or
+edited from **Direct → New profile** without editing JSON. Legacy profile
+files are imported if you keep exporting their existing path during upgrade.
+After that, Android edits take precedence.
 
 ```bash
-sudo chown root:10001 /etc/agentrelay/direct.json
-sudo chmod 0440 /etc/agentrelay/direct.json
 read -rp 'Existing Compose project name: ' relay_project
 export AGENTRELAY_RELAY_KEY_FILE=/etc/agentrelay/relay.key
 export AGENTRELAY_OWNER_KEY_FILE=/etc/agentrelay/owner.key
-export AGENTRELAY_DIRECT_PROFILES_FILE=/etc/agentrelay/direct.json
 export AGENTRELAY_ENABLE_LIVE=owner-approved
+export AGENTRELAY_DIRECT_PROVIDERS=codex
 overlays=(-f compose.yaml -f compose.direct.yaml)
-# Once Claude is configured: overlays+=(-f compose.direct.claude.yaml)
+# To enable both configured roles instead:
+# export AGENTRELAY_DIRECT_PROVIDERS=codex,claude
+# overlays+=(-f compose.direct.claude.yaml)
 docker compose -p "$relay_project" "${overlays[@]}" up -d --build --wait relay
 curl -f -o /dev/null http://127.0.0.1:8765/live
 ```
+
+In the profile editor, paste a saved Codex environment ID (or its dedicated
+ChatGPT environment link) to start new conversations. Add optional model IDs,
+a default model and reusable agent instructions. To import a conversation,
+paste the provider's session ID or link into **Conversation ID or link** and
+tap **Import conversation**. Only import sessions you authorize this relay to
+access. A continuation keeps the provider's existing model and environment.
 
 In Android, select a Direct profile and **Check account**. Send a short owner
 message to Codex with the thread field blank. Continue using the returned

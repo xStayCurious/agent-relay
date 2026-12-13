@@ -34,6 +34,7 @@ private fun Chat() {
     val context = LocalContext.current
     val store = remember { ConnectionStore(context) }
     val saved = remember { runCatching { store.read() } }
+    var showConnection by rememberSaveable { mutableStateOf(saved.getOrDefault(Connection()).host.isBlank()) }
     var host by remember { mutableStateOf(saved.getOrDefault(Connection()).host) }
     var token by remember { mutableStateOf(saved.getOrDefault(Connection()).relayKey) }
     var ownerKey by remember { mutableStateOf(saved.getOrDefault(Connection()).ownerKey) }
@@ -98,22 +99,28 @@ private fun Chat() {
                 label = { Text("Orchestration") })
             FilterChip(selected = mock, onClick = { direct = false; mock = true }, label = { Text("Mock") })
         }
-        OutlinedTextField(host, { host = it; activePlanId = ""; planState = null }, enabled = !busy, singleLine = true,
-            label = { Text("Relay hostname (.ts.net)") })
-        OutlinedTextField(token, { token = it }, enabled = !busy, singleLine = true,
-            visualTransformation = PasswordVisualTransformation(), label = { Text("Relay key") })
-        if (!mock) OutlinedTextField(ownerKey, { ownerKey = it }, enabled = !busy, singleLine = true,
-            visualTransformation = PasswordVisualTransformation(), label = { Text("Owner approval key") })
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            TextButton(enabled = connected && !busy, onClick = {
-                failure = runCatching { store.save(Connection(host, token, ownerKey)) }
-                    .fold({ "" }, { "Could not save connection credentials." })
-            }) { Text("Save connection") }
-            TextButton(enabled = !busy, onClick = {
-                runCatching { store.clear() }
-                host = ""; token = ""; ownerKey = ""; activePlanId = ""; planState = null
-            }) { Text("Forget connection") }
+        TextButton(onClick = { showConnection = !showConnection }) {
+            Text(if (showConnection) "Hide connection settings" else "Connection settings · $host")
         }
+        if (showConnection) {
+            OutlinedTextField(host, { host = it; activePlanId = ""; planState = null }, enabled = !busy, singleLine = true,
+                label = { Text("Relay hostname (.ts.net)") })
+            OutlinedTextField(token, { token = it }, enabled = !busy, singleLine = true,
+                visualTransformation = PasswordVisualTransformation(), label = { Text("Relay key") })
+            if (!mock) OutlinedTextField(ownerKey, { ownerKey = it }, enabled = !busy, singleLine = true,
+                visualTransformation = PasswordVisualTransformation(), label = { Text("Owner approval key") })
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                TextButton(enabled = connected && !busy, onClick = {
+                    failure = runCatching { store.save(Connection(host, token, ownerKey)) }
+                        .fold({ showConnection = false; "" }, { "Could not save connection credentials." })
+                }) { Text("Save connection") }
+                TextButton(enabled = !busy, onClick = {
+                    runCatching { store.clear() }
+                    host = ""; token = ""; ownerKey = ""; activePlanId = ""; planState = null
+                }) { Text("Forget connection") }
+            }
+        }
+        if (direct && failure.isNotEmpty()) Text(failure, color = MaterialTheme.colorScheme.error)
         if (direct) {
             directState.SaveableStateProvider("direct:$host") {
                 DirectPanel(host, token, ownerKey, connected && ownerReady)

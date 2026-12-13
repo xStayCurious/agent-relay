@@ -76,3 +76,44 @@ def test_direct_requires_owner_scope_and_keeps_replay_single_send(tmp_path):
         assert client.get(url, headers=OWNER_AUTH).json()["text"] == "Codex reply"
         assert agent.calls == 1
         assert client.get("/direct/profiles", headers=OWNER_AUTH).json()["profiles"][0]["sessions"] == [THREAD]
+
+
+def test_owner_can_edit_profiles_import_links_and_keep_settings_after_restart(tmp_path):
+    class Agent:
+        async def check(self):
+            from codex_cli import DirectProblem
+            raise DirectProblem("sign_in")
+
+        async def send(self, environment, session, model, prompt, remember):
+            assert (environment, session, model) == ("environment_1", None, "gpt-test")
+            assert prompt == "Write concise replies\n\nUser message:\nHello"
+            return {"session": THREAD, "text": "Reply"}
+
+    path = tmp_path / "relay.db"
+    agent = Agent()
+    def app():
+        return create_app(path, KEY, owner_key=OWNER, direct=Direct(path, {}, {"codex": agent}))
+
+    data = {
+        "id": "personal", "name": "Personal Codex", "provider": "codex",
+        "environment": "https://chatgpt.com/codex/settings/environments/environment_1",
+        "models": ["gpt-test"], "default_model": "gpt-test", "instructions": "Write concise replies",
+    }
+    with TestClient(app()) as client:
+        assert client.post("/direct/profiles", json=data, headers=AUTH).status_code == 403
+        assert client.post("/direct/profiles", json=data, headers=OWNER_AUTH).status_code == 200
+        response = client.post("/direct/profiles/personal/sessions", headers=OWNER_AUTH,
+                               json={"reference": f"https://chatgpt.com/codex/tasks/{THREAD}?x=1"})
+        assert response.json() == {"session": THREAD}
+        assert client.post("/direct/profiles", json=data | {"name": "Renamed"}, headers=OWNER_AUTH).status_code == 200
+    with TestClient(app()) as client:
+        profile = client.get("/direct/profiles", headers=OWNER_AUTH).json()["profiles"][0]
+        assert profile["name"] == "Renamed" and profile["sessions"] == [THREAD]
+        assert profile["environment"] == "environment_1" and profile["default_model"] == "gpt-test"
+        check = client.post("/direct/profiles/personal/check", headers=OWNER_AUTH)
+        assert check.status_code == 503 and "codex login --device-auth" in check.json()["detail"]
+        uid = str(uuid4())
+        assert client.post("/direct/messages", headers=OWNER_AUTH, json={
+            "id": uid, "profile": "personal", "prompt": "Hello",
+        }).status_code == 202
+        wait_for(lambda: client.get(f"/direct/messages/{uid}", headers=OWNER_AUTH).json()["status"] == "completed")

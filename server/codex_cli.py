@@ -23,6 +23,30 @@ class CLIError(RuntimeError):
     pass
 
 
+class DirectProblem(Exception):
+    def __init__(self, reason, *, uncertain=False):
+        self.reason = reason
+        self.uncertain = uncertain
+        super().__init__(reason)
+
+
+def direct_reason(message):
+    value = message.lower()
+    if any(hint in value for hint in ("not logged", "sign in", "unauthorized", "authentication", "token expired", "401")):
+        return "sign_in"
+    if any(hint in value for hint in ("rate limit", "quota", "too many requests", "429")):
+        return "limits"
+    if any(hint in value for hint in ("session not found", "thread not found", "archived", "session is missing")):
+        return "session"
+    if "model" in value and any(hint in value for hint in ("not found", "unavailable", "unsupported", "invalid")):
+        return "model"
+    if "environment" in value and any(hint in value for hint in ("not found", "unavailable", "inaccessible", "invalid")):
+        return "environment"
+    if any(hint in value for hint in ("permission", "denied", "policy", "403")):
+        return "access"
+    return "delivery"
+
+
 @dataclass(frozen=True)
 class CodexCLI:
     executable: Path
@@ -69,7 +93,7 @@ class CodexCLI:
         if mode != "chatgpt":
             raise CLIError("Only official local ChatGPT sign-in is supported")
 
-    async def run(self, args, *, prompt=None, on_event=None, include_stderr=False, preflight=False):
+    async def run(self, args, *, prompt=None, on_event=None, include_stderr=False, preflight=False, allow_failure=False):
         if not self.enabled:
             raise CLIError("Codex is disabled")
         self.validate_boundary()
@@ -108,7 +132,7 @@ class CodexCLI:
                         if isinstance(event, dict):
                             on_event(event)
                     lines.append(line)
-                if await process.wait():
+                if await process.wait() and not allow_failure:
                     raise CLIError("Codex CLI failed")
         except (OSError, ValueError, TimeoutError) as exc:
             raise CLIError("Codex CLI output or execution interrupted") from exc
@@ -193,7 +217,7 @@ class CodexCloud:
                 thread_id(session)
             await self.cli.verify_account()
         except (CLIError, OSError) as exc:
-            raise NotSubmitted("Codex account or arguments failed preflight") from exc
+            raise DirectProblem("sign_in") from exc
 
         args = ["exec", "--cloud", "--skip-git-repo-check", "--json",
                 "-c", 'cli_auth_credentials_store="file"']
@@ -203,10 +227,10 @@ class CodexCloud:
             args += ["--env", environment]
             if model:
                 args += ["--model", model]
-        reference, reply, completed = None, None, False
+        reference, reply, completed, problem = None, None, False, None
 
         def receive(event):
-            nonlocal reference, reply, completed
+            nonlocal reference, reply, completed, problem
             kind = event.get("type")
             if kind == "thread.started":
                 identified = thread_id(event.get("thread_id"))
@@ -220,10 +244,17 @@ class CodexCloud:
                     reply = item["text"][:16000]
             if kind == "turn.completed":
                 completed = True
+            if kind in {"error", "turn.failed"}:
+                error = event.get("error", event)
+                message = error.get("message", "") if isinstance(error, dict) else str(error)
+                problem = direct_reason(str(message))
 
-        await self.cli.run((*args, "-"), prompt=prompt, on_event=receive)
-        if not reference or not completed:
-            raise CLIError("Cloud did not confirm the turn")
+        try:
+            await self.cli.run((*args, "-"), prompt=prompt, on_event=receive)
+        except (CLIError, OSError) as exc:
+            raise DirectProblem(problem or "delivery", uncertain=True) from exc
+        if problem or not reference or not completed:
+            raise DirectProblem(problem or "delivery", uncertain=True)
         return {"session": reference, "text": reply}
 
     async def reconcile(self, spec, reference):

@@ -26,6 +26,15 @@ internal fun DirectPanel(host: String, token: String, owner: String, ready: Bool
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var profiles by remember { mutableStateOf<List<JSONObject>>(emptyList()) }
+    var providers by remember { mutableStateOf<List<String>>(emptyList()) }
+    var editing by rememberSaveable { mutableStateOf(false) }
+    var editId by rememberSaveable { mutableStateOf("") }
+    var editName by rememberSaveable { mutableStateOf("") }
+    var editProvider by rememberSaveable { mutableStateOf("codex") }
+    var editEnvironment by rememberSaveable { mutableStateOf("") }
+    var editModels by rememberSaveable { mutableStateOf("") }
+    var editDefault by rememberSaveable { mutableStateOf("") }
+    var editInstructions by rememberSaveable { mutableStateOf("") }
     var selected by rememberSaveable { mutableStateOf("") }
     var session by rememberSaveable { mutableStateOf("") }
     var model by rememberSaveable { mutableStateOf("") }
@@ -42,8 +51,10 @@ internal fun DirectPanel(host: String, token: String, owner: String, ready: Bool
 
     suspend fun refreshProfiles() {
         if (!ready) return
-        val response = call("profiles").getJSONArray("profiles")
-        profiles = (0 until response.length()).map { response.getJSONObject(it) }
+        val response = call("profiles")
+        providers = response.optJSONArray("providers")?.strings().orEmpty()
+        val items = response.getJSONArray("profiles")
+        profiles = (0 until items.length()).map { items.getJSONObject(it) }
         if (profiles.none { it.getString("id") == selected }) selected = profiles.firstOrNull()?.getString("id") ?: ""
     }
 
@@ -113,6 +124,79 @@ internal fun DirectPanel(host: String, token: String, owner: String, ready: Bool
         }
     }) { Text("Refresh profiles") }
 
+    fun edit(value: JSONObject?) {
+        editId = value?.optString("id") ?: ("profile-" + UUID.randomUUID().toString().take(12))
+        editName = value?.optString("name") ?: ""
+        editProvider = value?.optString("provider") ?: providers.firstOrNull().orEmpty()
+        editEnvironment = value?.takeUnless { it.isNull("environment") }?.optString("environment").orEmpty()
+        editModels = value?.optJSONArray("models")?.strings()?.joinToString(", ").orEmpty()
+        editDefault = value?.takeUnless { it.isNull("default_model") }?.optString("default_model").orEmpty()
+        editInstructions = value?.optString("instructions").orEmpty()
+        editing = true
+    }
+
+    if (providers.isNotEmpty()) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            TextButton(enabled = ready && !busy && !pending, onClick = { edit(null) }) { Text("New profile") }
+            TextButton(enabled = profile != null && !busy && !pending, onClick = { edit(profile) }) {
+                Text("Edit selected profile")
+            }
+        }
+    }
+
+    if (editing) {
+        Text("Agent profile", style = MaterialTheme.typography.titleMedium)
+        OutlinedTextField(editName, { editName = it }, singleLine = true, label = { Text("Profile name") })
+        if (profiles.none { it.getString("id") == editId }) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                providers.forEach { candidate ->
+                    FilterChip(selected = editProvider == candidate, onClick = { editProvider = candidate },
+                        label = { Text(if (candidate == "codex") "Codex Cloud" else "Claude Cloud") })
+                }
+            }
+        }
+        if (editProvider == "codex") {
+            OutlinedTextField(editEnvironment, { editEnvironment = it }, singleLine = true,
+                label = { Text("Saved environment ID or link") },
+                supportingText = { Text("Needed to start a new conversation.") })
+            OutlinedTextField(editModels, { editModels = it }, label = { Text("Model IDs, separated by commas") })
+            OutlinedTextField(editDefault, { editDefault = it }, singleLine = true,
+                label = { Text("Default model ID (optional)") })
+        }
+        OutlinedTextField(editInstructions, { editInstructions = it },
+            label = { Text("Instructions added to each message (optional)") })
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(enabled = ready && !busy && editName.isNotBlank(), onClick = {
+                val id = editId
+                val codex = editProvider == "codex"
+                val payload = JSONObject().put("id", id).put("name", editName).put("provider", editProvider)
+                    .put("environment", editEnvironment.trim().takeIf { codex && it.isNotBlank() } ?: JSONObject.NULL)
+                    .put("models", JSONArray(if (codex) editModels.split(',', '\n')
+                        .map { it.trim() }.filter { it.isNotBlank() } else emptyList<String>()))
+                    .put("default_model", editDefault.trim().takeIf { codex && it.isNotBlank() } ?: JSONObject.NULL)
+                    .put("instructions", editInstructions)
+                busy = true
+                error = ""
+                scope.launch {
+                    try {
+                        call("profiles", payload.toString())
+                        selected = id
+                        session = ""
+                        model = ""
+                        refreshProfiles()
+                        editing = false
+                    } catch (failure: IOException) {
+                        error = failure.message ?: "Could not save profile"
+                    } finally {
+                        busy = false
+                    }
+                }
+            }) { Text("Save profile") }
+            TextButton(enabled = !busy, onClick = { editing = false }) { Text("Cancel") }
+        }
+        return
+    }
+
     profiles.forEach { candidate ->
         val id = candidate.getString("id")
         FilterChip(selected = id == selected, enabled = !busy && !pending, onClick = {
@@ -145,13 +229,41 @@ internal fun DirectPanel(host: String, token: String, owner: String, ready: Bool
                 openProvider(context, "https://claude.ai/code")
             }) { Text("Open Claude Cloud") }
         }
-        OutlinedTextField(session, { session = it }, enabled = !busy && !pending, singleLine = true,
-            label = { Text(if (provider == "claude") "Session ID or Claude Cloud link" else "Thread UUID (blank starts a new thread)") })
-        profile.getJSONArray("sessions").strings().take(12).forEach { existing ->
+        val sessions = profile.getJSONArray("sessions").strings()
+        OutlinedTextField(session, { session = it; model = "" }, enabled = !busy && !pending, singleLine = true,
+            label = { Text("Conversation ID or link") })
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            TextButton(enabled = ready && !busy && !pending && session.isNotBlank(), onClick = {
+                val id = selected
+                val input = session.trim()
+                busy = true
+                error = ""
+                scope.launch {
+                    try {
+                        val imported = call("profiles/$id/sessions", JSONObject().put("reference", input).toString())
+                        session = imported.getString("session")
+                        model = ""
+                        refreshProfiles()
+                    } catch (failure: IOException) {
+                        error = failure.message ?: "Could not import conversation"
+                    } finally {
+                        busy = false
+                    }
+                }
+            }) { Text("Import conversation") }
+            if (provider == "codex" && !profile.isNull("environment")) {
+                TextButton(enabled = !busy && !pending, onClick = { session = ""; model = "" }) {
+                    Text("New conversation")
+                }
+            }
+        }
+        sessions.take(12).forEach { existing ->
             FilterChip(selected = session == existing, enabled = !busy && !pending,
                 onClick = { session = existing; model = "" }, label = { Text(existing) })
         }
-        if (provider == "codex" && session.isBlank()) {
+        if (provider == "codex" && session.isBlank() && !profile.isNull("environment")) {
+            val defaultModel = profile.takeUnless { it.isNull("default_model") }?.optString("default_model")
+            Text("New conversation model · " + (model.ifBlank { defaultModel ?: "Provider default" }))
             profile.getJSONArray("models").strings().forEach { available ->
                 FilterChip(selected = model == available, enabled = !busy && !pending,
                     onClick = { model = if (model == available) "" else available }, label = { Text(available) })
@@ -160,7 +272,8 @@ internal fun DirectPanel(host: String, token: String, owner: String, ready: Bool
         OutlinedTextField(prompt, { prompt = it }, modifier = Modifier.fillMaxWidth(), enabled = !busy && !pending,
             label = { Text("Message") })
         Button(enabled = ready && !busy && !pending && prompt.isNotBlank() &&
-            (provider == "codex" || session.isNotBlank()), onClick = {
+            (session.trim() in sessions || (session.isBlank() && provider == "codex" && !profile.isNull("environment"))),
+            onClick = {
             val id = UUID.randomUUID().toString()
             sentBody = JSONObject().put("id", id).put("profile", selected).put("prompt", prompt)
                 .put("session", session.trim().takeIf { it.isNotBlank() } ?: JSONObject.NULL)
@@ -197,6 +310,7 @@ internal fun DirectPanel(host: String, token: String, owner: String, ready: Bool
             "unknown" -> "Delivery uncertain. Inspect the existing cloud conversation before sending again."
             else -> "Provider status unavailable"
         })
+        if (!result.isNull("error")) Text(result.getString("error"), color = MaterialTheme.colorScheme.error)
         if (!result.isNull("text")) Text(result.getString("text"))
         if (!result.isNull("session")) {
             val id = result.getString("session")
