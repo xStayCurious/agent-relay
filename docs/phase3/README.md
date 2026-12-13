@@ -73,5 +73,40 @@ P3-00 can merge at any time. Everything else waits for the Phase 2A pilot to be 
 3. What approval floor applies to Direct agent messages: none, per message, or per profile?
 4. How many Claude executor slots do you want to pre-create?
 
+## Screenshots
+Real Compose renders of the prototype (CI, Compose Desktop, headless). The first row is the composer in Direct mode and the same composer when the chosen model is unavailable; the second is plan approval, where a task with an unavailable model keeps **Approve plan** disabled.
+
+| Direct composer | Unavailable model blocks Send | Plan approval |
+| --- | --- | --- |
+| ![](screenshots/compose/01-chat-direct.png) | ![](screenshots/compose/02-chat-direct-unavailable-model.png) | ![](screenshots/compose/05-plan-approval.png) |
+
+| Automatic mode | Existing conversation, wrong project | Connections |
+| --- | --- | --- |
+| ![](screenshots/compose/03-chat-automatic.png) | ![](screenshots/compose/04-chat-existing-cross-project.png) | ![](screenshots/compose/06-connections.png) |
+
+| Agent profiles | Cloud conversations | Navigation |
+| --- | --- | --- |
+| ![](screenshots/compose/07-agent-profiles.png) | ![](screenshots/compose/08-cloud-conversations.png) | ![](screenshots/compose/09-navigation.png) |
+
+The same nine screens as HTML design mockups generated from the Python reference models are in `screenshots/mockups/`. Neither set is an Android emulator capture. See [android-ui.md](android-ui.md).
+
 ## Verification in this PR
-See the PR description for exact commands and results. Capability classes are all "documented", "locally verified", "unsupported" or "unknown"; the matrix and the code agree, and a test fails if any row claims live-account verification.
+```sh
+cd phase3/python && python -m pytest -q                      # reference models
+python -m agentrelay_config.export                          # regenerates fixtures/capabilities.json (CI fails on drift)
+gradle -p phase3/android-prototype :core:test               # Kotlin logic against the same shared fixtures
+gradle -p phase3/android-prototype :ui:renderScreens        # Compose Desktop renders (CI, needs Google Maven)
+```
+Coverage required by the brief, with the test that proves it:
+
+| Requirement | Where |
+| --- | --- |
+| Unavailable models | `test_catalog_and_config.py` (vectors, discovery merge), `test_plans.py`, `test_modes_routing.py`, Kotlin `ComposerTest` |
+| Unsupported effort levels | efforts vectors (Python and Kotlin), `test_plans.py` (provider cannot take effort), capability tests |
+| Stale sessions | `test_conversations.py` (states, documented error classification, never "deleted" from "not found") |
+| Invalid imports | `references.json` vectors, shared by Python and Kotlin |
+| Cross-project selection | `test_conversations.py`, `test_plans.py`, Kotlin `ComposerTest` |
+| Configuration precedence | `precedence.json` vectors, shared by Python and Kotlin |
+| Automatic-routing restrictions | `test_modes_routing.py` (policy, manual models, fallback, concurrency, approval floor) |
+| No credentials in profiles | `test_profiles_connections.py` |
+| No live-account claim | `test_capabilities.py` fails if any row says live-account verified |
