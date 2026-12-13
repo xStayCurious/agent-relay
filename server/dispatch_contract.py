@@ -6,6 +6,7 @@ import re
 from dataclasses import dataclass
 from enum import Enum
 from typing import Protocol
+from unicodedata import category
 from uuid import UUID
 
 from projects import canonical_project
@@ -131,8 +132,15 @@ def valid_text_list(values, limit, predicate):
             and all(predicate(value) for value in values))
 
 
+def safe_approved_text(value):
+    return isinstance(value, str) and all(
+        char in "\n\t" or category(char) not in {"Cc", "Cf", "Cs"}
+        for char in value
+    )
+
+
 def nonblank(value):
-    return isinstance(value, str) and bool(value.strip()) and len(value) <= 2000
+    return safe_approved_text(value) and bool(value.strip()) and len(value) <= 2000
 
 
 def validate_spec(spec: DispatchSpec, *, published=False, require_attempt=True):
@@ -143,7 +151,7 @@ def validate_spec(spec: DispatchSpec, *, published=False, require_attempt=True):
             or spec.base_branch == spec.result_branch or not is_sha(spec.base_sha)
             or ((published or spec.spec_sha is not None) and not is_sha(spec.spec_sha))
             or spec.agent not in {"codex", "claude"}
-            or not isinstance(spec.prompt, str) or not spec.prompt.strip()
+            or not safe_approved_text(spec.prompt) or not spec.prompt.strip()
             or len(spec.prompt.encode("utf-8")) > 64 * 1024
             or not spec.allowed_paths or not valid_text_list(spec.allowed_paths, 25, safe_path)
             or len(set(spec.allowed_paths)) != len(spec.allowed_paths)
