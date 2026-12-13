@@ -1,0 +1,31 @@
+{
+  "claude_ok": [
+    ["session_01HJKLMNOPQRSTUVWXYZ", "session_01HJKLMNOPQRSTUVWXYZ"],
+    ["cse_abcdefgh12345678", "cse_abcdefgh12345678"],
+    ["https://claude.ai/code/session_01HJKLMNOPQRSTUVWXYZ", "session_01HJKLMNOPQRSTUVWXYZ"],
+    ["claude.ai/code/session_01HJKLMNOPQRSTUVWXYZ?from=cli&m=0", "session_01HJKLMNOPQRSTUVWXYZ"],
+    ["https://claude.ai/code/session_01HJKLMNOPQRSTUVWXYZ/", "session_01HJKLMNOPQRSTUVWXYZ"],
+    ["  https://CLAUDE.AI/code/session_01HJKLMNOPQRSTUVWXYZ#top  ", "session_01HJKLMNOPQRSTUVWXYZ"]
+  ],
+  "claude_bad": [
+    "", "session_", "session_short", "https://claude.ai.evil.example/code/session_01HJKLMNOPQRSTUVWXYZ",
+    "https://evil.example/claude.ai/code/session_01HJKLMNOPQRSTUVWXYZ",
+    "http://claude.ai/code/session_01HJKLMNOPQRSTUVWXYZ",
+    "https://user@claude.ai/code/session_01HJKLMNOPQRSTUVWXYZ",
+    "https://claude.ai:8443/code/session_01HJKLMNOPQRSTUVWXYZ",
+    "https://claude.ai/code/session_01HJKLMNOPQRSTUVWXYZ/extra",
+    "https://claude.ai/chat/session_01HJKLMNOPQRSTUVWXYZ",
+    "https://claude.ai/code/../session_01HJKLMNOPQRSTUVWXYZ",
+    "session_01HJKLMNOP QRSTUVWXYZ", "ftp://claude.ai/code/session_01HJKLMNOPQRSTUVWXYZ",
+    "javascript:alert(1)", "../../etc/passwd", "--last", "my-session-name"
+  ],
+  "codex_ok": [
+    ["0198C1D2-3E4F-7A5B-8C6D-9E0F1A2B3C4D", "0198c1d2-3e4f-7a5b-8c6d-9e0f1a2b3c4d"],
+    ["  0198c1d2-3e4f-7a5b-8c6d-9e0f1a2b3c4d \n", "0198c1d2-3e4f-7a5b-8c6d-9e0f1a2b3c4d"]
+  ],
+  "codex_bad": [
+    "", "--last", "my thread name", "https://chatgpt.com/codex/tasks/0198c1d2-3e4f-7a5b-8c6d-9e0f1a2b3c4d",
+    "0198c1d2-3e4f-7a5b-8c6d-9e0f1a2b3c4", "0198c1d23e4f7a5b8c6d9e0f1a2b3c4d", "{0198c1d2-3e4f-7a5b-8c6d-9e0f1a2b3c4d}",
+    "0198c1d2-3e4f-7a5b-8c6d-9e0f1a2b3c4d extra", "session_01HJKLMNOPQRSTUVWXYZ"
+  ]
+}
