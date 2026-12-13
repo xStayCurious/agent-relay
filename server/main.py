@@ -8,9 +8,9 @@ from contextlib import asynccontextmanager, closing, contextmanager, suppress
 from typing import Annotated, Protocol
 from uuid import UUID
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Path, Query
+from fastapi import Depends, FastAPI, Header, HTTPException, Path, Query, Request as HttpRequest
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel, StringConstraints, field_validator
+from pydantic import BaseModel, StringConstraints, ValidationError, field_validator
 
 from projects import canonical_project
 
@@ -18,6 +18,7 @@ LOG = logging.getLogger("uvicorn.error")
 TERMINAL = {"completed", "failed"}
 HEARTBEAT_SECONDS = 5
 POLL_SECONDS = 0.1
+MAX_BODY_BYTES = 64 * 1024
 
 
 class Request(BaseModel):
@@ -165,8 +166,17 @@ def create_app(path: str, key: str, provider: Provider = Mock()):
             raise HTTPException(503, "Mock worker unavailable")
 
     @app.post("/requests")
-    async def submit(request: Request):
+    async def submit(http_request: HttpRequest):
         admit_work()
+        body = bytearray()
+        async for chunk in http_request.stream():
+            if len(body) + len(chunk) > MAX_BODY_BYTES:
+                raise HTTPException(413, "Request body exceeds 64 KiB")
+            body.extend(chunk)
+        try:
+            request = Request.model_validate_json(body)
+        except ValidationError:
+            raise HTTPException(422, "Invalid request ID, project, prompt or JSON") from None
         uid = str(request.id)
         with connect(path) as db:
             db.execute("BEGIN IMMEDIATE")

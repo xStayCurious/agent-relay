@@ -16,6 +16,6 @@ Enable tailnet HTTPS and restrict access to the phone first. Use Serve only, nev
 
 ## Try chat
 
-Download **AgentRelay-debug** from a successful GitHub Actions **Check** run and unzip app-debug.apk on a trusted Android 8+ test device. Different CI debug signing keys may require uninstalling an older build. Connect Tailscale, enter the verified full machine hostname ending in .ts.net without scheme or path, the 64-character relay key via a secure channel, and owner/repository. Send a short request. Expect queued → running → completed. The form and transcript are memory-only. No desktop needed.
+Download **AgentRelay-debug** from a successful GitHub Actions **Check** run and unzip app-debug.apk on a trusted Android 8+ test device. Different CI debug signing keys may require uninstalling an older build. Connect Tailscale, enter the verified full machine hostname ending in .ts.net without scheme or path, the 64-character relay key via a secure channel, and owner/repository. Send a short request. Expect queued → running → completed. Use Resume after an interrupted connection. Retry task starts another attempt if the task failed. The form and transcript are memory-only. No desktop needed.
 
 See [CONTRIBUTING](CONTRIBUTING.md) for development, [SECURITY](SECURITY.md) before deployment and [FEASIBILITY](FEASIBILITY.md) for provider gates.

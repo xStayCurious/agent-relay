@@ -1,4 +1,7 @@
-# Bootstrap status
-Phase 0 partially verified. See FEASIBILITY.md for version differences, network restrictions and open account gates. Phase 1 mock implementation submitted for review. Local Python 3.12 tests passed (3). AMD64 Compose verified auth rejection, request creation, ordered streaming, restart and replay. Cloud build used a temporary BuildKit CA mount for pip. See the PR checks for current Android build and server results.
+# PR #1 status
 
-No Android device, Tailscale, ARM64, real provider session or production deployment verified.
+The mock relay now restricts and canonicalizes project identifiers, bounds request bodies, exposes authenticated worker health and recovers from SQLite errors. Explicit attempts preserve task identity. NDJSON heartbeats and cursors support reconnection. The Android client distinguishes failed jobs from dropped connections. The development requirements still include the test dependencies. The runtime image installs the smaller production set.
+
+The test suite injects SQLite errors while claiming work and recording outcomes and exercises retry, replay, migration and restart. The server CI job also disconnects and reconnects to a Compose stream over HTTP. The Android CI job runs JVM tests and produces AgentRelay-debug. See PR checks for the current head.
+
+Official CLI help and source support the Codex feasibility findings. Native Claude scheduled tasks are a candidate. Direct provider documentation access, written clearance and a cross-repository pilot remain open. Physical Android, Pi ARM64, Tailscale and deployed UID isolation remain unverified.

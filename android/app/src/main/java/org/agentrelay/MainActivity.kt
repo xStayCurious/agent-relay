@@ -140,7 +140,9 @@ private suspend fun exchange(uri: URI, key: String, body: String?, consume: susp
             connection.setRequestProperty("Content-Type", "application/json")
             connection.outputStream.use { it.write(body.toByteArray()) }
         }
-        check(connection.responseCode == 200)
+        val status = connection.responseCode
+        if (status == 503) throw IOException("Relay unavailable")
+        check(status == 200)
         connection.inputStream.bufferedReader().use { reader ->
             while (true) consume(reader.readLine() ?: break)
         }

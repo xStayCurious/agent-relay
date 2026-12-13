@@ -1,4 +1,5 @@
 # Resume here
-Read AGENTS.md and PROGRESS.md. Bootstrap branch feat/relay-bootstrap contains native chat, single-owner relay and mock provider. Check the latest PR head and Actions Check jobs. Download AgentRelay-debug from a successful run. Follow README.md for the private pilot and TEST_MATRIX.md for required evidence.
 
-Keep real adapters disabled. The first independent claims after merge are P0-01 (provider terms and documentation) and P1-01 (Android retry identity) in .agents/tasks. Record evidence in their issues. Do not reuse mock restart behavior for external work.
+PR #1 is ready for independent follow-up once both Check jobs are green. Keep it open until that review is complete. Compare the current head with the review disposition on the PR. Android now distinguishes resuming a connection from retrying a failed attempt. Both preserve the task ID in the current activity.
+
+Keep live adapters disabled. Read FEASIBILITY.md and ARCHITECTURE.md for the provider, repository scope and OS confinement gates. The next independent tasks remain P0-01 (verify provider terms, scheduled task scopes and limits) and P1-01 (preserve mock request identity across activity recreation) in .agents/tasks. No real account test is authorized by the mock PR.

@@ -43,6 +43,7 @@ def test_boundaries(tmp_path):
         for fields in ({"prompt": " "}, {"prompt": "x" * 4001}, {"id": "not-a-uuid"}):
             assert client.post("/requests", json=BODY | fields).status_code == 422
         assert client.post("/requests", json=BODY | {"prompt": "x" * 4000}).status_code == 200
+        assert client.post("/requests", content=b" " * 65537).status_code == 413
 
 
 @pytest.mark.parametrize("name", [

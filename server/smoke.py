@@ -9,17 +9,17 @@ import httpx
 
 def main():
     with httpx.Client(base_url="http://127.0.0.1:8765", trust_env=False) as client:
-        assert client.get("/health").status_code == 401
         client.headers["Authorization"] = "Bearer " + os.environ["RELAY_KEY"]
         for _ in range(50):
             try:
                 if client.get("/health").status_code == 200:
                     break
-            except httpx.ConnectError:
+            except httpx.TransportError:
                 pass
             time.sleep(0.2)
         else:
             raise AssertionError("Relay did not become healthy")
+        assert client.get("/health", headers={"Authorization": ""}).status_code == 401
         uid = str(uuid4())
         body = {"id": uid, "project": "Example/Demo", "prompt": "Compose smoke"}
         response = client.post("/requests", json=body).raise_for_status().json()
