@@ -24,8 +24,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
 import org.agentrelay.proto.Support
 
@@ -103,7 +103,7 @@ val NAV = listOf("Chats", "Projects", "Tasks", "Approvals", "More")
 fun ScreenFrame(title: String, selected: String, content: @Composable () -> Unit) {
     MaterialTheme {
       // Default Material line heights are sized for body text and look loose at the small sizes used here.
-      ProvideTextStyle(LocalTextStyle.current.copy(lineHeight = TextUnit.Unspecified)) {
+      ProvideTextStyle(LocalTextStyle.current.copy(lineHeight = 1.3.em)) {
         Column(Modifier.fillMaxSize().background(Color.White)) {
             Surface(color = Accent) {
                 Text(title, color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.SemiBold,

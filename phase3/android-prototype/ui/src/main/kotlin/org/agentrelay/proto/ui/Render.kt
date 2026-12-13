@@ -28,7 +28,7 @@ fun main(args: Array<String>) {
     render(dir, "04-chat-existing-cross-project") {
         ChatScreen(ComposerState(Mode.EXISTING, "proj-demo", Selections(conversationId = "cv-4")), false)
     }
-    render(dir, "05-plan-approval", 1800) { PlanScreen() }
+    render(dir, "05-plan-approval", 2000) { PlanScreen() }
     render(dir, "06-connections", 1700) { ConnectionsScreen() }
     render(dir, "07-agent-profiles", 1700) { ProfilesScreen() }
     render(dir, "08-cloud-conversations", 1800) { ConversationsScreen() }
