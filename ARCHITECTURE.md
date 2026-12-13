@@ -30,11 +30,13 @@ resolve uncertainty. The worker never dispatches an unknown attempt again.
 Docker probes unauthenticated `GET /live`, which returns an empty 204 or 503.
 
 An owner can propose a plan with `POST /plans` using the request shape in
-CONTRACTS.md. The official local Codex CLI returns structured output. The server
+CONTRACTS.md. The official local Codex CLI returns structured output with shell, exec, hooks,
+apps and subagent tools disabled. The server
 independently validates project identity, assignments, file scopes, dependency
 order and schema. The bearer-authenticated owner approves the returned digest
 at `POST /plans/{id}/approve/{digest}`. Approval is atomic and replay-safe.
-Dependents wait for verified prerequisite PRs. Work uses a pinned project base
+A changed registry revision blocks queued dispatch. Dependents wait for
+verified prerequisite PRs and receive their pinned head SHAs. Work uses a pinned project base
 and integration remains an owner action. Testing requirements and acceptance
 criteria are textual instructions for workers and reviewers.
 

@@ -111,7 +111,7 @@ class CodexManager:
         self.cli = cli
 
     async def propose(self, project, prompt, policy):
-        await self.cli.verify_version()
+        await self.cli.verify_account()
         context = canonical({"project": project, "owner_request": prompt,
                              "allowed_roots": policy.allowed_roots, "agents": sorted(policy.agents)})
         with TemporaryDirectory() as directory:
@@ -121,7 +121,10 @@ class CodexManager:
             schema.write_text(canonical(Plan.model_json_schema()))
             await self.cli.run(
                 ("exec", "--sandbox", "read-only", "--skip-git-repo-check", "--ephemeral",
-                 "--ignore-user-config", "--ignore-rules", "--output-schema", str(schema),
+                 "--ignore-user-config", "--ignore-rules", "--disable", "shell_tool",
+                 "--disable", "unified_exec", "--disable", "hooks", "--disable", "apps",
+                 "--disable", "multi_agent", "--disable", "multi_agent_v2",
+                 "-c", 'web_search="disabled"', "--output-schema", str(schema),
                  "--output-last-message", str(output), "--json", "-"),
                 prompt=(
                     "Propose a development plan matching the schema from the following data. "
@@ -163,7 +166,7 @@ def approve_plan(db, plan_id, plan, policy):
                             "task": task.model_dump(), "plan_id": plan_id})
         # The approval pins the exact stored task spec. The attempt UUID is filled
         # by the relay when the task is leased for the first time.
-        branch = f"agentrelay/{uid}"
+        branch = f"{task.agent}/agentrelay-{uid}"
         spec = DispatchSpec(uid, "", plan.project, policy.repository_id, policy.base_branch,
                             policy.base_sha, branch, digest(prompt), digest(prompt),
                             prompt, tuple(task.allowed_paths))

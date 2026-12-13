@@ -28,7 +28,7 @@ class CodexCLI:
     enabled: bool = False
     timeout: float = 120
 
-    async def run(self, args, *, prompt=None, on_event=None):
+    async def run(self, args, *, prompt=None, on_event=None, include_stderr=False, preflight=False):
         if not self.enabled:
             raise CLIError("Codex is disabled")
         if not all(path.is_absolute() for path in (self.executable, self.home, self.cwd)):
@@ -42,13 +42,14 @@ class CodexCLI:
             env={"HOME": str(self.home), "CODEX_HOME": str(self.home / ".codex"),
                  "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
             stdin=asyncio.subprocess.PIPE if prompt is not None else asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT if include_stderr else asyncio.subprocess.DEVNULL,
             limit=MAX_LINE,
         )
         lines = []
         size = 0
         try:
-            async with asyncio.timeout(self.timeout):
+            async with asyncio.timeout(min(self.timeout, 10) if preflight else self.timeout):
                 if prompt is not None:
                     process.stdin.write(prompt.encode())
                     await process.stdin.drain()
@@ -79,9 +80,12 @@ class CodexCLI:
                 await process.communicate()
         return b"".join(lines)
 
-    async def verify_version(self):
-        if (await self.run(("--version",))).decode().strip() != VERSION:
+    async def verify_account(self):
+        if (await self.run(("--version",), preflight=True)).decode().strip() != VERSION:
             raise CLIError("Unqualified Codex CLI version")
+        status = await self.run(("login", "status"), include_stderr=True, preflight=True)
+        if b"Logged in using ChatGPT" not in status.splitlines():
+            raise CLIError("Official ChatGPT account sign-in is required")
 
 
 class CodexCloud:
@@ -96,7 +100,7 @@ class CodexCloud:
         env = self.environments.get(spec.repository_id, "")
         if not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", env):
             raise CLIError("No approved cloud environment for project")
-        await self.cli.verify_version()
+        await self.cli.verify_account()
         reference = None
 
         def on_event(event):
@@ -133,7 +137,7 @@ class CodexCloud:
         if reference.kind != "codex_thread" or not 1 <= len(prompt) <= 4000:
             raise CLIError("Invalid Cloud follow-up")
         session = thread_id(reference.identifier)
-        await self.cli.verify_version()
+        await self.cli.verify_account()
         await self.cli.run(("exec", "--cloud", "--json", "resume", session, "-"),
                            prompt=prompt, on_event=observe)
 

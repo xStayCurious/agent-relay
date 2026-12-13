@@ -23,6 +23,7 @@ RESULT = "b" * 40
 THREAD = "b4d153ec-1dba-45c7-9e40-0a589668536d"
 POLICY = manager.ProjectPolicy(12, "main", SHA, ("src",), frozenset({"codex"}), (("test", 4),), frozenset({7}))
 PROJECT = "example/demo"
+REVISIONS = {PROJECT: manager.policy_revision(POLICY)}
 TASK = {"id": "build", "objective": "Build feature", "agent": "codex", "dependencies": [],
         "allowed_paths": ["src/module.py"], "acceptance_criteria": ["Feature works"],
         "testing": ["Run existing tests"]}
@@ -43,15 +44,15 @@ def test_atomic_lease_expiration_and_stale_workers(tmp_path):
     path = tmp_path / "relay.db"
     seed(path)
     with ThreadPoolExecutor(10) as pool:
-        claimed = list(pool.map(lambda i: dispatch.claim_work(path, str(i), ("codex",), now=10), range(10)))
+        claimed = list(pool.map(lambda i: dispatch.claim_work(path, str(i), ("codex",), revisions=REVISIONS, now=10), range(10)))
     first, = [work for work in claimed if work]
     after_expiry = 11 + dispatch.LEASE_SECONDS
-    next_claim = dispatch.claim_work(path, "next", ("codex",), now=after_expiry)
+    next_claim = dispatch.claim_work(path, "next", ("codex",), revisions=REVISIONS, now=after_expiry)
     assert first.attempt_id == next_claim.attempt_id
     assert not dispatch.fence(path, first, now=after_expiry)
     assert dispatch.fence(path, next_claim, now=after_expiry)
     assert not dispatch.fence(path, next_claim, now=after_expiry)
-    assert dispatch.claim_work(path, "another", ("codex",), now=after_expiry + dispatch.LEASE_SECONDS) is None
+    assert dispatch.claim_work(path, "another", ("codex",), revisions=REVISIONS, now=after_expiry + dispatch.LEASE_SECONDS) is None
     assert not dispatch.finish(path, next_claim, "submitted", ExternalRef("codex_thread", THREAD),
                                now=after_expiry + dispatch.LEASE_SECONDS)
     with dispatch.connect(path) as db:
@@ -62,7 +63,7 @@ def test_atomic_lease_expiration_and_stale_workers(tmp_path):
 
 def crash_worker(path, marker, stage):
     with dispatch.instance_lock(path):
-        claim = dispatch.claim_work(path, "crashed", ("codex",))
+        claim = dispatch.claim_work(path, "crashed", ("codex",), revisions=REVISIONS)
         if stage != "pre_fence":
             assert dispatch.fence(path, claim)
         if stage == "post_submit":
@@ -92,7 +93,7 @@ def test_process_death_at_submission_boundary(tmp_path, stage):
             return ExternalRef("codex_thread", THREAD)
 
     adapter = Adapter()
-    with TestClient(main.create_app(path, KEY, adapters={"codex": adapter}), headers=AUTH) as client:
+    with TestClient(main.create_app(path, KEY, projects={PROJECT: POLICY}, adapters={"codex": adapter}), headers=AUTH) as client:
         body = client.get(f"/requests/{uid}/events").raise_for_status().text
         events = [json.loads(line) for line in body.splitlines()]
         assert [item["status"] for item in events] == [
@@ -115,6 +116,9 @@ def fake_cli(tmp_path, script, *, timeout=10):
                    "from pathlib import Path\n"
                    "if sys.argv[1:] == ['--version']:\n"
                    "    print('codex-cli 0.177.4')\n"
+                   "    raise SystemExit\n"
+                   "if sys.argv[1:] == ['login', 'status']:\n"
+                   "    print('Logged in using ChatGPT', file=sys.stderr)\n"
                    "    raise SystemExit\n" + script)
     exe.chmod(0o700)
     return CodexCLI(exe, tmp_path, tmp_path, enabled=True, timeout=timeout)
@@ -155,7 +159,7 @@ def test_lost_submission_response_is_never_dispatched_again(tmp_path):
     cli = fake_cli(tmp_path, "Path('submission').open('a').write('accepted\\n')\nraise SystemExit(1)\n")
     adapter = CodexCloud(cli, {12: "env"})
     for _ in range(2):
-        with TestClient(main.create_app(path, KEY, adapters={"codex": adapter}), headers=AUTH) as client:
+        with TestClient(main.create_app(path, KEY, projects={PROJECT: POLICY}, adapters={"codex": adapter}), headers=AUTH) as client:
             events = [json.loads(line) for line in client.get(f"/requests/{uid}/events").text.splitlines()]
             assert [event["status"] for event in events] == ["queued", "running", "unknown"]
             route = f"/executions/{uid}/{events[-1]['attempt_id']}"
@@ -210,6 +214,7 @@ def test_plan_review_approval_dependency_and_github_verification(tmp_path):
     full = PLAN | {"tasks": [TASK, tests], "integration_order": ["build", "validate"]}
     cli = fake_cli(tmp_path, f"plan = {full!r}\n"
                    "assert '--sandbox' in sys.argv and '--output-schema' in sys.argv\n"
+                   "assert {'shell_tool', 'unified_exec', 'hooks', 'apps'} <= set(sys.argv)\n"
                    "assert 'request' in sys.stdin.read()\n"
                    "Path(sys.argv[sys.argv.index('--output-last-message') + 1]).write_text(json.dumps(plan))\n")
     reader = Reader()
@@ -252,6 +257,7 @@ def test_plan_review_approval_dependency_and_github_verification(tmp_path):
         for _ in range(2):
             assert client.post(route + "/verify/1").json() == {"status": "completed", "head_sha": RESULT}
         wait_for(lambda: len(calls) == 2)
+        assert RESULT in calls[1].prompt
         with dispatch.connect(path) as db:
             assert db.execute("SELECT COUNT(*) FROM events WHERE status='completed'").fetchone()[0] == 1
 
@@ -267,7 +273,7 @@ def test_codex_follow_up_lost_response_blocks_replay_and_successors(tmp_path):
     adapter = CodexCloud(cli, {12: "env"})
     once = str(uuid4())
     for _ in range(2):
-        with TestClient(main.create_app(path, KEY, adapters={"codex": adapter}), headers=AUTH) as client:
+        with TestClient(main.create_app(path, KEY, projects={PROJECT: POLICY}, adapters={"codex": adapter}), headers=AUTH) as client:
             events = [json.loads(line) for line in client.get(f"/requests/{uid}/events").text.splitlines()]
             endpoint = f"/executions/{uid}/{events[-1]['attempt_id']}/follow-ups/"
             assert client.post(endpoint + once, json={"prompt": "Add test"}).json() == {"status": "unknown"}
@@ -281,3 +287,21 @@ def test_cli_timeout_and_output_limits(tmp_path):
         asyncio.run(fake_cli(tmp_path, "time.sleep(30)\n", timeout=0.1).run(("exec",)))
     with pytest.raises(CLIError, match="limit"):
         asyncio.run(fake_cli(tmp_path, "for _ in range(200): print('x' * 8192)\n").run(("exec",)))
+
+
+def test_policy_change_blocks_an_approved_dispatch(tmp_path):
+    path = tmp_path / "relay.db"
+    seed(path)
+    changed = replace(POLICY, allowed_roots=("different",))
+    revisions = {PROJECT: manager.policy_revision(changed)}
+    assert dispatch.claim_work(path, "worker", ("codex",), revisions=revisions) is None
+    assert dispatch.claim_work(path, "worker", ("codex",), revisions=REVISIONS) is not None
+
+
+def test_codex_rejects_local_api_key_login(tmp_path):
+    cli = fake_cli(tmp_path, "raise AssertionError('must not run work')\n")
+    cli.executable.write_text(cli.executable.read_text().replace(
+        "Logged in using ChatGPT", "API key configured - sk-proj-…"
+    ))
+    with pytest.raises(CLIError, match="ChatGPT"):
+        asyncio.run(cli.verify_account())

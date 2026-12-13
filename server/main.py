@@ -67,7 +67,9 @@ def initialize(path):
                 db.execute(f"ALTER TABLE {table} ADD COLUMN attempt INTEGER NOT NULL DEFAULT 1")
 
 
-pick_work = dispatch.claim_work
+def pick_work(path, owner, providers, revisions):
+    return dispatch.claim_work(path, owner, providers, revisions=revisions)
+
 finish_work = dispatch.finish
 
 
@@ -75,6 +77,7 @@ def create_app(path: str, key: str, provider: Provider = Mock(), *,
                planner=None, projects=None, adapters=None, github=None):
     registry = dict(projects or {})
     adapters = dict(adapters or {})
+    revisions = {project: manager.policy_revision(policy) for project, policy in registry.items()}
     if len(key) != 64 or any(char not in "0123456789abcdef" for char in key):
         raise ValueError("Expected a 32-byte hex relay key")
 
@@ -93,7 +96,7 @@ def create_app(path: str, key: str, provider: Provider = Mock(), *,
                     # just because writing its final state failed.
                     finish_work(path, *pending)
                     pending = None
-                row = pick_work(path, owner, tuple(adapters))
+                row = pick_work(path, owner, tuple(adapters), revisions)
             except sqlite3.Error as exc:
                 if not app.state.worker_db_error:
                     LOG.error("Worker database operation failed (%s); retrying", type(exc).__name__)
@@ -110,6 +113,10 @@ def create_app(path: str, key: str, provider: Provider = Mock(), *,
                 continue
             if row.provider:
                 spec = replace(DispatchSpec(**json.loads(row.spec)), attempt_id=row.attempt_id)
+                if row.prerequisites:
+                    evidence = [{"task": uid, "pr": pr, "head": sha} for uid, pr, sha in row.prerequisites]
+                    spec = replace(spec, prompt=spec.prompt + "\nVerified prerequisite PRs in this repository: "
+                                   + manager.canonical(evidence))
                 reference = None
                 fenced = False
                 try:
@@ -343,7 +350,7 @@ def create_app(path: str, key: str, provider: Provider = Mock(), *,
                     "SELECT plan_task,task_id FROM planned_tasks WHERE plan_id=?", (plan_id,)
                 ).fetchall())}
             policy = registry.get(project)
-            if policy is None or revision != manager.policy_revision(policy):
+            if policy is None or revision != revisions.get(project):
                 raise HTTPException(409, "Project policy changed")
             plan = manager.Plan.model_validate_json(body)
             manager.validate(plan, project, policy)
@@ -361,6 +368,13 @@ def create_app(path: str, key: str, provider: Provider = Mock(), *,
         ordinal, phase, reference, agent, body = row
         spec = replace(DispatchSpec(**json.loads(body)), attempt_id=attempt_id)
         return ordinal, phase, reference, agent, spec
+
+    def current_policy(db, task_id, project):
+        revision = db.execute("""
+            SELECT p.policy_revision FROM plans p JOIN planned_tasks t ON t.plan_id=p.id
+            WHERE t.task_id=?
+        """, (task_id,)).fetchone()
+        return revision is not None and revision[0] == revisions.get(project)
 
     @owner_routes.get("/executions/{task_id}/{attempt_id}")
     def execution(task_id: UUID, attempt_id: UUID):
@@ -395,7 +409,7 @@ def create_app(path: str, key: str, provider: Provider = Mock(), *,
             request = FollowUp.model_validate_json(await bounded_body(http_request))
         except ValidationError:
             raise HTTPException(422, "Invalid follow-up") from None
-        _, phase, reference, agent, _ = load_attempt(task_id, attempt_id)
+        _, phase, reference, agent, spec = load_attempt(task_id, attempt_id)
         adapter = adapters.get(agent)
         fingerprint = manager.digest(request.prompt)
         with connect(path) as db:
@@ -408,6 +422,8 @@ def create_app(path: str, key: str, provider: Provider = Mock(), *,
                 return {"status": existing[2]}
             if not isinstance(adapter, CodexCloud) or phase != "submitted" or reference is None:
                 raise HTTPException(409, "A submitted Codex session is required")
+            if not current_policy(db, task_id, spec.project):
+                raise HTTPException(409, "Project policy changed")
             if app.state.external_lock.locked():
                 raise HTTPException(429, "Execution provider is busy")
             if db.execute("""
@@ -435,12 +451,8 @@ def create_app(path: str, key: str, provider: Provider = Mock(), *,
         if policy is None or github is None or phase not in {"unknown", "submitted", "completed"}:
             raise HTTPException(409, "Execution is not ready for evidence verification")
         with connect(path) as db:
-            revision = db.execute("""
-                SELECT p.policy_revision FROM plans p JOIN planned_tasks t ON t.plan_id=p.id
-                WHERE t.task_id=?
-            """, (task_id,)).fetchone()[0]
-        if revision != manager.policy_revision(policy):
-            raise HTTPException(409, "Project policy changed")
+            if not current_policy(db, task_id, spec.project):
+                raise HTTPException(409, "Project policy changed")
         try:
             sha = verify(github, spec, policy, pr_number)
         except (EvidenceError, KeyError, TypeError):
@@ -452,6 +464,9 @@ def create_app(path: str, key: str, provider: Provider = Mock(), *,
             if existing is not None and existing != (pr_number, sha):
                 raise HTTPException(409, "A different result was already accepted")
             if existing is None:
+                if db.execute("SELECT 1 FROM follow_ups WHERE attempt_id=? AND phase='submitting'",
+                              (attempt_id,)).fetchone():
+                    raise HTTPException(409, "Cloud follow-up is still submitting")
                 db.execute("INSERT INTO results VALUES (?,?,?)", (attempt_id, pr_number, sha))
                 db.execute("UPDATE execution_attempts SET phase='completed' WHERE attempt_id=?", (attempt_id,))
                 transition(db, task_id, ordinal, "completed")

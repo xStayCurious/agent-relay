@@ -30,8 +30,8 @@ After policy clearance and explicit authorization, use disposable repos. Verify 
 
 ## Phase 2A implementation evidence
 
-Official package help for `@openai/codex@0.177.4` and the tagged remote
-implementation were inspected without logging in. The remote CLI prints
+Official package help for `@openai/codex@0.177.4` and the tagged remote and login
+implementations were inspected without logging in. The remote CLI prints
 `thread.started` before sending the initial turn, so a thread ID alone can only
 establish a reference. There is no read-only status invocation in the adapter.
 Use GitHub verification or owner inspection of the existing Cloud thread.
@@ -39,7 +39,9 @@ Use GitHub verification or owner inspection of the existing Cloud thread.
 in the relay by a caller-supplied operation UUID and write-ahead record.
 
 Simulation tests exercise both Codex paths with a fake executable and assert
-that relay, GitHub and API credentials are absent from its environment. The CLI
+that relay, GitHub and API credentials are absent from its environment. Before
+each operation the pinned CLI must report ChatGPT sign-in via `codex login status`.
+The relay rejects API-key and bearer-token sign-in modes. The CLI
 home and executable are trusted deployment inputs. Proving that model tools
 cannot read login material or reach the relay requires OS confinement under the
 actual service identities. Validate structured-output support and subscription

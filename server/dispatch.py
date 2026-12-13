@@ -97,11 +97,13 @@ class Claim:
     owner: str
     provider: str | None
     spec: str | None
+    prerequisites: tuple
 
 
-def claim_work(path, owner, providers=(), *, now=None):
+def claim_work(path, owner, providers=(), *, revisions=None, now=None):
     now = time.time() if now is None else now
     owner = f"{owner}:{uuid4()}"
+    revisions = {} if revisions is None else revisions
     with connect(path) as db:
         db.execute("BEGIN IMMEDIATE")
         recover(db, now)
@@ -109,15 +111,19 @@ def claim_work(path, owner, providers=(), *, now=None):
             SELECT t.id,r.project,r.prompt,t.attempt,t.status,p.provider,p.spec,a.attempt_id
             FROM tasks t JOIN requests r ON r.id=t.id
             LEFT JOIN planned_tasks p ON p.task_id=t.id
+            LEFT JOIN plans plan ON plan.id=p.plan_id
             LEFT JOIN execution_attempts a ON a.task_id=t.id AND a.ordinal=t.attempt
             WHERE t.status IN ('queued','running') AND a.owner IS NULL
-            AND (p.provider IS NULL OR p.provider IN (SELECT value FROM json_each(?)))
+            AND (p.provider IS NULL OR (
+                p.provider IN (SELECT value FROM json_each(?)) AND plan.approved=1
+                AND EXISTS (SELECT 1 FROM json_each(?) WHERE key=plan.project AND value=plan.policy_revision)
+            ))
             AND NOT EXISTS (
                 SELECT 1 FROM prerequisites d JOIN tasks earlier ON earlier.id=d.required_id
                 WHERE d.task_id=t.id AND earlier.status<>'completed'
             )
             ORDER BY r.rowid LIMIT 1
-        """, (json.dumps(providers),)).fetchone()
+        """, (json.dumps(providers), json.dumps(revisions))).fetchone()
         if row is None:
             return None
         uid, project, prompt, ordinal, status, provider, spec, attempt_id = row
@@ -129,7 +135,12 @@ def claim_work(path, owner, providers=(), *, now=None):
         """, (uid, ordinal, attempt_id, owner, now + LEASE_SECONDS))
         if status == "queued":
             transition(db, uid, ordinal, "running")
-        return Claim(uid, project, prompt, ordinal, attempt_id, owner, provider, spec)
+        prerequisites = db.execute("""
+            SELECT d.required_id,r.pr_number,r.head_sha
+            FROM prerequisites d JOIN execution_attempts a ON a.task_id=d.required_id
+            JOIN results r ON r.attempt_id=a.attempt_id WHERE d.task_id=? ORDER BY d.required_id
+        """, (uid,)).fetchall()
+        return Claim(uid, project, prompt, ordinal, attempt_id, owner, provider, spec, tuple(prerequisites))
 
 
 def fence(path, claim, *, now=None):
