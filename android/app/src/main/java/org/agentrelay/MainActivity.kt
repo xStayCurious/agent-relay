@@ -14,8 +14,8 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.*
 import org.json.JSONObject
+import java.io.IOException
 import java.net.URI
-import java.util.UUID
 import javax.net.ssl.HttpsURLConnection
 
 class MainActivity : ComponentActivity() {
@@ -35,7 +35,10 @@ private fun Chat() {
     var history by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
-    val id = remember(host, project, prompt) { UUID.randomUUID().toString() }
+    val intent = remember(host.lowercase(), project.lowercase(), prompt.trim()) { RequestIntent() }
+    var uiRevision by remember { mutableIntStateOf(0) }
+    val action = remember(intent, uiRevision) { intent.action }
+    val projectValid = validProject(project)
     Column(Modifier.safeDrawingPadding().imePadding().verticalScroll(rememberScrollState())
         .padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text("AgentRelay · Mock", style = MaterialTheme.typography.headlineSmall)
@@ -47,36 +50,80 @@ private fun Chat() {
             label = { Text("Owner/repository") })
         Text(history)
         OutlinedTextField(prompt, { prompt = it }, enabled = !busy, label = { Text("Request") })
-        Button(enabled = !busy && prompt.isNotBlank() && project.isNotBlank() &&
+        if (project.isNotEmpty() && !projectValid) Text("Enter a valid ASCII owner/repository.")
+        Button(enabled = !busy && prompt.isNotBlank() && projectValid &&
             host.matches(Regex("[a-zA-Z0-9-]+[.][a-zA-Z0-9-]+[.]ts[.]net")) &&
             token.matches(Regex("[a-f0-9]{64}")), onClick = {
             busy = true
-            history += "\n$project · $prompt\n"
+            if (action == RequestAction.SEND) history += "\n$project · $prompt\n"
             scope.launch {
                 try {
-                    val body = JSONObject().put("id", id).put("project", project)
-                        .put("prompt", prompt).toString()
                     val endpoint = URI("https://$host/requests")
-                    withContext(Dispatchers.IO) {
-                        exchange(endpoint, token, body) { check(JSONObject(it).getString("id") == id) }
-                        var completed = false
-                        exchange(URI("$endpoint/$id/events"), token, null) {
-                            val state = JSONObject(it).getString("status")
-                            withContext(Dispatchers.Main) { history += "$state\n" }
-                            completed = state == "completed"
-                        }
-                        check(completed)
+                    val body = JSONObject().put("id", intent.id).put("project", project)
+                        .put("prompt", prompt).toString()
+                    if (action == RequestAction.RETRY) {
+                        val failedAttempt = intent.attempt
+                        val retry = URI("$endpoint/${intent.id}/attempts/$failedAttempt/retry")
+                        val result = withContext(Dispatchers.IO) { post(retry, token, "{}") }
+                        check(result.getString("id") == intent.id)
+                        check(result.getLong("attempt") == failedAttempt + 1)
+                        intent.observe(result.getLong("attempt"))
+                    } else if (intent.attempt == 0L) {
+                        intent.submitted = true
+                        val result = withContext(Dispatchers.IO) { post(endpoint, token, body) }
+                        check(result.getString("id") == intent.id)
+                        intent.observe(result.getLong("attempt"))
                     }
-                    prompt = ""
+                    follow(endpoint, token, intent) { history += "$it\n" }
+                    when (intent.terminal) {
+                        "completed" -> prompt = ""
+                        "failed" -> history += "Task failed. Start a new attempt with Retry task.\n"
+                    }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    history += "Check connection, key and request. Send unchanged to retry.\n"
+                    history += "Could not confirm the result. Check the connection and use ${intent.action.label}.\n"
                 } finally {
+                    uiRevision++
                     busy = false
                 }
             }
-        }) { Text(if (busy) "Waiting…" else "Send") }
+        }) { Text(if (busy) "Waiting…" else action.label) }
+    }
+}
+
+private suspend fun post(uri: URI, key: String, body: String): JSONObject {
+    var result: JSONObject? = null
+    exchange(uri, key, body) { result = JSONObject(it) }
+    return checkNotNull(result)
+}
+
+private suspend fun follow(endpoint: URI, token: String, intent: RequestIntent, onStatus: (String) -> Unit) {
+    var interruptions = 0
+    while (intent.terminal == null) {
+        val stream = URI("$endpoint/${intent.id}/events?attempt=${intent.attempt}&after=${intent.cursor}")
+        try {
+            withContext(Dispatchers.IO) {
+                exchange(stream, token, null) { line ->
+                    val event = JSONObject(line)
+                    if (event.optString("type") != "heartbeat") {
+                        val status = event.getString("status")
+                        withContext(Dispatchers.Main) {
+                            check(event.getLong("attempt") == intent.attempt)
+                            intent.advance(event.getLong("cursor"), status)
+                            onStatus(status)
+                        }
+                        interruptions = 0
+                    }
+                }
+            }
+        } catch (e: IOException) {
+            if (intent.terminal != null) return
+        }
+        if (intent.terminal == null) {
+            if (++interruptions > 3) throw IOException("Stream interrupted")
+            delay(250L * interruptions)
+        }
     }
 }
 
@@ -88,6 +135,7 @@ private suspend fun exchange(uri: URI, key: String, body: String?, consume: susp
         connection.readTimeout = 15000
         connection.setRequestProperty("Authorization", "Bearer $key")
         if (body != null) {
+            connection.requestMethod = "POST"
             connection.doOutput = true
             connection.setRequestProperty("Content-Type", "application/json")
             connection.outputStream.use { it.write(body.toByteArray()) }

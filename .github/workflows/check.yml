@@ -18,7 +18,7 @@ jobs:
       - name: Build debug APK
         shell: bash
         run: |
-          gradle -p android :app:assembleDebug --max-workers=2 2>&1 | tee "$RUNNER_TEMP/build.log"
+          gradle -p android :app:testDebugUnitTest :app:assembleDebug --max-workers=2 2>&1 | tee "$RUNNER_TEMP/build.log"
       - name: Annotate build failure
         if: failure()
         run: |
@@ -36,5 +36,12 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
-      - run: python -m pip install -r server/requirements.txt
+      - run: python -m pip install -r server/requirements-dev.txt
       - run: python -m pytest server
+      - name: Smoke test Compose
+        shell: bash
+        run: |
+          export RELAY_KEY=$(openssl rand -hex 32)
+          trap 'docker compose down --volumes' EXIT
+          docker compose up -d --build
+          python server/smoke.py
