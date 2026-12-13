@@ -236,11 +236,15 @@ class Gateway:
         if chat["ref"]:
             argv = base + ["--skip-git-repo-check", "--json", "resume", chat["ref"], "-"]
         else:
-            env_id = cfg.get("environments", {}).get(chat["environment"] or "")
-            if not env_id or not ENV_ID.fullmatch(env_id):
+            environments = cfg.get("environments", {})
+            if (chat["environment"] or "") not in environments:
                 self.event(cid, "error", "Choose a configured Codex environment for a new conversation.")
                 return
-            argv = base + ["--env", env_id]
+            env_id = environments[chat["environment"]]  # null: the account's default environment
+            if env_id is not None and not ENV_ID.fullmatch(str(env_id)):
+                self.event(cid, "error", "Invalid environment identifier in the relay configuration.")
+                return
+            argv = base + (["--env", env_id] if env_id else [])
             if chat["model"]:
                 if not MODEL.fullmatch(chat["model"]):
                     self.event(cid, "error", "Invalid model identifier")

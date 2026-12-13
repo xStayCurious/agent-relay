@@ -1,0 +1,21 @@
+[Unit]
+Description=AgentRelay live agent gateway
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=agentrelay
+Group=agentrelay
+Environment=AGENTRELAY_LIVE_CONFIG=/etc/agentrelay/live.json
+ExecStart=/opt/agentrelay-live/venv/bin/uvicorn --app-dir /opt/agentrelay-live/server live_agents:factory --factory --host 127.0.0.1 --port 8765 --no-access-log
+Restart=on-failure
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/agentrelay-live /home/agentrelay
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+StateDirectory=agentrelay-live
+
+[Install]
+WantedBy=multi-user.target

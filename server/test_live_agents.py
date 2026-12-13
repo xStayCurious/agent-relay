@@ -169,6 +169,17 @@ def test_codex_new_conversation_streams_real_events_and_saves_the_thread(tmp_pat
         assert streamed[-1]["kind"] == "end" and streamed[0]["kind"] == "user"
 
 
+def test_a_null_environment_means_the_account_default_and_sends_no_env_flag(tmp_path):
+    app, home = make(tmp_path)
+    app.state.gateway.config["codex"]["environments"] = {"default": None}
+    with TestClient(app, headers=AUTH) as client:
+        chat = new_chat(client, provider="codex", environment="default")
+        send(client, chat)
+        wait_idle(client, chat)
+        args, _ = json.loads((home / "calls").read_text().splitlines()[0])
+        assert "--env" not in args and args[-3:] == ["--skip-git-repo-check", "--json", "-"]
+
+
 def test_codex_follow_up_resumes_the_same_thread_without_env_or_model(tmp_path):
     app, home = make(tmp_path)
     with TestClient(app, headers=AUTH) as client:

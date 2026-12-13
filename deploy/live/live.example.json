@@ -1,0 +1,19 @@
+{
+  "relay_key_file": "/etc/agentrelay/live-relay.key",
+  "db": "/var/lib/agentrelay-live/live.db",
+  "home": "/home/agentrelay",
+  "codex": {
+    "binary": "/opt/agentrelay/bin/codex",
+    "cwd": "/var/lib/agentrelay-live",
+    "environments": {"default": null}
+  },
+  "claude": {
+    "binary": "/usr/local/bin/claude",
+    "routines": {
+      "general": {
+        "fire_url": "https://api.anthropic.com/v1/claude_code/routines/trig_PASTE_ID_HERE/fire",
+        "token_file": "/etc/agentrelay/claude-routine.token"
+      }
+    }
+  }
+}
