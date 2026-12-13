@@ -20,6 +20,7 @@ def main():
         else:
             raise AssertionError("Relay did not become healthy")
         assert client.get("/health", headers={"Authorization": ""}).status_code == 401
+        assert client.get("/live", headers={"Authorization": ""}).status_code == 204
         uid = str(uuid4())
         body = {"id": uid, "project": "Example/Demo", "prompt": "Compose smoke"}
         response = client.post("/requests", json=body).raise_for_status().json()

@@ -43,5 +43,7 @@ jobs:
         run: |
           export RELAY_KEY=$(openssl rand -hex 32)
           trap 'docker compose down --volumes' EXIT
-          docker compose up -d --build
+          docker compose up -d --build --wait --wait-timeout 60
           python server/smoke.py
+      - name: Orchestration simulation through Compose
+        run: deploy/compose-integration.sh

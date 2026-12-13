@@ -1,0 +1,26 @@
+services:
+  relay:
+    user: "10001:10001"
+    environment:
+      RELAY_MODE: simulation
+      RELAY_KEY: ""
+      RELAY_KEY_FILE: /run/secrets/relay-key
+      RELAY_OWNER_KEY_FILE: /run/secrets/owner-key
+      RELAY_PROJECTS_FILE: /run/agentrelay/projects.json
+    secrets:
+      - source: relay_key
+        target: relay-key
+      - source: owner_key
+        target: owner-key
+    volumes:
+      - type: bind
+        source: ${AGENTRELAY_PROJECTS_FILE:?set the protected project registry path}
+        target: /run/agentrelay/projects.json
+        read_only: true
+        bind:
+          create_host_path: false
+secrets:
+  relay_key:
+    file: ${AGENTRELAY_RELAY_KEY_FILE:?set the relay key file path}
+  owner_key:
+    file: ${AGENTRELAY_OWNER_KEY_FILE:?set the distinct owner key file path}

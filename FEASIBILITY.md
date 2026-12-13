@@ -27,3 +27,42 @@ Verified official npm `@openai/codex@0.177.4` help on Linux AMD64. Pin that vers
 ## Live acceptance criteria
 
 After policy clearance and explicit authorization, use disposable repos. Verify account, limits, scope, claim enforcement on duplicate/public/edited/spoofed events, branch and result correlation, disconnect behavior, relative billing and cancellation. Ambiguous dispatch requires GitHub reconciliation or owner review before retry. Pause on quota and reauth. Block dependents until evidence is accepted. Do not fall back to paid inference. Keep both live adapters disabled until their gates pass.
+
+## Phase 2A implementation evidence
+
+Official package help for `@openai/codex@0.177.4` and the tagged remote and login
+implementations were inspected without logging in. The remote CLI prints
+`thread.started` before sending the initial turn, so a thread ID alone can only
+establish a reference. There is no read-only status invocation in the adapter.
+Use GitHub verification or owner inspection of the existing Cloud thread.
+`codex exec --cloud --json resume <UUID> -` is an explicit follow-up, protected
+in the relay by a caller-supplied operation UUID and write-ahead record.
+
+Simulation tests exercise both Codex paths with a fake executable and assert
+that relay, GitHub and API credentials are absent from its environment. Before
+each operation the pinned CLI must report ChatGPT sign-in via `codex login status`.
+The relay rejects API-key and bearer-token sign-in modes. The CLI
+home and executable are trusted deployment inputs. Proving that model tools
+cannot read login material or reach the relay requires OS confinement under the
+actual service identities. Validate structured-output support and subscription
+billing during the controlled pilot. Use supported official local sign-in on the
+Pi only once the account, terms and isolation prerequisites are satisfied.
+Neither process ran against a real account during Phase 2A. The default factory
+continues to run the mock provider and does not enroll any account.
+
+Claude's [final review](https://github.com/xStayCurious/agent-relay/pull/1#issuecomment-7664524619)
+documents PR-only trigger filters, independent sessions per event, dropped
+deliveries under caps, owner identity, GitHub App access scope and ruleset
+bypass risks. There is no documented GitHub-trigger status/cancel interface.
+The issue #2 pilot must verify cross-repo read and write scope, App bot
+filtering, protected dispatch refs, trusted claims before writes, duplicate and
+dropped events, and behavior on connection lapse. The CLI subscription path
+and proposed Claude trigger each retain their independent terms and account gates.
+
+The direct auth guide remained blocked in the review environment. The pinned
+official v0.177.4 source verifies `codex login --device-auth`, permits the
+file-auth configuration on Cloud mode, and requires
+`--skip-git-repo-check` for isolated Cloud CLI working directories without a
+checkout. The Cloud environment or resume UUID still selects the remote
+target. The ARM64 asset name and SHA-256 were checked against the official
+release metadata. None of this exercises an account or clears terms.

@@ -1,0 +1,24 @@
+services:
+  relay:
+    user: "10001:10001"
+    environment:
+      RELAY_MODE: role-check
+    volumes:
+      - type: bind
+        source: /run/agentrelay-manager.sock
+        target: /run/agentrelay-manager.sock
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /run/agentrelay-codex.sock
+        target: /run/agentrelay-codex.sock
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /run/agentrelay-dispatch.sock
+        target: /run/agentrelay-dispatch.sock
+        read_only: true
+        bind:
+          create_host_path: false

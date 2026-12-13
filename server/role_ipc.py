@@ -1,0 +1,216 @@
+"""Fixed operations over private Unix sockets. Launch with systemd socket activation."""
+
+import asyncio
+import json
+import os
+import socket
+import struct
+import sys
+from dataclasses import asdict
+from pathlib import Path
+
+from codex_cli import CLIError, CodexCLI, CodexCloud
+from dispatch_contract import (ExternalRef, NotSubmitted, Reconciliation, ReconciliationStatus,
+                               SubmissionUncertain, validate_reference)
+from manager import CodexManager, Plan
+from owner_actions import decode_spec
+
+MAX_FRAME = 512 * 1024
+
+
+def frame(data):
+    return json.dumps(data, ensure_ascii=True, separators=(",", ":")).encode("ascii") + b"\n"
+
+
+async def exchange(path, request, on_reference=lambda ref: None):
+    async with asyncio.timeout(245):
+        reader, writer = await asyncio.open_unix_connection(path, limit=MAX_FRAME)
+        try:
+            encoded = frame(request)
+            if len(encoded) > MAX_FRAME:
+                raise NotSubmitted("Role request exceeds size bound")
+            writer.write(encoded)
+            await writer.drain()
+            while line := await reader.readline():
+                response = json.loads(line)
+                if "reference" in response:
+                    reference = ExternalRef(**response["reference"])
+                    validate_reference(reference)
+                    on_reference(reference)
+                elif "value" in response:
+                    return response["value"]
+                elif response.get("error") == "not_submitted":
+                    raise NotSubmitted("Isolated role rejected the operation before submission")
+                else:
+                    raise SubmissionUncertain("Isolated role could not confirm the operation")
+        finally:
+            writer.close()
+    raise SubmissionUncertain("Isolated role disconnected")
+
+
+class PlannerClient:
+    def __init__(self, socket_path):
+        self.path = socket_path
+
+    async def propose(self, project, prompt, policy):
+        try:
+            result = await exchange(self.path, {"method": "propose", "project": project,
+                                               "prompt": prompt})
+            return Plan.model_validate(result)
+        except (OSError, RuntimeError, SubmissionUncertain, NotSubmitted) as exc:
+            raise CLIError("Isolated planner unavailable") from exc
+
+
+class CodexClient:
+    def __init__(self, socket_path):
+        self.path = socket_path
+
+    async def submit(self, spec):
+        return await self.submit_observed(spec)
+
+    async def submit_observed(self, spec, *, remember=lambda ref: None):
+        result = await exchange(self.path, {"method": "submit", "spec": asdict(spec)}, remember)
+        return ExternalRef(**result)
+
+    async def reconcile(self, spec, reference):
+        return Reconciliation(ReconciliationStatus.INDETERMINATE)
+
+    async def follow_up(self, reference, prompt):
+        await exchange(self.path, {"method": "follow_up", "reference": asdict(reference), "prompt": prompt})
+
+
+class ClaudeClient:
+    """The relay never receives the dispatcher's GitHub installation tokens."""
+
+    def __init__(self, socket_path):
+        self.path = socket_path
+
+    async def publish(self, spec):
+        return await exchange(self.path, {"method": "publish", "spec": asdict(spec)})
+
+    async def submit(self, spec):
+        result = await exchange(self.path, {"method": "submit", "spec": asdict(spec)})
+        return ExternalRef(**result)
+
+    async def reconcile(self, spec, reference):
+        result = await exchange(self.path, {"method": "reconcile", "spec": asdict(spec),
+                                            "reference": asdict(reference) if reference else None})
+        return Reconciliation(ReconciliationStatus(result["status"]),
+                              ExternalRef(**result["reference"]) if result["reference"] else None)
+
+
+def make_dispatcher(config):
+    from claude_trigger import ClaudeTriggerAdapter, ClaudeTriggerConfig
+    from github_dispatch import ScopedGitHub, SpecPublisher
+    from github_evidence import is_installation_token
+
+    credentials = Path(os.environ["CREDENTIALS_DIRECTORY"])
+    dispatch_token = (credentials / "dispatch-token").read_text().strip()
+    target_token = (credentials / "target-read-token").read_text().strip()
+    if not all(is_installation_token(token) for token in (dispatch_token, target_token)):
+        raise ValueError("Dispatcher credentials must be GitHub App installation tokens")
+    repositories = {int(repo): name for repo, name in config["repositories"].items()}
+    dispatch_id = config["dispatch_repository_id"]
+    trigger = ClaudeTriggerConfig(dispatch_id, config["app_user_id"],
+                                  frozenset(repositories) - {dispatch_id},
+                                  dispatch_base_branch=config["dispatch_base_branch"])
+    github = ScopedGitHub(dispatch_id, repositories, dispatch_token, target_token, enabled=True)
+    return SpecPublisher(github, dispatch_id, trigger.dispatch_base_branch), ClaudeTriggerAdapter(trigger, github)
+
+
+def service(role, config):
+    relay_uid, role_uid = config["relay_uid"], config["role_uid"]
+    enabled = config.get("enable_live") is True
+    if role == "dispatch":
+        if enabled and (role_uid in (None, 0, relay_uid) or relay_uid in (None, 0) or os.geteuid() != role_uid):
+            raise RuntimeError("GitHub dispatcher must run under its isolated role")
+        publisher, claude = make_dispatcher(config) if enabled else (None, None)
+    else:
+        cli = CodexCLI(Path(config["binary"]), Path(config["home"]), Path(config["cwd"]),
+                       enabled=enabled, role_uid=role_uid, relay_uid=relay_uid,
+                       binary_sha256=config["binary_sha256"])
+        planner = CodexManager(cli)
+        cloud = CodexCloud(cli, {int(repo): env for repo, env in config.get("environments", {}).items()})
+    lock = asyncio.Lock()
+
+    async def handle(reader, writer):
+        client = writer.get_extra_info("socket")
+        _, uid, _ = struct.unpack("3i", client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+        try:
+            if uid != relay_uid:
+                raise NotSubmitted("Role peer is unauthorized")
+            async with asyncio.timeout(5):
+                data = json.loads(await reader.readline())
+            method = data.get("method")
+            if method == "probe":
+                writer.write(frame({"value": {"role": role, "uid": os.geteuid(), "relay_uid": relay_uid,
+                                              "enabled": enabled}}))
+                return
+            if lock.locked() or not enabled:
+                raise NotSubmitted("Role is unavailable")
+            async with lock, asyncio.timeout(240):
+                if role == "manager" and method == "propose":
+                    from types import SimpleNamespace
+
+                    policy = SimpleNamespace(**config["projects"][data["project"]])
+                    value = (await planner.propose(data["project"], data["prompt"], policy)).model_dump()
+                elif role == "codex" and method == "submit":
+                    raw = data["spec"]
+                    spec = decode_spec(json.dumps(raw), raw["attempt_id"])
+                    reference = await cloud.submit_observed(
+                        spec, remember=lambda ref: writer.write(frame({"reference": asdict(ref)})))
+                    value = asdict(reference)
+                elif role == "dispatch" and method in {"publish", "submit", "reconcile"}:
+                    raw = data["spec"]
+                    spec = decode_spec(json.dumps(raw), raw["attempt_id"])
+                    if method == "publish":
+                        value = await publisher.publish(spec)
+                    elif method == "submit":
+                        value = asdict(await claude.submit(spec))
+                    else:
+                        reference = ExternalRef(**data["reference"]) if data.get("reference") else None
+                        if reference is not None:
+                            validate_reference(reference)
+                        value = asdict(await claude.reconcile(spec, reference))
+                elif role == "codex" and method == "follow_up":
+                    reference = ExternalRef(**data["reference"])
+                    validate_reference(reference)
+                    await cloud.follow_up(reference, data["prompt"])
+                    value = None
+                else:
+                    raise NotSubmitted("Role operation is unauthorized")
+                writer.write(frame({"value": value}))
+        except NotSubmitted:
+            writer.write(frame({"error": "not_submitted"}))
+        except Exception:
+            writer.write(frame({"error": "uncertain"}))
+        finally:
+            try:
+                await writer.drain()
+            except OSError:
+                pass
+            writer.close()
+
+    return handle
+
+
+async def serve(role, config):
+    if os.environ.get("LISTEN_PID") != str(os.getpid()) or os.environ.get("LISTEN_FDS") != "1":
+        raise RuntimeError("Exactly one private systemd socket is required")
+    expected = {"manager": 10002, "codex": 10003, "dispatch": 10004}
+    if (os.geteuid() != expected[role] or config["role_uid"] != expected[role]
+            or config["relay_uid"] != 10001):
+        raise RuntimeError("Role does not have its assigned deployment identity")
+    listener = socket.socket(fileno=3)
+    server = await asyncio.start_unix_server(service(role, config), sock=listener, limit=MAX_FRAME)
+    async with server:
+        await server.serve_forever()
+
+
+if __name__ == "__main__":
+    role = sys.argv[1]
+    config_path = Path(sys.argv[2])
+    metadata = config_path.stat()
+    if role not in {"manager", "codex", "dispatch"} or metadata.st_uid != 0 or metadata.st_mode & 0o022:
+        raise RuntimeError("Role configuration must be root-controlled")
+    asyncio.run(serve(role, json.loads(config_path.read_text())))

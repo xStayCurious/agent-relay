@@ -1,0 +1,207 @@
+"""Bounded clients for the pinned official Codex executable."""
+
+import asyncio
+import hashlib
+import stat
+import json
+import os
+import re
+import signal
+from dataclasses import dataclass
+from pathlib import Path
+from uuid import UUID
+
+from dispatch_contract import (ExternalRef, NotSubmitted, Reconciliation, ReconciliationStatus,
+                               validate_spec)
+
+MAX_OUTPUT = 512 * 1024
+MAX_LINE = 64 * 1024
+VERSION = "codex-cli 0.177.4"
+
+
+class CLIError(RuntimeError):
+    pass
+
+
+@dataclass(frozen=True)
+class CodexCLI:
+    executable: Path
+    home: Path
+    cwd: Path
+    enabled: bool = False
+    timeout: float = 120
+    simulation: bool = False
+    role_uid: int | None = None
+    relay_uid: int | None = None
+    binary_sha256: str | None = None
+
+    def validate_boundary(self):
+        if self.simulation:
+            return
+        if (self.role_uid in (None, 0, self.relay_uid) or self.relay_uid in (None, 0)
+                or os.geteuid() != self.role_uid):
+            raise CLIError("Codex must run under its isolated service identity")
+        binary = self.executable.stat(follow_symlinks=False)
+        if (not stat.S_ISREG(binary.st_mode) or binary.st_uid != 0 or binary.st_mode & 0o022
+                or not self.binary_sha256):
+            raise CLIError("Codex binary must be root-owned, pinned and non-writable")
+        with self.executable.open("rb") as executable:
+            if hashlib.file_digest(executable, "sha256").hexdigest() != self.binary_sha256:
+                raise CLIError("Pinned Codex executable hash mismatch")
+
+    def validate_login_mode(self):
+        if self.simulation:
+            return
+        home = self.home / ".codex"
+        if not home.is_dir() or home.is_symlink() or home.stat().st_uid != self.role_uid or home.stat().st_mode & 0o077:
+            raise CLIError("Codex requires a private role-owned login directory")
+        path = home / "auth.json"
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as auth:
+            metadata = os.fstat(auth.fileno())
+            if (not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != self.role_uid
+                    or metadata.st_mode & 0o077 or metadata.st_size > 64 * 1024):
+                raise CLIError("Unsafe local Codex login file")
+            try:
+                mode = json.load(auth).get("auth_mode")
+            except (ValueError, AttributeError):
+                raise CLIError("Invalid local Codex login state") from None
+        if mode != "chatgpt":
+            raise CLIError("Only official local ChatGPT sign-in is supported")
+
+    async def run(self, args, *, prompt=None, on_event=None, include_stderr=False, preflight=False):
+        if not self.enabled:
+            raise CLIError("Codex is disabled")
+        self.validate_boundary()
+        if not all(path.is_absolute() for path in (self.executable, self.home, self.cwd)):
+            raise CLIError("CLI paths must be absolute")
+        if not 0 < self.timeout <= 120:
+            raise CLIError("Invalid CLI timeout")
+        # A dedicated CLI home and fixed environment exclude the relay key, other
+        # provider homes, GitHub access and inference API credentials.
+        process = await asyncio.create_subprocess_exec(
+            self.executable, *args, cwd=self.cwd, start_new_session=True,
+            env={"HOME": str(self.home), "CODEX_HOME": str(self.home / ".codex"),
+                 "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
+            stdin=asyncio.subprocess.PIPE if prompt is not None else asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT if include_stderr else asyncio.subprocess.DEVNULL,
+            limit=MAX_LINE,
+        )
+        lines = []
+        size = 0
+        try:
+            async with asyncio.timeout(min(self.timeout, 10) if preflight else self.timeout):
+                if prompt is not None:
+                    process.stdin.write(prompt.encode())
+                    await process.stdin.drain()
+                    process.stdin.close()
+                async for line in process.stdout:
+                    size += len(line)
+                    if size > MAX_OUTPUT:
+                        raise CLIError("CLI output limit exceeded")
+                    if on_event is not None:
+                        try:
+                            event = json.loads(line)
+                        except (ValueError, UnicodeError):
+                            continue
+                        if isinstance(event, dict):
+                            on_event(event)
+                    lines.append(line)
+                if await process.wait():
+                    raise CLIError("Codex CLI failed")
+        except (OSError, ValueError, TimeoutError) as exc:
+            raise CLIError("Codex CLI output or execution interrupted") from exc
+        finally:
+            if process.returncode is None:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                # Drain stdout so asyncio can finish waiting even with a full pipe.
+                await process.communicate()
+        return b"".join(lines)
+
+    async def verify_account(self):
+        if not self.enabled:
+            raise CLIError("Codex is disabled")
+        self.validate_boundary()
+        self.validate_login_mode()
+        if (await self.run(("--version",), preflight=True)).decode().strip() != VERSION:
+            raise CLIError("Unqualified Codex CLI version")
+        status = await self.run(("-c", 'cli_auth_credentials_store="file"', "login", "status"), include_stderr=True, preflight=True)
+        if b"Logged in using ChatGPT" not in status.splitlines():
+            raise CLIError("Official ChatGPT account sign-in is required")
+
+
+class CodexCloud:
+    def __init__(self, cli, environments):
+        self.cli = cli
+        self.environments = dict(environments)
+
+    async def submit(self, spec):
+        return await self.submit_observed(spec)
+
+    async def submit_observed(self, spec, *, remember=lambda ref: None, observe=lambda event: None):
+        try:
+            validate_spec(spec)
+            if spec.agent != "codex":
+                raise ValueError("Wrong agent")
+        except ValueError as exc:
+            raise NotSubmitted("Invalid Codex task specification") from exc
+        env = self.environments.get(spec.repository_id, "")
+        if not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", env):
+            raise NotSubmitted("No approved cloud environment for project")
+        try:
+            await self.cli.verify_account()
+        except (CLIError, OSError) as exc:
+            raise NotSubmitted("Codex account or executable did not pass preflight") from exc
+        reference = None
+
+        def on_event(event):
+            nonlocal reference
+            if event.get("type") == "thread.started":
+                identified = ExternalRef("codex_thread", thread_id(event.get("thread_id")))
+                if reference is not None and identified != reference:
+                    raise CLIError("Cloud reported conflicting references")
+                remember(identified)
+                reference = identified
+            observe(event)
+
+        prompt = (
+            f"Implement approved AgentRelay task {spec.task_id}, attempt {spec.attempt_id}.\n"
+            f"Repository {spec.project}, pinned base {spec.base_sha}. "
+            f"Use result branch {spec.result_branch} and open a PR against {spec.base_branch}. "
+            "Never merge. Include the following exact lines in the PR body.\n"
+            f"Task: {spec.task_id}\nAttempt: {spec.attempt_id}\nSpec: {spec.spec_digest}\n"
+            f"Allowed paths: {json.dumps(spec.allowed_paths)}\n"
+            f"Approved work:\n{spec.prompt}"
+        )
+        await self.cli.run(("exec", "-c", 'cli_auth_credentials_store="file"', "--cloud", "--env", env, "--skip-git-repo-check", "--json", "-"),
+                           prompt=prompt, on_event=on_event)
+        if reference is None:
+            raise CLIError("Cloud did not report a thread reference")
+        return reference
+
+    async def reconcile(self, spec, reference):
+        # The tested CLI resume path submits a turn. Recovery uses read-only GitHub
+        # evidence or owner inspection of the known thread in the Cloud UI.
+        return Reconciliation(ReconciliationStatus.INDETERMINATE)
+
+    async def follow_up(self, reference, prompt, *, observe=lambda event: None):
+        if reference.kind != "codex_thread" or not 1 <= len(prompt) <= 4000:
+            raise CLIError("Invalid Cloud follow-up")
+        session = thread_id(reference.identifier)
+        await self.cli.verify_account()
+        await self.cli.run(("exec", "--cloud", "--skip-git-repo-check", "--json", "-c", 'cli_auth_credentials_store="file"', "resume", session, "-"),
+                           prompt=prompt, on_event=observe)
+
+
+def thread_id(value):
+    try:
+        identifier = str(UUID(value))
+    except (AttributeError, TypeError, ValueError) as exc:
+        raise CLIError("Invalid Codex thread ID") from exc
+    if value != identifier:
+        raise CLIError("Invalid Codex thread ID")
+    return identifier

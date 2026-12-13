@@ -1,0 +1,13 @@
+# Use only after separate owner and provider authorization. Never loaded by default.
+services:
+  relay:
+    environment:
+      RELAY_MODE: pilot
+      RELAY_ENABLE_LIVE: ${AGENTRELAY_ENABLE_LIVE:?explicit owner approval required}
+      RELAY_GITHUB_READ_TOKEN_FILE: /run/secrets/github-read-token
+    secrets:
+      - source: github_read
+        target: github-read-token
+secrets:
+  github_read:
+    file: ${AGENTRELAY_GITHUB_READ_TOKEN_FILE:?set the scoped GitHub App token file path}

@@ -1,0 +1,11 @@
+[Unit]
+Description=Private AgentRelay %i role socket
+
+[Socket]
+ListenStream=/run/agentrelay-%i.sock
+SocketMode=0660
+SocketUser=agentrelay
+SocketGroup=agentrelay
+
+[Install]
+WantedBy=sockets.target

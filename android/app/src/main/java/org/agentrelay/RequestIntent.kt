@@ -15,14 +15,18 @@ internal enum class RequestAction(val label: String) {
     SEND("Send"), RESUME("Resume"), RETRY("Retry task")
 }
 
-internal class RequestIntent {
-    val id: String = UUID.randomUUID().toString()
-    var submitted = false
-    var attempt = 0L
+internal class RequestIntent(
+    val id: String = UUID.randomUUID().toString(),
+    var submitted: Boolean = false,
+    attempt: Long = 0L,
+    cursor: Long = 0L,
+    terminal: String? = null,
+) {
+    var attempt = attempt
         private set
-    var cursor = 0L
+    var cursor = cursor
         private set
-    var terminal: String? = null
+    var terminal: String? = terminal
         private set
     val action: RequestAction
         get() = when {
@@ -42,7 +46,7 @@ internal class RequestIntent {
         require(nextCursor > cursor)
         when (status) {
             "queued", "running" -> Unit
-            "completed", "failed" -> terminal = status
+            "completed", "failed", "unknown", "submitted", "blocked" -> terminal = status
             else -> error("Unknown task status")
         }
         cursor = nextCursor
