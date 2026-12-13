@@ -23,6 +23,22 @@ class CLIError(RuntimeError):
     pass
 
 
+# Cloud CLI processes currently running for a direct turn. A stop request sends the official CLI
+# the same interrupt it handles on Ctrl-C.
+ACTIVE = set()
+
+
+def interrupt_active():
+    count = 0
+    for process in list(ACTIVE):
+        try:
+            os.killpg(process.pid, signal.SIGINT)
+            count += 1
+        except (ProcessLookupError, PermissionError):
+            pass
+    return count
+
+
 @dataclass(frozen=True)
 class CodexCLI:
     executable: Path
@@ -69,13 +85,15 @@ class CodexCLI:
         if mode != "chatgpt":
             raise CLIError("Only official local ChatGPT sign-in is supported")
 
-    async def run(self, args, *, prompt=None, on_event=None, include_stderr=False, preflight=False):
+    async def run(self, args, *, prompt=None, on_event=None, include_stderr=False, preflight=False, timeout=None):
         if not self.enabled:
             raise CLIError("Codex is disabled")
         self.validate_boundary()
         if not all(path.is_absolute() for path in (self.executable, self.home, self.cwd)):
             raise CLIError("CLI paths must be absolute")
-        if not 0 < self.timeout <= 120:
+        # Everything is capped at 120 seconds except a caller that explicitly asks for a longer turn.
+        budget = self.timeout if timeout is None else timeout
+        if not 0 < budget <= (120 if timeout is None else 1800):
             raise CLIError("Invalid CLI timeout")
         # A dedicated CLI home and fixed environment exclude the relay key, other
         # provider homes, GitHub access and inference API credentials.
@@ -90,8 +108,10 @@ class CodexCLI:
         )
         lines = []
         size = 0
+        if not preflight:
+            ACTIVE.add(process)
         try:
-            async with asyncio.timeout(min(self.timeout, 10) if preflight else self.timeout):
+            async with asyncio.timeout(min(budget, 10) if preflight else budget):
                 if prompt is not None:
                     process.stdin.write(prompt.encode())
                     await process.stdin.drain()
@@ -113,6 +133,7 @@ class CodexCLI:
         except (OSError, ValueError, TimeoutError) as exc:
             raise CLIError("Codex CLI output or execution interrupted") from exc
         finally:
+            ACTIVE.discard(process)
             if process.returncode is None:
                 try:
                     os.killpg(process.pid, signal.SIGKILL)
@@ -221,7 +242,7 @@ class CodexCloud:
             if kind == "turn.completed":
                 completed = True
 
-        await self.cli.run((*args, "-"), prompt=prompt, on_event=receive)
+        await self.cli.run((*args, "-"), prompt=prompt, on_event=receive, timeout=1500)
         if not reference or not completed:
             raise CLIError("Cloud did not confirm the turn")
         return {"session": reference, "text": reply}
