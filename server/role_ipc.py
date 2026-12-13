@@ -1,0 +1,149 @@
+"""Fixed operations over private Unix sockets. Launch with systemd socket activation."""
+
+import asyncio
+import json
+import os
+import socket
+import struct
+import sys
+from dataclasses import asdict
+from pathlib import Path
+
+from codex_cli import CLIError, CodexCLI, CodexCloud
+from dispatch_contract import (ExternalRef, NotSubmitted, Reconciliation, ReconciliationStatus,
+                               SubmissionUncertain, validate_reference)
+from manager import CodexManager, Plan
+from owner_actions import decode_spec
+
+MAX_FRAME = 512 * 1024
+
+
+def frame(data):
+    return json.dumps(data, ensure_ascii=True, separators=(",", ":")).encode("ascii") + b"\n"
+
+
+async def exchange(path, request, on_reference=lambda ref: None):
+    async with asyncio.timeout(245):
+        reader, writer = await asyncio.open_unix_connection(path, limit=MAX_FRAME)
+        try:
+            encoded = frame(request)
+            if len(encoded) > MAX_FRAME:
+                raise NotSubmitted("Role request exceeds size bound")
+            writer.write(encoded)
+            await writer.drain()
+            while line := await reader.readline():
+                response = json.loads(line)
+                if "reference" in response:
+                    reference = ExternalRef(**response["reference"])
+                    validate_reference(reference)
+                    on_reference(reference)
+                elif "value" in response:
+                    return response["value"]
+                elif response.get("error") == "not_submitted":
+                    raise NotSubmitted("Isolated role rejected the operation before submission")
+                else:
+                    raise SubmissionUncertain("Isolated role could not confirm the operation")
+        finally:
+            writer.close()
+    raise SubmissionUncertain("Isolated role disconnected")
+
+
+class PlannerClient:
+    def __init__(self, socket_path):
+        self.path = socket_path
+
+    async def propose(self, project, prompt, policy):
+        try:
+            result = await exchange(self.path, {"method": "propose", "project": project,
+                                               "prompt": prompt})
+            return Plan.model_validate(result)
+        except (OSError, RuntimeError, SubmissionUncertain, NotSubmitted) as exc:
+            raise CLIError("Isolated planner unavailable") from exc
+
+
+class CodexClient:
+    def __init__(self, socket_path):
+        self.path = socket_path
+
+    async def submit(self, spec):
+        return await self.submit_observed(spec)
+
+    async def submit_observed(self, spec, *, remember=lambda ref: None):
+        result = await exchange(self.path, {"method": "submit", "spec": asdict(spec)}, remember)
+        return ExternalRef(**result)
+
+    async def reconcile(self, spec, reference):
+        return Reconciliation(ReconciliationStatus.INDETERMINATE)
+
+    async def follow_up(self, reference, prompt):
+        await exchange(self.path, {"method": "follow_up", "reference": asdict(reference), "prompt": prompt})
+
+
+def service(role, config):
+    relay_uid = config["relay_uid"]
+    cli = CodexCLI(Path(config["binary"]), Path(config["home"]), Path(config["cwd"]),
+                   enabled=config.get("enable_live") is True, role_uid=config["role_uid"],
+                   relay_uid=relay_uid, binary_sha256=config["binary_sha256"])
+    planner = CodexManager(cli)
+    cloud = CodexCloud(cli, {int(repo): env for repo, env in config.get("environments", {}).items()})
+    lock = asyncio.Lock()
+
+    async def handle(reader, writer):
+        client = writer.get_extra_info("socket")
+        _, uid, _ = struct.unpack("3i", client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+        try:
+            if uid != relay_uid or lock.locked() or not cli.enabled:
+                raise NotSubmitted("Role is unavailable")
+            async with lock, asyncio.timeout(240):
+                async with asyncio.timeout(5):
+                    data = json.loads(await reader.readline())
+                method = data.get("method")
+                if role == "manager" and method == "propose":
+                    from types import SimpleNamespace
+
+                    policy = SimpleNamespace(**config["projects"][data["project"]])
+                    value = (await planner.propose(data["project"], data["prompt"], policy)).model_dump()
+                elif role == "codex" and method == "submit":
+                    raw = data["spec"]
+                    spec = decode_spec(json.dumps(raw), raw["attempt_id"])
+                    reference = await cloud.submit_observed(
+                        spec, remember=lambda ref: writer.write(frame({"reference": asdict(ref)})))
+                    value = asdict(reference)
+                elif role == "codex" and method == "follow_up":
+                    reference = ExternalRef(**data["reference"])
+                    validate_reference(reference)
+                    await cloud.follow_up(reference, data["prompt"])
+                    value = None
+                else:
+                    raise NotSubmitted("Role operation is unauthorized")
+                writer.write(frame({"value": value}))
+        except NotSubmitted:
+            writer.write(frame({"error": "not_submitted"}))
+        except Exception:
+            writer.write(frame({"error": "uncertain"}))
+        finally:
+            try:
+                await writer.drain()
+            except OSError:
+                pass
+            writer.close()
+
+    return handle
+
+
+async def serve(role, config):
+    if os.environ.get("LISTEN_PID") != str(os.getpid()) or os.environ.get("LISTEN_FDS") != "1":
+        raise RuntimeError("Exactly one private systemd socket is required")
+    listener = socket.socket(fileno=3)
+    server = await asyncio.start_unix_server(service(role, config), sock=listener, limit=MAX_FRAME)
+    async with server:
+        await server.serve_forever()
+
+
+if __name__ == "__main__":
+    role = sys.argv[1]
+    config_path = Path(sys.argv[2])
+    metadata = config_path.stat()
+    if role not in {"manager", "codex"} or metadata.st_uid != 0 or metadata.st_mode & 0o022:
+        raise RuntimeError("Role configuration must be root-controlled")
+    asyncio.run(serve(role, json.loads(config_path.read_text())))

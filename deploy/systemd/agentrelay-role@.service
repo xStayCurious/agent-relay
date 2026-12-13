@@ -1,0 +1,24 @@
+[Unit]
+Description=Isolated AgentRelay %i role
+
+[Service]
+User=agentrelay-%i
+Group=agentrelay-%i
+ExecStart=/opt/agentrelay/venv/bin/python /opt/agentrelay/server/role_ipc.py %i /etc/agentrelay/%i.json
+WorkingDirectory=/var/lib/agentrelay-%i
+StateDirectory=agentrelay-%i
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectProc=invisible
+ProcSubset=pid
+InaccessiblePaths=-/var/lib/agentrelay -/var/lib/docker -/run/docker.sock -/etc/agentrelay/relay.env
+CapabilityBoundingSet=
+RestrictSUIDSGID=yes
+LockPersonality=yes
+TasksMax=64
+MemoryMax=768M

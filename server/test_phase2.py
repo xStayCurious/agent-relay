@@ -15,9 +15,11 @@ import dispatch
 import main
 import manager
 from codex_cli import CLIError, CodexCLI, CodexCloud
-from dispatch_contract import DispatchSpec, ExternalRef
+from dispatch_contract import DispatchSpec, ExternalRef, NotSubmitted, ReconciliationStatus, spec_digest
 from test_main import AUTH, BODY, KEY, wait_for
 
+OWNER = "d" * 64
+OWNER_AUTH = AUTH | {"X-AgentRelay-Owner-Key": OWNER}
 SHA = "a" * 40
 RESULT = "b" * 40
 THREAD = "b4d153ec-1dba-45c7-9e40-0a589668536d"
@@ -93,7 +95,7 @@ def test_process_death_at_submission_boundary(tmp_path, stage):
             return ExternalRef("codex_thread", THREAD)
 
     adapter = Adapter()
-    with TestClient(main.create_app(path, KEY, projects={PROJECT: POLICY}, adapters={"codex": adapter}), headers=AUTH) as client:
+    with TestClient(main.create_app(path, KEY, owner_key=OWNER, projects={PROJECT: POLICY}, adapters={"codex": adapter}), headers=OWNER_AUTH) as client:
         body = client.get(f"/requests/{uid}/events").raise_for_status().text
         events = [json.loads(line) for line in body.splitlines()]
         assert [item["status"] for item in events] == [
@@ -117,11 +119,11 @@ def fake_cli(tmp_path, script, *, timeout=10):
                    "if sys.argv[1:] == ['--version']:\n"
                    "    print('codex-cli 0.177.4')\n"
                    "    raise SystemExit\n"
-                   "if sys.argv[1:] == ['login', 'status']:\n"
+                   "if sys.argv[-2:] == ['login', 'status']:\n"
                    "    print('Logged in using ChatGPT', file=sys.stderr)\n"
                    "    raise SystemExit\n" + script)
     exe.chmod(0o700)
-    return CodexCLI(exe, tmp_path, tmp_path, enabled=True, timeout=timeout)
+    return CodexCLI(exe, tmp_path, tmp_path, enabled=True, timeout=timeout, simulation=True)
 
 
 def test_codex_adapter_argv_events_resume_and_credentials(tmp_path, monkeypatch):
@@ -137,19 +139,21 @@ def test_codex_adapter_argv_events_resume_and_credentials(tmp_path, monkeypatch)
     cli = fake_cli(tmp_path, payload)
     adapter = CodexCloud(cli, {12: "approved-env"})
     spec = DispatchSpec(str(uuid4()), str(uuid4()), PROJECT, 12, "main", SHA,
-                        "agentrelay/result", SHA, "digest", "$(touch unwanted)", ("src",))
+                        "agentrelay/result", None, "", "$(touch unwanted)", ("src",), (), ("Works",), ("Test",), "codex")
+    spec = replace(spec, spec_digest=spec_digest(spec))
     observed, refs = [], []
     ref = asyncio.run(adapter.submit_observed(spec, observe=observed.append, remember=refs.append))
     assert refs == [ref] == [ExternalRef("codex_thread", THREAD)]
     assert [event["type"] for event in observed] == ["thread.started", "turn.completed"]
-    assert asyncio.run(adapter.reconcile(spec, ref)) is None
+    assert asyncio.run(adapter.reconcile(spec, ref)).status is ReconciliationStatus.INDETERMINATE
     asyncio.run(adapter.follow_up(ref, "--env other"))
     first, second = [json.loads(line) for line in (tmp_path / "calls").read_text().splitlines()]
-    assert first[0] == ["exec", "--cloud", "--env", "approved-env", "--json", "-"]
+    assert first[0] == ["exec", "-c", 'cli_auth_credentials_store="file"', "--cloud", "--env", "approved-env", "--json", "-"]
     assert "$(touch unwanted)" in first[1]
-    assert second == [["exec", "--cloud", "--json", "resume", THREAD, "-"], "--env other"]
+    assert second == [["exec", "--cloud", "--json", "-c", 'cli_auth_credentials_store="file"',
+                       "resume", THREAD, "-"], "--env other"]
     assert not (tmp_path / "unwanted").exists()
-    with pytest.raises(CLIError, match="disabled"):
+    with pytest.raises(NotSubmitted, match="preflight"):
         asyncio.run(CodexCloud(replace(cli, enabled=False), {12: "approved-env"}).submit(spec))
 
 
@@ -159,7 +163,7 @@ def test_lost_submission_response_is_never_dispatched_again(tmp_path):
     cli = fake_cli(tmp_path, "Path('submission').open('a').write('accepted\\n')\nraise SystemExit(1)\n")
     adapter = CodexCloud(cli, {12: "env"})
     for _ in range(2):
-        with TestClient(main.create_app(path, KEY, projects={PROJECT: POLICY}, adapters={"codex": adapter}), headers=AUTH) as client:
+        with TestClient(main.create_app(path, KEY, owner_key=OWNER, projects={PROJECT: POLICY}, adapters={"codex": adapter}), headers=OWNER_AUTH) as client:
             events = [json.loads(line) for line in client.get(f"/requests/{uid}/events").text.splitlines()]
             assert [event["status"] for event in events] == ["queued", "running", "unknown"]
             route = f"/executions/{uid}/{events[-1]['attempt_id']}"
@@ -193,6 +197,8 @@ class Reader:
             return {"total_count": 1, "check_runs": [
                 {"name": "test", "app": {"id": 4}, "head_sha": self.check_sha, "conclusion": "success"}
             ]}
+        if path == "repos/example/demo":
+            return {"id": 12}
         if "/compare/" in path:
             return {"status": "ahead", "merge_base_commit": {"sha": SHA}}
         if "/git/ref/" in path:
@@ -223,11 +229,11 @@ def test_plan_review_approval_dependency_and_github_verification(tmp_path):
     class Adapter:
         async def submit(self, spec):
             calls.append(spec)
-            return ExternalRef("simulated", spec.attempt_id)
+            return ExternalRef("codex_thread", spec.attempt_id)
 
     path = tmp_path / "relay.db"
     with TestClient(main.create_app(path, KEY, planner=manager.CodexManager(cli),
-                                    projects={PROJECT: POLICY}, adapters={"codex": Adapter()},
+                                    projects={PROJECT: POLICY}, adapters={"codex": Adapter()}, owner_key=OWNER,
                                     github=reader)) as client:
         assert client.get("/live").status_code == 204
         assert client.post("/plans", json=BODY).status_code == 401
@@ -238,6 +244,8 @@ def test_plan_review_approval_dependency_and_github_verification(tmp_path):
         with dispatch.connect(path) as db:
             assert db.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 0
         url = f"/plans/{proposal['id']}/approve/"
+        assert client.post(url + proposal["digest"]).status_code == 403
+        client.headers.update(OWNER_AUTH)
         assert client.post(url + "wrong").status_code == 409
         with ThreadPoolExecutor(4) as pool:
             approvals = list(pool.map(lambda _: client.post(url + proposal["digest"]).raise_for_status().json(), range(4)))
@@ -256,8 +264,12 @@ def test_plan_review_approval_dependency_and_github_verification(tmp_path):
         reader.rename = None
         for _ in range(2):
             assert client.post(route + "/verify/1").json() == {"status": "completed", "head_sha": RESULT}
+        assert client.get(f"/plans/{proposal['id']}").json()["tasks"][1]["status"] == "blocked"
+        uid2 = approvals[0]["tasks"]["validate"]
+        base_route = f"/tasks/{uid2}/base/{RESULT}/{uuid4()}"
+        assert client.post(base_route).status_code == 200
         wait_for(lambda: len(calls) == 2)
-        assert RESULT in calls[1].prompt
+        assert calls[1].base_sha == RESULT
         with dispatch.connect(path) as db:
             assert db.execute("SELECT COUNT(*) FROM events WHERE status='completed'").fetchone()[0] == 1
 
@@ -273,7 +285,7 @@ def test_codex_follow_up_lost_response_blocks_replay_and_successors(tmp_path):
     adapter = CodexCloud(cli, {12: "env"})
     once = str(uuid4())
     for _ in range(2):
-        with TestClient(main.create_app(path, KEY, projects={PROJECT: POLICY}, adapters={"codex": adapter}), headers=AUTH) as client:
+        with TestClient(main.create_app(path, KEY, owner_key=OWNER, projects={PROJECT: POLICY}, adapters={"codex": adapter}), headers=OWNER_AUTH) as client:
             events = [json.loads(line) for line in client.get(f"/requests/{uid}/events").text.splitlines()]
             endpoint = f"/executions/{uid}/{events[-1]['attempt_id']}/follow-ups/"
             assert client.post(endpoint + once, json={"prompt": "Add test"}).json() == {"status": "unknown"}
@@ -305,3 +317,33 @@ def test_codex_rejects_local_api_key_login(tmp_path):
     ))
     with pytest.raises(CLIError, match="ChatGPT"):
         asyncio.run(cli.verify_account())
+
+
+def test_audited_owner_recovery_creates_new_attempt_and_branch(tmp_path):
+    path = tmp_path / "relay.db"
+    uid = seed(path)
+    calls = []
+
+    class Uncertain:
+        async def submit(self, spec):
+            calls.append(spec)
+            raise TimeoutError
+
+    with TestClient(main.create_app(path, KEY, owner_key=OWNER, projects={PROJECT: POLICY},
+                                    adapters={"codex": Uncertain()}), headers=AUTH) as client:
+        endpoint = f"/requests/{uid}/events"
+        events = [json.loads(line) for line in client.get(endpoint).text.splitlines()]
+        old = events[-1]["attempt_id"]
+        route = f"/executions/{uid}/{old}/replace/{uuid4()}"
+        body = {"prompt": "Checked Cloud UI and GitHub for the old attempt"}
+        assert client.post(route, json=body).status_code == 403
+        for _ in range(2):
+            assert client.post(route, json=body, headers=OWNER_AUTH).json() == {"attempt": 2}
+        new_events = [json.loads(line) for line in client.get(endpoint + "?attempt=2").text.splitlines()]
+        assert new_events[-1]["attempt_id"] != old
+        assert calls[0].result_branch != calls[1].result_branch
+        assert calls[0].spec_digest != calls[1].spec_digest
+        with dispatch.connect(path) as db:
+            assert db.execute("SELECT actor,subject FROM owner_actions").fetchall() == [
+                ("configured-owner", old)
+            ]

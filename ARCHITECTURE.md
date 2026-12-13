@@ -70,3 +70,26 @@ sessions and an event may be dropped. Hosted execution must independently
 enforce the trusted attempt claim before target writes. Result acceptance uses
 the same pinned GitHub evidence as Codex. Issue #2 owns the simulator-first
 implementation and the live gate remains closed.
+
+## Integration controls
+
+The separate owner key is required in addition to the relay bearer for plan
+decisions, verification, follow-up, recovery and dependent base binding.
+SQLite records plan decisions, explicit attempt replacement with attested
+evidence, and base binding. Replacing an unknown attempt preserves the original
+audit record and dispatch reference and assigns a new result branch and
+attempt UUID. The Android client displays the approved scope and task states.
+It encrypts optionally saved credentials with an Android Keystore key.
+
+Dependent tasks stay blocked after their prerequisites are verified. The
+owner integrates the prerequisite commits using a merge that preserves their
+SHAs and authorizes the exact new protected-branch tip. The relay verifies
+ancestry of every prerequisite and the original base before computing a new
+digest. If integration rewrites commits, create a fresh plan rather than
+asserting ancestry. Review the exact result and rerun trusted CI independently:
+a green status can include tests modified by the worker.
+
+The optional private role sockets use distinct UIDs, separate homes, peer
+credential checks and root-owned hash-pinned binaries. The shipped factory
+does not start or connect a live role. Deployment verification is a separate
+gate. See the [Raspberry Pi procedure](deploy/raspberry-pi.md).

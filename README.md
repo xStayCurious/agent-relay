@@ -25,3 +25,7 @@ Phase 2A adds durable dispatch and an owner-approved plan API. See
 [Feasibility](FEASIBILITY.md) for activation gates. The shipped server and Android
 client run the mock workflow. Provider and planner paths are exercised using
 a simulated CLI and GitHub evidence.
+
+For the existing Raspberry Pi install, use the [mock-only upgrade
+procedure](deploy/raspberry-pi.md). It preserves the named SQLite volume and
+the Tailscale Serve configuration.

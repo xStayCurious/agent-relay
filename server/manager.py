@@ -3,7 +3,7 @@
 import hashlib
 import json
 import re
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 from typing import Annotated, Literal
@@ -12,7 +12,7 @@ from uuid import UUID, uuid5
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from dispatch import transition
-from dispatch_contract import DispatchSpec
+from dispatch_contract import DispatchSpec, safe_path, spec_digest, validate_spec
 from projects import canonical_project
 
 Identifier = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9-]{0,31}$")]
@@ -51,14 +51,6 @@ class ProjectPolicy:
     agents: frozenset[str]
     required_checks: tuple[tuple[str, int], ...] = ()
     result_author_ids: frozenset[int] = frozenset()
-
-
-def safe_path(value):
-    return (
-        re.fullmatch(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*", value) is not None
-        and all(part not in {".", ".."} and not part.lower().startswith(".git")
-                for part in value.split("/"))
-    )
 
 
 def within(path, roots):
@@ -124,7 +116,8 @@ class CodexManager:
                  "--ignore-user-config", "--ignore-rules", "--disable", "shell_tool",
                  "--disable", "unified_exec", "--disable", "hooks", "--disable", "apps",
                  "--disable", "multi_agent", "--disable", "multi_agent_v2",
-                 "-c", 'web_search="disabled"', "--output-schema", str(schema),
+                 "-c", 'web_search="disabled"', "-c", 'cli_auth_credentials_store="file"',
+                 "--output-schema", str(schema),
                  "--output-last-message", str(output), "--json", "-"),
                 prompt=(
                     "Propose a development plan matching the schema from the following data. "
@@ -146,13 +139,15 @@ def install(db):
             digest TEXT NOT NULL, policy_revision TEXT NOT NULL, approved INTEGER NOT NULL DEFAULT 0
         )
     """)
+    if "request_digest" not in {row[1] for row in db.execute("PRAGMA table_info(plans)")}:
+        db.execute("ALTER TABLE plans ADD COLUMN request_digest TEXT")
 
 
-def save_plan(db, plan_id, project, plan, policy):
+def save_plan(db, plan_id, project, plan, policy, request_digest=None):
     body = canonical(plan.model_dump())
     fingerprint = digest(body)
-    db.execute("INSERT INTO plans VALUES (?,?,?,?,?,0)",
-               (plan_id, project, body, fingerprint, policy_revision(policy)))
+    db.execute("INSERT INTO plans VALUES (?,?,?,?,?,0,?)",
+               (plan_id, project, body, fingerprint, policy_revision(policy), request_digest))
     return fingerprint
 
 
@@ -164,18 +159,22 @@ def approve_plan(db, plan_id, plan, policy):
         uid = uids[name]
         prompt = canonical({"plan_objective": plan.objective, "requirements": plan.requirements,
                             "task": task.model_dump(), "plan_id": plan_id})
+        dependencies = tuple(uids[dependency] for dependency in task.dependencies)
         # The approval pins the exact stored task spec. The attempt UUID is filled
         # by the relay when the task is leased for the first time.
         branch = f"{task.agent}/agentrelay-{uid}"
         spec = DispatchSpec(uid, "", plan.project, policy.repository_id, policy.base_branch,
-                            policy.base_sha, branch, digest(prompt), digest(prompt),
-                            prompt, tuple(task.allowed_paths))
+                            policy.base_sha, branch, None, "", prompt, tuple(task.allowed_paths),
+                            dependencies, tuple(task.acceptance_criteria), tuple(task.testing), task.agent)
+        spec = replace(spec, spec_digest=spec_digest(spec))
+        validate_spec(spec, require_attempt=False)
+        status = "blocked" if dependencies else "queued"
         db.execute("INSERT INTO requests VALUES (?,?,?)", (uid, plan.project, prompt))
-        db.execute("INSERT INTO tasks(id,status,attempt) VALUES (?, 'queued', 1)", (uid,))
+        db.execute("INSERT INTO tasks(id,status,attempt) VALUES (?,?,1)", (uid, status))
         db.execute("INSERT INTO planned_tasks VALUES (?,?,?,?,?)",
                    (uid, plan_id, name, task.agent, canonical(asdict(spec))))
         db.executemany("INSERT INTO prerequisites VALUES (?,?)",
                        ((uid, uids[dependency]) for dependency in task.dependencies))
-        transition(db, uid, 1, "queued")
+        transition(db, uid, 1, status)
     db.execute("UPDATE plans SET approved=1 WHERE id=?", (plan_id,))
     return uids

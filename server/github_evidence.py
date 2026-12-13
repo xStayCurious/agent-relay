@@ -85,3 +85,20 @@ def verify(reader, spec, policy, pr_number):
     if fresh["head"]["sha"] != head_sha or fresh["base"]["sha"] != spec.base_sha:
         raise EvidenceError("PR moved during verification")
     return head_sha
+
+
+def verify_dependency_base(reader, spec, base_sha, prerequisites):
+    from dispatch_contract import is_sha
+
+    if not is_sha(base_sha) or not all(is_sha(sha) for sha in prerequisites):
+        raise EvidenceError("Invalid dependent base")
+    repo = f"repos/{spec.project}"
+    ref = f"{repo}/git/ref/heads/{quote(spec.base_branch, safe='/')}"
+    if reader.get(repo)["id"] != spec.repository_id or reader.get(ref)["object"]["sha"] != base_sha:
+        raise EvidenceError("Base must equal the protected branch tip")
+    for ancestor in {spec.base_sha, *prerequisites} - {base_sha}:
+        result = reader.get(f"{repo}/compare/{ancestor}...{base_sha}?per_page=1")
+        if result["status"] != "ahead" or result["merge_base_commit"]["sha"] != ancestor:
+            raise EvidenceError("Base does not preserve verified history")
+    if reader.get(ref)["object"]["sha"] != base_sha:
+        raise EvidenceError("Base moved during verification")

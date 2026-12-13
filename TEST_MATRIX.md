@@ -17,3 +17,13 @@ Compose CI waits for the container probe and exercises mock replay over HTTP.
 The Android job continues to run JVM tests and publish the debug APK. Live
 subscription authentication, Pi ARM64 confinement and transport, and on-device
 Android installation remain manual gates.
+
+### Owner deployment evidence
+
+| Test | Result |
+| --- | --- |
+| Phase 1 relay on Pi 5, Ubuntu 24.04 ARM64, Docker Compose | Owner verified build and startup |
+| Phase 1 private HTTPS via Tailscale Serve | Owner verified |
+| Earlier Phase 2A APK to Phase 1 relay | Owner verified authentication and mock queued, running and completed |
+| Phase 2A server on Pi 5 and updated APK on device | Pending |
+| Provider login, effective deployed isolation and live two-provider execution | Pending, disabled |

@@ -45,13 +45,17 @@ def install(db):
         CREATE TABLE IF NOT EXISTS execution_attempts(
             task_id TEXT NOT NULL, ordinal INTEGER NOT NULL,
             attempt_id TEXT NOT NULL UNIQUE, owner TEXT, expires REAL,
-            phase TEXT NOT NULL, reference_kind TEXT, reference_id TEXT,
+            phase TEXT NOT NULL, reference_kind TEXT, reference_id TEXT, spec TEXT,
             PRIMARY KEY(task_id, ordinal), UNIQUE(reference_kind, reference_id)
         );
         CREATE TABLE IF NOT EXISTS planned_tasks(
             task_id TEXT PRIMARY KEY, plan_id TEXT NOT NULL, plan_task TEXT NOT NULL,
             provider TEXT NOT NULL, spec TEXT NOT NULL,
             UNIQUE(plan_id, plan_task)
+        );
+        CREATE TABLE IF NOT EXISTS owner_actions(
+            operation_id TEXT PRIMARY KEY, kind TEXT NOT NULL, subject TEXT NOT NULL,
+            actor TEXT NOT NULL, recorded_at REAL NOT NULL, evidence TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS follow_ups(
             id TEXT PRIMARY KEY, attempt_id TEXT NOT NULL, digest TEXT NOT NULL,
@@ -63,6 +67,8 @@ def install(db):
             task_id TEXT NOT NULL, required_id TEXT NOT NULL, PRIMARY KEY(task_id, required_id)
         );
     """)
+    if "spec" not in {row[1] for row in db.execute("PRAGMA table_info(execution_attempts)")}:
+        db.execute("ALTER TABLE execution_attempts ADD COLUMN spec TEXT")
 
 
 def recover(db, now, *, startup=False):
@@ -129,10 +135,10 @@ def claim_work(path, owner, providers=(), *, revisions=None, now=None):
         uid, project, prompt, ordinal, status, provider, spec, attempt_id = row
         attempt_id = attempt_id or str(uuid4())
         db.execute("""
-            INSERT INTO execution_attempts(task_id,ordinal,attempt_id,owner,expires,phase)
-            VALUES (?,?,?,?,?,'claimed')
+            INSERT INTO execution_attempts(task_id,ordinal,attempt_id,owner,expires,phase,spec)
+            VALUES (?,?,?,?,?,'claimed',?)
             ON CONFLICT(task_id,ordinal) DO UPDATE SET owner=excluded.owner,expires=excluded.expires
-        """, (uid, ordinal, attempt_id, owner, now + LEASE_SECONDS))
+        """, (uid, ordinal, attempt_id, owner, now + LEASE_SECONDS, spec))
         if status == "queued":
             transition(db, uid, ordinal, "running")
         prerequisites = db.execute("""
@@ -155,7 +161,7 @@ def fence(path, claim, *, now=None):
 def finish(path, claim, status, reference=None, *, now=None):
     now = time.time() if now is None else now
     phases = {"completed": "claimed", "failed": "claimed", "submitted": "submitting",
-              "unknown": "submitting"}
+              "unknown": "submitting", "rejected": "submitting"}
     with connect(path) as db:
         db.execute("BEGIN IMMEDIATE")
         # A conflicting external reference proves neither task owns this evidence.
@@ -171,13 +177,13 @@ def finish(path, claim, status, reference=None, *, now=None):
         """, (status, reference.kind if reference else None, reference.identifier if reference else None,
               claim.attempt_id, claim.owner, now, phases[status])).rowcount
         if changed:
-            transition(db, claim.task_id, claim.ordinal, status)
+            transition(db, claim.task_id, claim.ordinal, "failed" if status == "rejected" else status)
         return changed == 1
 
 
 def get_attempt(db, task_id, attempt_id):
     row = db.execute("""
-        SELECT a.ordinal,a.phase,a.reference_kind,a.reference_id,p.provider,p.spec
+        SELECT a.ordinal,a.phase,a.reference_kind,a.reference_id,p.provider,COALESCE(a.spec,p.spec)
         FROM execution_attempts a JOIN planned_tasks p USING(task_id)
         WHERE a.task_id=? AND a.attempt_id=?
     """, (task_id, attempt_id)).fetchone()
@@ -214,3 +220,14 @@ def remember_reference(path, claim, reference):
               time.time(), reference.kind, reference.identifier)).rowcount
         if not changed:
             raise RuntimeError("Submission reference could not be recorded by the lease owner")
+
+
+def record_spec(path, claim, spec):
+    from dataclasses import asdict
+
+    with connect(path) as db:
+        if db.execute("""
+            UPDATE execution_attempts SET spec=?
+            WHERE attempt_id=? AND owner=? AND phase='submitting' AND expires>?
+        """, (json.dumps(asdict(spec)), claim.attempt_id, claim.owner, time.time())).rowcount != 1:
+            raise RuntimeError("Dispatch lease expired before publication was recorded")

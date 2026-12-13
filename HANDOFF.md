@@ -13,3 +13,12 @@ defines the adapter contract. Claude has independent file ownership in
 dispatch, Codex Cloud and the manager. Review the prerequisite before the
 stacked implementation. Keep live providers disabled pending documented
 account, terms, permissions and Raspberry Pi isolation verification.
+
+## Owner deployment evidence
+
+The owner verified merged Phase 1 on Raspberry Pi 5, Ubuntu 24.04 ARM64.
+Docker Compose built and started the relay, Tailscale Serve supplied private
+HTTPS, and the earlier Phase 2A Android APK used the Phase 1 relay to
+authenticate and observe queued, running and completed for a mock task.
+See [the Pi upgrade procedure](deploy/raspberry-pi.md). Phase 2A server
+deployment, provider authentication and live execution remain unverified.
