@@ -19,7 +19,7 @@ import owner_actions
 from codex_cli import CLIError, CodexCloud
 from role_ipc import CodexClient
 from dispatch import connect, transition
-from dispatch_contract import (NotSubmitted, ReconciliationStatus, SubmissionUncertain,
+from dispatch_contract import (NotSubmitted, Reconciliation, ReconciliationStatus, SubmissionUncertain,
                                validate_reference, validate_spec)
 from github_evidence import EvidenceError, verify, verify_dependency_base
 from projects import canonical_project
@@ -459,6 +459,8 @@ def create_app(path: str, key: str, provider: Provider = Mock(), *,
         try:
             async with asyncio.timeout(10):
                 recovered = await adapter.reconcile(spec, reference)
+                if not isinstance(recovered, Reconciliation):
+                    raise ValueError("Incompatible provider reconciliation response")
         except Exception:
             raise HTTPException(503, "Reconciliation unavailable") from None
         if recovered.status is ReconciliationStatus.FOUND:
@@ -466,7 +468,7 @@ def create_app(path: str, key: str, provider: Provider = Mock(), *,
                 db.execute("BEGIN IMMEDIATE")
                 dispatch.record_reconciled(db, task_id, attempt_id, ordinal, recovered.reference)
         _, phase, reference, _, _ = load_attempt(task_id, attempt_id)
-        return {"status": phase, "reference": reference}
+        return {"status": phase, "reference": reference, "reconciliation": recovered.status.value}
 
     @owner_routes.post("/executions/{task_id}/{attempt_id}/replace/{operation}",
                        dependencies=[Depends(require_owner)])

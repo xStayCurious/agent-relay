@@ -18,7 +18,7 @@ refer to earlier heads. The updated heads need another independent review.
 | #5 L7 | Android handles submitted, unknown, blocked and failed, polls task snapshots, shows verified PRs, and saves request identity across recreation. Android Keystore protects saved credentials. |
 | #5 L8 | Open live gates include CLI schema compatibility, Cloud turn duration, pinned GitHub behavior and App-identified checks on real disposable repositories. |
 | #5 L9 | Require human review and a clean rerun of trusted CI. Check identity and SHA alone cannot establish that in-scope test changes preserve test coverage. |
-| #6 contract compatibility | [Issue #2](https://github.com/xStayCurious/agent-relay/issues/2) assigns the update to Claude. The existing #6 head uses its previous serialization and local exceptions. The relay has a scoped REST client, immutable publisher and a credential-free two-provider simulation. The current #6 head is not part of that simulation. |
+| #6 contract compatibility | [Issue #2](https://github.com/xStayCurious/agent-relay/issues/2) assigns the update to Claude. The existing #6 head uses its previous serialization and local exceptions. The relay has a scoped REST client, immutable publisher and a credential-free two-provider simulation. The current #6 head is not part of that simulation. The conformance test in the integration suite runs when that module is present and intentionally fails with the pre-v1 adapter. |
 
 ## Merge sequence
 
