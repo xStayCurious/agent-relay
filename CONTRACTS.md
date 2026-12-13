@@ -28,17 +28,33 @@ Treat provider session IDs as optional references. Distinguish `unknown` after a
 
 ## Phase 2A adapter interface
 
-The Python types in `server/dispatch_contract.py` are the provider boundary.
-Only the relay creates an attempt UUID and builds a DispatchSpec from approved
-work and protected routing policy. `spec_sha` is the immutable approved spec
-revision, and `spec_digest` is its SHA-256 digest. The adapter may assume the
-caller has persisted the submission fence. It returns a stable reference or
-raises. Any failure after the fence can mean the provider accepted the request.
-Reconciliation is read-only and must leave unresolved or conflicting evidence
-unknown. Submission, reconciliation, follow-up and GitHub result acceptance
-are separate operations. Follow-up requires a known session and a separately
-authorized instruction. Verification requires an independently fetched result
-PR and required checks on its pinned head SHA. An adapter never merges.
+The shared implementation in `server/dispatch_contract.py` is authoritative.
+The `agentrelay.task-spec/1` document contains the task UUID, canonical project,
+numeric repository ID, base ref and commit, result ref, provider assignment,
+approved prompt, allowed paths, prerequisite task UUIDs, acceptance criteria,
+and testing requirements. UTF-8-safe ASCII JSON uses sorted keys, compact
+separators, escaped Unicode and no trailing newline. Arrays preserve their
+approved order. `spec_digest` is the lowercase SHA-256 of these exact bytes.
+Attempt UUID, digest and publication commit are transport metadata and excluded.
+
+The relay validates the digest before any external call. The dispatcher App
+publishes these bytes at `specs/<task UUID>/<digest>.json` on the protected
+dispatch base branch. `spec_sha` is the 40-hex Git commit in that repository
+containing the exact bytes. It is null before publication and for CLI-only
+Codex dispatch. Claude verifies bytes and ancestry from the protected base
+before opening a pointer PR. The published content and commit are immutable.
+
+Only the relay assigns attempt UUIDs and writes the submission fence. Every
+adapter validates the approved document and the applicable reference format.
+`NotSubmitted` requires proof that the triggering call never ran or returned
+an unambiguous rejection. Transport loss, competing attempt identity, timeout,
+or ambiguous service replies mean `SubmissionUncertain` or an unclassified
+failure and leave the attempt unknown. Read-only reconciliation returns
+`FOUND` with an independently validated reference, `NOT_OBSERVED`,
+`INDETERMINATE` or `CONFLICT`. None of the last three authorizes redispatch.
+Owner abandonment and retry require separate authorization, recorded evidence
+and a fresh attempt identity. Provider acknowledgements and reconciliation
+establish a reference. Completion requires separately verified GitHub evidence.
 
 The Claude adapter opens one deterministic pointer-only PR in a private
 dispatch repository. The reference kind is `github_dispatch_pr` and its
