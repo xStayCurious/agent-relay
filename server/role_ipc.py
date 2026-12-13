@@ -10,7 +10,8 @@ from dataclasses import asdict
 from pathlib import Path
 
 from codex_cli import CLIError, CodexCLI, CodexCloud
-from dispatch_contract import (ExternalRef, NotSubmitted, Reconciliation, ReconciliationStatus,
+from direct import session_reference
+from dispatch_contract import (safe_approved_text, ExternalRef, NotSubmitted, Reconciliation, ReconciliationStatus,
                                SubmissionUncertain, validate_reference)
 from manager import CodexManager, Plan
 from owner_actions import decode_spec
@@ -99,6 +100,42 @@ class ClaudeClient:
                               ExternalRef(**result["reference"]) if result["reference"] else None)
 
 
+class DirectClient:
+    def __init__(self, path):
+        self.path = path
+
+    async def check(self):
+        return await exchange(self.path, {"method": "direct_check"})
+
+    async def send(self, environment, session, model, prompt, remember):
+        return await exchange(self.path, {"method": "direct_send", "environment": environment,
+                                          "session": session, "model": model, "prompt": prompt},
+                              on_reference=lambda ref: remember(ref.identifier))
+
+
+async def check_direct_account(role, cli):
+    try:
+        if role == "codex":
+            await cli.verify_account()
+        else:
+            status = json.loads(await cli.run(("auth", "status"), preflight=True))
+            if status.get("authMethod") != "claude.ai":
+                raise CLIError("Official Claude account sign-in is required")
+    except (CLIError, OSError, ValueError, AttributeError) as exc:
+        raise NotSubmitted("Official account login is unavailable") from exc
+
+
+async def send_claude(cli, session, prompt):
+    if not session:
+        raise NotSubmitted("Select an existing Claude Cloud session")
+    await check_direct_account("claude", cli)
+    response = json.loads(await cli.run(("-p", "--cloud", session, "--output-format", "json"), prompt=prompt))
+    if response.get("ok") is not True or response.get("session_id") != session:
+        raise SubmissionUncertain("Claude did not confirm delivery to the selected session")
+    return {"session": session}
+
+
+
 def make_dispatcher(config):
     from claude_trigger import ClaudeTriggerAdapter, ClaudeTriggerConfig
     from github_dispatch import ScopedGitHub, SpecPublisher
@@ -149,7 +186,25 @@ def service(role, config):
             if lock.locked() or not enabled:
                 raise NotSubmitted("Role is unavailable")
             async with lock, asyncio.timeout(240):
-                if role == "manager" and method == "propose":
+                if method in {"direct_check", "direct_send"} and role in {"codex", "claude"}:
+                    if config.get("enable_direct") is not True:
+                        raise NotSubmitted("Direct role is disabled")
+                    if method == "direct_check":
+                        await check_direct_account(role, cli)
+                        value = {"status": "signed_in"}
+                    else:
+                        prompt = data.get("prompt")
+                        if not safe_approved_text(prompt) or not prompt.strip() or len(prompt) > 4000:
+                            raise NotSubmitted("Invalid prompt")
+                        session = session_reference(role, data.get("session"))
+                        if role == "claude":
+                            value = await send_claude(cli, session, prompt)
+                        else:
+                            value = await cloud.direct(
+                                data.get("environment"), session, data.get("model"), prompt,
+                                lambda ref: writer.write(frame({"reference": asdict(ref)})),
+                            )
+                elif role == "manager" and method == "propose":
                     from types import SimpleNamespace
 
                     policy = SimpleNamespace(**config["projects"][data["project"]])
@@ -197,7 +252,7 @@ def service(role, config):
 async def serve(role, config):
     if os.environ.get("LISTEN_PID") != str(os.getpid()) or os.environ.get("LISTEN_FDS") != "1":
         raise RuntimeError("Exactly one private systemd socket is required")
-    expected = {"manager": 10002, "codex": 10003, "dispatch": 10004}
+    expected = {"manager": 10002, "codex": 10003, "dispatch": 10004, "claude": 10005}
     if (os.geteuid() != expected[role] or config["role_uid"] != expected[role]
             or config["relay_uid"] != 10001):
         raise RuntimeError("Role does not have its assigned deployment identity")
@@ -211,6 +266,6 @@ if __name__ == "__main__":
     role = sys.argv[1]
     config_path = Path(sys.argv[2])
     metadata = config_path.stat()
-    if role not in {"manager", "codex", "dispatch"} or metadata.st_uid != 0 or metadata.st_mode & 0o022:
+    if role not in {"manager", "codex", "dispatch", "claude"} or metadata.st_uid != 0 or metadata.st_mode & 0o022:
         raise RuntimeError("Role configuration must be root-controlled")
     asyncio.run(serve(role, json.loads(config_path.read_text())))

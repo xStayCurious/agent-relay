@@ -1,0 +1,9 @@
+services:
+  relay:
+    volumes:
+      - type: bind
+        source: /run/agentrelay-claude.sock
+        target: /run/agentrelay-claude.sock
+        read_only: true
+        bind:
+          create_host_path: false

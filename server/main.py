@@ -78,7 +78,7 @@ finish_work = dispatch.finish
 
 def create_app(path: str, key: str, provider: Provider = Mock(), *,
                planner=None, projects=None, adapters=None, github=None, owner_key=None, publisher=None,
-               runtime_mode="mock", simulator=None, probes=None):
+               runtime_mode="mock", simulator=None, probes=None, direct=None):
     registry = dict(projects or {})
     adapters = dict(adapters or {})
     revisions = {project: manager.policy_revision(policy) for project, policy in registry.items()}
@@ -184,6 +184,8 @@ def create_app(path: str, key: str, provider: Provider = Mock(), *,
             if probes is not None:
                 await probes()
             initialize(path)
+            if direct is not None:
+                direct.initialize()
             with connect(path) as db:
                 db.execute("BEGIN IMMEDIATE")
                 dispatch.recover(db, 0, startup=True)
@@ -201,6 +203,8 @@ def create_app(path: str, key: str, provider: Provider = Mock(), *,
             try:
                 yield
             finally:
+                if direct is not None:
+                    await direct.close()
                 app.state.worker.cancel()
                 with suppress(asyncio.CancelledError):
                     await app.state.worker
@@ -637,6 +641,8 @@ def create_app(path: str, key: str, provider: Provider = Mock(), *,
             raise HTTPException(503, "Role isolation or socket probe failed") from None
 
     app.include_router(owner_routes)
+    if direct is not None:
+        app.include_router(direct.routes(authorize, require_owner, bounded_body))
     return app
 
 

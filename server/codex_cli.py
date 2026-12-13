@@ -183,6 +183,49 @@ class CodexCloud:
             raise CLIError("Cloud did not report a thread reference")
         return reference
 
+    async def direct(self, environment, session, model, prompt, remember):
+        try:
+            if not session and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", environment or ""):
+                raise CLIError("Invalid saved environment")
+            if model and (session or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", model)):
+                raise CLIError("Invalid model")
+            if session:
+                thread_id(session)
+            await self.cli.verify_account()
+        except (CLIError, OSError) as exc:
+            raise NotSubmitted("Codex account or arguments failed preflight") from exc
+
+        args = ["exec", "--cloud", "--skip-git-repo-check", "--json",
+                "-c", 'cli_auth_credentials_store="file"']
+        if session:
+            args += ["resume", session]
+        else:
+            args += ["--env", environment]
+            if model:
+                args += ["--model", model]
+        reference, reply, completed = None, None, False
+
+        def receive(event):
+            nonlocal reference, reply, completed
+            kind = event.get("type")
+            if kind == "thread.started":
+                identified = thread_id(event.get("thread_id"))
+                if (session or reference) and identified != (session or reference):
+                    raise CLIError("Cloud reported a different conversation")
+                reference = identified
+                remember(ExternalRef("codex_thread", identified))
+            if kind == "item.completed":
+                item = event.get("item")
+                if isinstance(item, dict) and item.get("type") == "agent_message" and isinstance(item.get("text"), str):
+                    reply = item["text"][:16000]
+            if kind == "turn.completed":
+                completed = True
+
+        await self.cli.run((*args, "-"), prompt=prompt, on_event=receive)
+        if not reference or not completed:
+            raise CLIError("Cloud did not confirm the turn")
+        return {"session": reference, "text": reply}
+
     async def reconcile(self, spec, reference):
         # The tested CLI resume path submits a turn. Recovery uses read-only GitHub
         # evidence or owner inspection of the known thread in the Cloud UI.
