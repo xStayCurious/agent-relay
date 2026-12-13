@@ -25,3 +25,29 @@ SQLite holds task ID, attempt ID, approved specification version and digest, app
 Publish results under the authorized worker identity via a scoped branch/PR or an immutable structured record. Include task and attempt IDs, spec digest, target repo ID, base and result SHAs, outcome and evidence links. Deduplicate by trusted artifact identity and revision. Re-fetch via GitHub and verify writer, target, scope, pinned result and required checks before accepting completion. A PR opening, a Claude session status or a Codex exit code alone does not prove completion.
 
 Treat provider session IDs as optional references. Distinguish `unknown` after ambiguous dispatch and `cancel_requested` until confirmed. Duplicate delivery must fail the atomic claim for the same attempt. Expired/unknown claims require reconciliation before any new side-effecting attempt.
+
+## Phase 2A adapter interface
+
+The Python types in `server/dispatch_contract.py` are the provider boundary.
+Only the relay creates an attempt UUID and builds a DispatchSpec from approved
+work and protected routing policy. `spec_sha` is the immutable approved spec
+revision, and `spec_digest` is its SHA-256 digest. The adapter may assume the
+caller has persisted the submission fence. It returns a stable reference or
+raises. Any failure after the fence can mean the provider accepted the request.
+Reconciliation is read-only and must leave unresolved or conflicting evidence
+unknown. Submission, reconciliation, follow-up and GitHub result acceptance
+are separate operations. Follow-up requires a known session and a separately
+authorized instruction. Verification requires an independently fetched result
+PR and required checks on its pinned head SHA. An adapter never merges.
+
+The Claude adapter opens one deterministic pointer-only PR in a private
+dispatch repository. The reference kind is `github_dispatch_pr` and its
+identifier is `<numeric dispatch repository ID>:<PR number>`. Use
+`pull_request.opened` with App author, base and head branch restrictions.
+The pointer contains only task UUID, attempt UUID, spec SHA and digest. Only
+the App may write the dispatch branch. Re-fetch the PR and immutable pointer
+before recovering a reference. Treat event payloads as wake-up hints. Preserve
+unknown outcomes without another PR. Claude GitHub triggers create independent
+sessions and expose no supported reference for same-session follow-up or cancel.
+Live operation requires the gates in FEASIBILITY.md, including proving trusted
+claim enforcement before target writes.
