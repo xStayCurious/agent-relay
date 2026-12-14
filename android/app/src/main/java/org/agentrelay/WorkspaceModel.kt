@@ -62,6 +62,24 @@ internal class WorkspaceModel(app: Context, private val scope: CoroutineScope) {
     private val hidden = saved.hidden.toMutableSet()
     private val tracking = HashSet<String>()
 
+    private val discoveryStore = DiscoveryStore(app)
+    private val discoveryCache = discoveryStore.load()
+
+    /** Discovered conversation metadata keyed by "provider|scope|id"; persisted on the phone. */
+    var discovered by mutableStateOf(discoveryCache.items)
+        private set
+    var catalog by mutableStateOf(discoveryCache.models)
+        private set
+    var catalogFetched by mutableStateOf(discoveryCache.modelsFetched)
+        private set
+    var catalogError by mutableStateOf("")
+    var verifiedModels by mutableStateOf(discoveryCache.verified)
+        private set
+
+    /** Local Codex thread whose read-only history is open. */
+    var viewing by mutableStateOf<Discovered?>(null)
+    private var catalogRequested = false
+
     var conn by mutableStateOf(Connection())
     var credentialsProblem by mutableStateOf(false)
     var theme by mutableStateOf(prefs.getString("theme", "system") ?: "system")
@@ -105,6 +123,10 @@ internal class WorkspaceModel(app: Context, private val scope: CoroutineScope) {
             commit(convos.map { if (it.profile.isBlank()) it.copy(profile = first.id, provider = first.provider) else it })
         }
         mergeSessions()
+        if ("codex" in providers && !catalogRequested) {
+            catalogRequested = true
+            scope.launch { refreshCatalog() }
+        }
         status = "Connected · ${profiles.size} profile(s)"
     }
 
@@ -290,7 +312,8 @@ internal class WorkspaceModel(app: Context, private val scope: CoroutineScope) {
         for (p in profiles) for (s in p.sessions) {
             if (s in hidden || list.any { it.profile == p.id && it.session == s }) continue
             val kind = if (p.provider == "claude") "Claude session" else "Codex thread"
-            list.add(Convo(UUID.randomUUID().toString(), "$kind ${s.removePrefix("session_").take(8)}", false, p.id, p.provider, s, null, 0L, emptyList()))
+            val title = discovered["${p.provider}|cloud|$s"]?.title ?: "$kind ${s.removePrefix("session_").take(8)}"
+            list.add(Convo(UUID.randomUUID().toString(), title, false, p.id, p.provider, s, null, 0L, emptyList()))
             changed = true
         }
         if (changed) commit(list)
@@ -314,7 +337,8 @@ internal class WorkspaceModel(app: Context, private val scope: CoroutineScope) {
             select(existing.id)
         } else {
             val kind = if (provider == "claude") "Claude session" else "Codex thread"
-            val c = Convo(UUID.randomUUID().toString(), "$kind ${s.removePrefix("session_").take(8)}", false, profileId, provider, s, null,
+            val title = discovered["$provider|cloud|$s"]?.title ?: "$kind ${s.removePrefix("session_").take(8)}"
+            val c = Convo(UUID.randomUUID().toString(), title, false, profileId, provider, s, null,
                 System.currentTimeMillis(), emptyList(), link = link)
             currentId = c.id
             commit(listOf(c) + convos)
@@ -420,6 +444,7 @@ internal class WorkspaceModel(app: Context, private val scope: CoroutineScope) {
         return when (r.str("status")) {
             "completed" -> {
                 setMsg(cid, mid) { it.copy(status = "completed", error = "") }
+                if (m.sess == null && m.model != null) markVerified(m.model)
                 addMsg(cid, Msg("a-" + m.requestId, "agent", text.ifBlank { "(The provider returned no text.)" }, "completed", url = url, at = now))
                 true
             }
@@ -442,4 +467,126 @@ internal class WorkspaceModel(app: Context, private val scope: CoroutineScope) {
             }
         }
     }
+
+    // ---- discovery (issue #17 contract) ---------------------------------------------------
+
+
+    private fun saveDiscovery() =
+        discoveryStore.save(DiscoveryCache(discovered, catalog, catalogFetched, verifiedModels))
+
+    private fun markVerified(id: String) {
+        if (id !in verifiedModels) {
+            verifiedModels = verifiedModels + id
+            saveDiscovery()
+        }
+    }
+
+    private fun q(v: String) = java.net.URLEncoder.encode(v, "UTF-8")
+
+    suspend fun discoverPage(provider: String, scope: String, query: String, cursor: String?): DiscoveryPage {
+        val r = api("discovery/$provider/conversations?scope=$scope&q=${q(query.trim())}" + (cursor?.let { "&cursor=${q(it)}" } ?: ""))
+        val arr = r.optJSONArray("conversations") ?: JSONArray()
+        val source = r.str("source")
+        val items = (0 until arr.length()).map { i ->
+            val o = arr.getJSONObject(i)
+            Discovered(provider, r.str("scope").ifBlank { scope }, source, o.str("id"), o.strOrNull("title"),
+                o.strOrNull("repository"), o.strOrNull("model"), parseTime(o.opt("updated_at")))
+        }.filter { it.id.isNotBlank() }
+        if (items.isNotEmpty()) {
+            discovered = discovered + items.associateBy { it.key }
+            saveDiscovery()
+        }
+        return DiscoveryPage(items, r.strOrNull("next_cursor"), r.optBoolean("provider_listing"), source)
+    }
+
+    /** Cached results for a provider and scope, newest first, shown before the relay answers. */
+    fun cachedDiscovery(provider: String, scope: String, query: String): List<Discovered> =
+        discovered.values.filter {
+            it.provider == provider && it.scope == scope &&
+                (query.isBlank() || it.id.contains(query, true) || it.title?.contains(query, true) == true)
+        }.sortedByDescending { it.updatedAt }
+
+    suspend fun historyPage(id: String, cursor: String?): Pair<List<Msg>, String?> {
+        val r = api("discovery/codex/local/$id/history" + (cursor?.let { "?cursor=${q(it)}" } ?: ""))
+        val arr = r.optJSONArray("messages") ?: JSONArray()
+        val list = (0 until arr.length()).map { i ->
+            val o = arr.getJSONObject(i)
+            Msg(o.str("id").ifBlank { UUID.randomUUID().toString() }, if (o.str("role") == "user") "user" else "agent", o.str("text"))
+        }
+        return list to r.strOrNull("next_cursor")
+    }
+
+    suspend fun refreshCatalog() {
+        catalogError = ""
+        val all = ArrayList<CatalogModel>()
+        var cursor: String? = null
+        var pages = 0
+        try {
+            do {
+                val r = api("discovery/codex/models" + (cursor?.let { "?cursor=${q(it)}" } ?: ""))
+                val arr = r.optJSONArray("models") ?: JSONArray()
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    if (o.str("id").isNotBlank()) all.add(CatalogModel(o.str("id"), o.str("title"), o.str("description"), o.optBoolean("is_default")))
+                }
+                cursor = r.strOrNull("next_cursor")
+            } while (cursor != null && ++pages < 10)
+        } catch (e: Exception) {
+            if (e is kotlinx.coroutines.CancellationException) throw e
+            catalogError = describe(e)
+            catalogFetched = System.currentTimeMillis()
+            return
+        }
+        catalog = all.distinctBy { it.id }
+        catalogFetched = System.currentTimeMillis()
+        saveDiscovery()
+    }
+
+    /** One-tap import of a relay-known Cloud conversation. */
+    suspend fun adoptCloud(d: Discovered): String {
+        val holder = profiles.firstOrNull { it.provider == d.provider && d.id in it.sessions }
+        if (holder == null) {
+            val p = profiles.firstOrNull { it.provider == d.provider && it.id == currentConvo?.profile }
+                ?: profiles.firstOrNull { it.provider == d.provider }
+                ?: throw IOException("Create a ${providerLabel(d.provider)} profile first.")
+            return importSession(p.id, d.id)
+        }
+        hidden.remove(d.id)
+        val existing = convos.find { it.profile == holder.id && it.session == d.id }
+        if (existing != null) {
+            if (existing.archived) update(existing.id) { it.copy(archived = false) }
+            select(existing.id)
+        } else {
+            val kind = if (d.provider == "claude") "Claude session" else "Codex thread"
+            val c = Convo(UUID.randomUUID().toString(), d.title ?: "$kind ${d.id.removePrefix("session_").take(8)}", false, holder.id,
+                d.provider, d.id, null, System.currentTimeMillis(), emptyList())
+            currentId = c.id
+            commit(listOf(c) + convos)
+        }
+        return "Opened ${providerLabel(d.provider)} conversation."
+    }
+
+    fun isInChats(d: Discovered) = d.scope == "cloud" && convos.any { it.session == d.id && it.provider == d.provider }
+
+    /** Selects a model for a new chat, adding it to the profile's allowed list first when needed (the relay only sends configured models). */
+    suspend fun useModel(cid: String, id: String?): String {
+        val c = convos.find { it.id == cid } ?: return ""
+        val clean = id?.trim()?.ifBlank { null }
+        val p = profiles.find { it.id == c.profile }
+        if (clean != null && p != null && clean !in p.models) {
+            if (p.models.size >= 20) throw IOException("This profile already lists 20 models. Remove one in Agent profiles first.")
+            saveProfile(Draft(p.id, p.name, p.provider, p.environment, (p.models + clean).joinToString(", "), p.defaultModel,
+                p.instructions, p.sessions, isNew = false))
+        }
+        setModel(cid, clean)
+        return if (clean == null) "Using the default model." else "Using $clean for this new chat."
+    }
+}
+
+internal fun parseTime(v: Any?): Long = when (v) {
+    is Number -> v.toLong().let { if (it in 1 until 100_000_000_000L) it * 1000 else it }
+    is String -> v.toLongOrNull()?.let { parseTime(it) }
+        ?: runCatching { java.time.OffsetDateTime.parse(v).toInstant().toEpochMilli() }.getOrNull()
+        ?: runCatching { java.time.Instant.parse(v).toEpochMilli() }.getOrDefault(0L)
+    else -> 0L
 }

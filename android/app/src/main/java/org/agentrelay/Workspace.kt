@@ -59,7 +59,7 @@ private fun Shell(model: WorkspaceModel) {
         ImportDialog(model, model.pendingImport, onDone = { close(); screen = "chat"; scope.launch { drawer.close() } }, onDismiss = close)
     }
     BackHandler(enabled = screen != "chat" || drawer.isOpen) {
-        if (drawer.isOpen) scope.launch { drawer.close() } else screen = "chat"
+        if (drawer.isOpen) scope.launch { drawer.close() } else screen = if (screen == "history") "discover" else "chat"
     }
     BoxWithConstraints(Modifier.fillMaxSize().safeDrawingPadding()) {
         val wide = maxWidth >= 840.dp
@@ -71,6 +71,8 @@ private fun Shell(model: WorkspaceModel) {
                 val convo = model.currentConvo
                 val title = when (screen) {
                     "profiles" -> "Agent profiles"
+                    "discover" -> "Discover conversations"
+                    "history" -> "Local history (read-only)"
                     "settings" -> "Settings"
                     "legacy" -> "Orchestration (legacy)"
                     else -> convo?.title ?: "AgentRelay"
@@ -100,6 +102,8 @@ private fun Shell(model: WorkspaceModel) {
                         "profiles" -> ProfilesScreen(model)
                         "settings" -> SettingsScreen(model, openProfiles = { screen = "profiles" }, openLegacy = { screen = "legacy" }, done = { screen = "chat" })
                         "legacy" -> Chat()
+                        "discover" -> DiscoveryScreen(model, onImport = { importing = true }, openChat = { screen = "chat" }, openHistory = { screen = "history" })
+                        "history" -> HistoryScreen(model, back = { screen = "discover" })
                         else -> ChatScreen(model, openSettings = { screen = "settings" })
                     }
                 }
@@ -113,7 +117,7 @@ private fun Shell(model: WorkspaceModel) {
     }
 }
 
-private fun ago(ms: Long): String =
+internal fun ago(ms: Long): String =
     if (ms <= 0L) "" else DateUtils.getRelativeTimeSpanString(ms, System.currentTimeMillis(), DateUtils.MINUTE_IN_MILLIS).toString()
 
 @Composable
@@ -167,6 +171,7 @@ private fun Sidebar(model: WorkspaceModel, screen: String, go: (String) -> Unit,
         }
         HorizontalDivider(Modifier.padding(vertical = 4.dp))
         NavButton("Import conversation") { onImport() }
+        NavButton("Discover conversations", screen == "discover" || screen == "history") { go("discover") }
         NavButton("Agent profiles", screen == "profiles") { go("profiles") }
         NavButton("Settings", screen == "settings") { go("settings") }
         NavButton("Orchestration (legacy)", screen == "legacy") { go("legacy") }
@@ -343,22 +348,8 @@ private fun Spinner() = CircularProgressIndicator(Modifier.size(12.dp), strokeWi
 private fun Composer(model: WorkspaceModel, c: Convo) {
     val context = LocalContext.current
     var text by rememberSaveable(c.id) { mutableStateOf("") }
-    var customModel by remember { mutableStateOf(false) }
-    if (customModel) {
-        var value by remember { mutableStateOf(c.model ?: "") }
-        AlertDialog(
-            onDismissRequest = { customModel = false },
-            title = { Text("Model for this new chat") },
-            text = {
-                Column {
-                    OutlinedTextField(value, { value = it.trim() }, singleLine = true, label = { Text("Codex Cloud model ID") })
-                    Text("Used when the thread is created; the relay reports it if Codex Cloud rejects it.", style = MaterialTheme.typography.bodySmall)
-                }
-            },
-            confirmButton = { TextButton(onClick = { model.setModel(c.id, value); customModel = false }) { Text("Use") } },
-            dismissButton = { TextButton(onClick = { customModel = false }) { Text("Cancel") } },
-        )
-    }
+    var picking by remember { mutableStateOf(false) }
+    if (picking) ModelPicker(model, c, onClose = { picking = false })
     val p = model.profiles.find { it.id == c.profile }
     val locked = c.session != null || c.messages.any { it.status == "sending" || it.status == "processing" || it.status == "unknown" }
     val claudeNeedsSession = c.provider == "claude" && c.session == null
@@ -380,22 +371,8 @@ private fun Composer(model: WorkspaceModel, c: Convo) {
                 }
             }
             if (p != null && p.provider == "codex" && !locked) {
-                var modelMenu by remember { mutableStateOf(false) }
-                Box {
-                    TextButton(onClick = { modelMenu = true }) {
-                        Text((c.model ?: p.defaultModel.ifBlank { "Provider default" }) + " \u25be", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
-                    DropdownMenu(expanded = modelMenu, onDismissRequest = { modelMenu = false }) {
-                        val defaultLabel = if (p.defaultModel.isBlank()) "Provider default" else "Profile default (${p.defaultModel})"
-                        DropdownMenuItem(text = { Text(defaultLabel) }, onClick = { model.setModel(c.id, null); modelMenu = false })
-                        (p.models + listOfNotNull(c.model)).distinct().forEach { name ->
-                            DropdownMenuItem(
-                                text = { Text(if (name == c.model) "\u2713 $name" else name) },
-                                onClick = { model.setModel(c.id, name); modelMenu = false },
-                            )
-                        }
-                        DropdownMenuItem(text = { Text("Other model ID\u2026") }, onClick = { modelMenu = false; customModel = true })
-                    }
+                TextButton(onClick = { picking = true }) {
+                    Text((c.model ?: p.defaultModel.ifBlank { "Provider default" }) + " \u25be", maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             } else if (p?.provider == "codex" && c.model != null) {
                 Text("Model ${c.model}", style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(start = 8.dp))
