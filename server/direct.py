@@ -239,7 +239,7 @@ class Direct:
             except DirectProblem as exc:
                 code = 404 if exc.reason == "session" else 503
                 raise HTTPException(code, problem_text("codex", exc.reason)) from None
-            except (AttributeError, OSError, TimeoutError, RuntimeError, NotSubmitted, SubmissionUncertain):
+            except (AttributeError, OSError, ValueError, TimeoutError, RuntimeError, NotSubmitted, SubmissionUncertain):
                 raise HTTPException(503, "Codex local discovery is unavailable. Check the role on the Pi.") from None
 
         async def private_discovery(response: Response):

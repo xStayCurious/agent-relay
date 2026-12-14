@@ -159,7 +159,7 @@ class CodexCLI:
                     stdin=asyncio.subprocess.PIPE if prompt is not None or stdio_rpc else asyncio.subprocess.DEVNULL,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.STDOUT if include_stderr else asyncio.subprocess.PIPE,
-                    limit=MAX_LINE,
+                    limit=MAX_OUTPUT if stdio_rpc else MAX_LINE,
                 )
                 if not include_stderr:
                     stderr_task = asyncio.create_task(read_stderr())
