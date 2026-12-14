@@ -8,7 +8,7 @@ from unicodedata import category
 from urllib.parse import urlsplit
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from codex_cli import CLIError, DirectProblem, thread_id
@@ -229,6 +229,55 @@ class Direct:
 
     def routes(self, authorize, require_owner, bounded_body):
         router = APIRouter(prefix="/direct", dependencies=[Depends(authorize), Depends(require_owner)])
+
+        async def codex_discovery(operation, cursor, **options):
+            client = self.clients.get("codex")
+            if client is None:
+                raise HTTPException(404, "Codex role is unavailable")
+            try:
+                return await client.discover(operation, cursor=cursor, **options)
+            except DirectProblem as exc:
+                code = 404 if exc.reason == "session" else 503
+                raise HTTPException(code, problem_text("codex", exc.reason)) from None
+            except (AttributeError, OSError, ValueError, TimeoutError, RuntimeError, NotSubmitted, SubmissionUncertain):
+                raise HTTPException(503, "Codex local discovery is unavailable. Check the role on the Pi.") from None
+
+        async def private_discovery(response: Response):
+            response.headers["Cache-Control"] = "no-store"
+
+        @router.get("/discovery/{provider}/conversations", dependencies=[Depends(private_discovery)])
+        async def discover_conversations(provider: Literal["codex", "claude"], scope: Literal["cloud", "local"] = "cloud",
+                                         q: str = Query("", max_length=120), cursor: str | None = Query(None, max_length=2048)):
+            if provider not in self.clients:
+                raise HTTPException(404, "Provider role is unavailable")
+            if scope == "local":
+                if provider != "codex":
+                    raise HTTPException(404, "Claude local discovery is unavailable")
+                data = await codex_discovery("conversations", cursor, query=q.strip())
+                return {"scope": scope, "source": "codex_app_server", "provider_listing": True, **data}
+            with connect(self.path) as db:
+                sessions = {
+                    session for name, profile in self.profiles(db).items() if profile.provider == provider
+                    for session in self.profile_sessions(db, name, profile)
+                }
+            results = sorted(session for session in sessions if q.strip().lower() in session.lower())
+            if cursor is not None and not re.fullmatch(r"[0-9]{1,5}", cursor):
+                raise HTTPException(422, "Invalid discovery cursor")
+            start = int(cursor or 0)
+            return {"scope": scope, "source": "relay", "provider_listing": False,
+                    "conversations": [{"id": session, "title": None, "repository": None, "model": None, "updated_at": None}
+                                      for session in results[start:start + 50]],
+                    "next_cursor": str(start + 50) if start + 50 < len(results) else None}
+
+        @router.get("/discovery/codex/local/{identifier}/history", dependencies=[Depends(private_discovery)])
+        async def local_history(identifier: UUID, cursor: str | None = Query(None, max_length=2048)):
+            data = await codex_discovery("history", cursor, thread=str(identifier))
+            return {"scope": "local", **data}
+
+        @router.get("/discovery/codex/models", dependencies=[Depends(private_discovery)])
+        async def discover_models(cursor: str | None = Query(None, max_length=2048)):
+            data = await codex_discovery("models", cursor)
+            return {"scope": "local", "source": "codex_app_server", "cloud_availability_verified": False, **data}
 
         @router.get("/profiles")
         def profiles():

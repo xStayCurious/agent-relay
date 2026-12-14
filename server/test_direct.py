@@ -8,9 +8,71 @@ from fastapi.testclient import TestClient
 from codex_cli import CodexCloud, DirectProblem
 from direct import Direct, Profile, session_reference
 from main import create_app
-from role_ipc import send_claude
+from role_ipc import discover_codex, send_claude
 from test_main import AUTH, KEY, wait_for
 from test_phase2 import OWNER, OWNER_AUTH, THREAD, fake_cli
+
+
+def test_direct_discovery_separates_local_and_cloud_and_scopes_history(tmp_path):
+    cli = fake_cli(tmp_path, f"""
+assert sys.argv[1:3] == ['app-server', '--stdio']
+initialized = False
+for line in sys.stdin:
+    req = json.loads(line)
+    method, params = req['method'], req.get('params', {{}})
+    if method == 'initialized':
+        initialized = True
+        continue
+    if method == 'initialize':
+        value = {{}}
+    elif method == 'thread/list':
+        assert initialized and params['currentAccountOnly']
+        chosen = params.get('includedThreadIds', [{THREAD!r}])
+        value = {{'data': [{{'id': {THREAD!r}, 'name': 'Local draft', 'model': 'gpt-test',
+                           'gitInfo': {{'originUrl': 'git@github.com:example/demo.git'}}}}]
+                           if {THREAD!r} in chosen else []}}
+    elif method == 'thread/items/list':
+        assert initialized and params['threadId'] == {THREAD!r}
+        value = {{'data': [
+            {{'item': {{'type': 'userMessage', 'id': 'u', 'content': [{{'type': 'text', 'text': 'Hi'}}]}}}},
+            {{'item': {{'type': 'commandExecution', 'id': 'ignored', 'aggregatedOutput': 'private'}}}},
+            {{'item': {{'type': 'agentMessage', 'id': 'a', 'text': 'Hello'}}}},
+        ], 'nextCursor': 'later'}}
+    elif method == 'model/list':
+        assert initialized and not params['includeHidden']
+        value = {{'data': [{{'model': 'gpt-test', 'displayName': 'Example model', 'isDefault': True}}]}}
+    else:
+        raise AssertionError(method)
+    print(json.dumps({{'id': req['id'], 'result': value}}), flush=True)
+""")
+
+    class Agent:
+        async def discover(self, operation, *, cursor, query="", thread=None):
+            return await discover_codex(cli, {"operation": operation, "cursor": cursor, "query": query, "thread": thread})
+
+    cloud_id = str(uuid4())
+    path = tmp_path / "relay.db"
+    direct = Direct(path, {"codex": Profile(name="Codex", provider="codex", sessions=[cloud_id])}, {"codex": Agent()})
+    listing = "/direct/discovery/codex/conversations"
+    local_history = "/direct/discovery/codex/local/{}/history"
+    with TestClient(create_app(path, KEY, owner_key=OWNER, direct=direct)) as client:
+        assert client.get(listing, headers=AUTH).status_code == 403
+        cloud = client.get(listing, params={"q": cloud_id[:8]}, headers=OWNER_AUTH).json()
+        assert cloud["scope"] == "cloud" and cloud["provider_listing"] is False
+        assert [entry["id"] for entry in cloud["conversations"]] == [cloud_id]
+        local = client.get(listing, params={"scope": "local"}, headers=OWNER_AUTH)
+        assert local.headers["Cache-Control"] == "no-store"
+        assert local.json()["scope"] == "local"
+        assert local.json()["conversations"][0]["repository"] == "example/demo"
+        assert client.get(local_history.format(cloud_id), headers=OWNER_AUTH).status_code == 404
+        history = client.get(local_history.format(THREAD), headers=OWNER_AUTH).json()
+        assert history == {"scope": "local", "messages": [
+            {"id": "u", "role": "user", "text": "Hi"},
+            {"id": "a", "role": "assistant", "text": "Hello"},
+        ], "next_cursor": "later"}
+        models = client.get("/direct/discovery/codex/models", headers=OWNER_AUTH).json()
+        assert models["cloud_availability_verified"] is False
+        assert models["models"][0]["id"] == "gpt-test"
 
 
 def test_codex_direct_start_and_continue_preserve_provider_output():

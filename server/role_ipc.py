@@ -4,14 +4,16 @@ import asyncio
 import json
 import logging
 import os
+import re
 import socket
 import struct
 import sys
 from dataclasses import asdict
 from pathlib import Path
 
-from codex_cli import CLIError, CodexCLI, CodexCloud, DirectProblem, diagnostic_hints, direct_reason
-from direct import session_reference
+from codex_cli import (CLIError, LOCAL_SOURCES, CodexCLI, CodexCloud, DirectProblem,
+                       diagnostic_hints, direct_reason, thread_id)
+from direct import OPTION, clean_text, session_reference
 from dispatch_contract import (safe_approved_text, ExternalRef, NotSubmitted, Reconciliation, ReconciliationStatus,
                                SubmissionUncertain, validate_reference)
 from manager import CodexManager, Plan
@@ -111,10 +113,83 @@ class DirectClient:
     async def check(self):
         return await exchange(self.path, {"method": "direct_check"})
 
+    async def discover(self, operation, *, cursor=None, query="", thread=None):
+        async with asyncio.timeout(25):
+            return await exchange(self.path, {"method": "direct_discover", "operation": operation,
+                                              "cursor": cursor, "query": query, "thread": thread})
+
     async def send(self, environment, session, model, prompt, remember):
         return await exchange(self.path, {"method": "direct_send", "environment": environment,
                                           "session": session, "model": model, "prompt": prompt},
                               on_reference=lambda ref: remember(ref.identifier))
+
+
+def discovery_text(value, limit):
+    if not isinstance(value, str):
+        return None
+    return clean_text(value[:limit]).strip() or None
+
+
+async def discover_codex(cli, data):
+    operation, cursor, query = data.get("operation"), data.get("cursor"), data.get("query", "")
+    if cursor is not None and (not safe_approved_text(cursor) or not 1 <= len(cursor) <= 2048):
+        raise NotSubmitted("Invalid discovery cursor")
+    if not safe_approved_text(query) or len(query) > 120:
+        raise NotSubmitted("Invalid discovery query")
+    await check_direct_account("codex", cli)
+    if operation == "conversations":
+        result = await cli.read_app_server("thread/list", {
+            "currentAccountOnly": True, "sourceKinds": LOCAL_SOURCES, "searchTerm": query or None,
+            "sortKey": "updated_at", "limit": 20, "cursor": cursor,
+        })
+        rows = []
+        for entry in result["data"]:
+            try:
+                identifier = thread_id(entry.get("id"))
+            except CLIError:
+                continue
+            origin = (entry.get("gitInfo") or {}).get("originUrl")
+            repo = re.fullmatch(r"(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)"
+                                r"([A-Za-z0-9_-]+/[A-Za-z0-9_.-]+)", origin or "")
+            rows.append({"id": identifier, "title": discovery_text(entry.get("name"), 160),
+                         "repository": repo[1].removesuffix(".git") if repo else None,
+                         "model": discovery_text(entry.get("model"), 128),
+                         "updated_at": entry.get("updatedAt")})
+        key = "conversations"
+    elif operation == "models":
+        result = await cli.read_app_server("model/list", {"limit": 20, "cursor": cursor, "includeHidden": False})
+        rows = [
+            {"id": entry["model"], "title": discovery_text(entry.get("displayName"), 160),
+             "description": discovery_text(entry.get("description"), 240), "is_default": entry.get("isDefault") is True}
+            for entry in result["data"]
+            if isinstance(entry.get("model"), str) and OPTION.fullmatch(entry["model"]) and not entry.get("hidden")
+        ]
+        key = "models"
+    elif operation == "history":
+        identifier = thread_id(data.get("thread"))
+        result = await cli.read_app_server("thread/items/list", {
+            "threadId": identifier, "limit": 12, "cursor": cursor, "sortDirection": "asc",
+        }, local_thread=identifier)
+        rows = []
+        for entry in result["data"]:
+            item = entry["item"]
+            role = item["type"]
+            if role == "userMessage":
+                content = "\n".join(part["text"] for part in item["content"] if part["type"] == "text")
+            elif role == "agentMessage":
+                content = item["text"]
+            else:
+                continue
+            text = discovery_text(content, 2500)
+            if text:
+                rows.append({"id": item["id"], "role": "user" if role == "userMessage" else "assistant", "text": text})
+        key = "messages"
+    else:
+        raise NotSubmitted("Unsupported discovery operation")
+    next_cursor = result.get("nextCursor")
+    if next_cursor is not None and (not safe_approved_text(next_cursor) or not 1 <= len(next_cursor) <= 2048):
+        raise CLIError("App-server returned an invalid discovery cursor")
+    return {key: rows, "next_cursor": next_cursor}
 
 
 async def check_direct_account(role, cli):
@@ -203,6 +278,7 @@ def service(role, config):
         planner = CodexManager(cli)
         cloud = CodexCloud(cli, {int(repo): env for repo, env in config.get("environments", {}).items()})
     lock = asyncio.Lock()
+    discovery_lock = asyncio.Lock()
 
     async def handle(reader, writer):
         client = writer.get_extra_info("socket")
@@ -217,6 +293,12 @@ def service(role, config):
             if method == "probe":
                 writer.write(frame({"value": {"role": role, "uid": os.geteuid(), "relay_uid": relay_uid,
                                               "enabled": enabled}}))
+                return
+            if method == "direct_discover" and role == "codex":
+                if not enabled or config.get("enable_direct") is not True or lock.locked() or discovery_lock.locked():
+                    raise NotSubmitted("Discovery role is unavailable")
+                async with discovery_lock, asyncio.timeout(24):
+                    writer.write(frame({"value": await discover_codex(cli, data)}))
                 return
             if lock.locked() or not enabled:
                 raise NotSubmitted("Role is unavailable")

@@ -20,6 +20,7 @@ MAX_OUTPUT = 512 * 1024
 MAX_LINE = 64 * 1024
 MAX_STDERR = 16 * 1024
 VERSION = "codex-cli 0.177.4"
+LOCAL_SOURCES = ("cli", "vscode", "exec", "appServer")
 LOG = logging.getLogger(__name__)
 
 # Child output can quote prompts, tokens and URLs. Emit only fixed labels.
@@ -124,7 +125,8 @@ class CodexCLI:
         if mode != "chatgpt":
             raise CLIError("Only official local ChatGPT sign-in is supported")
 
-    async def run(self, args, *, prompt=None, on_event=None, include_stderr=False, preflight=False, allow_failure=False):
+    async def run(self, args, *, prompt=None, on_event=None, include_stderr=False, preflight=False,
+                  allow_failure=False, stdio_rpc=None):
         if not self.enabled:
             raise CLIError("Codex is disabled")
         self.validate_boundary()
@@ -154,15 +156,18 @@ class CodexCLI:
                     self.executable, *args, cwd=self.cwd, start_new_session=True,
                     env={"HOME": str(self.home), "CODEX_HOME": str(self.home / ".codex"),
                          "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
-                    stdin=asyncio.subprocess.PIPE if prompt is not None else asyncio.subprocess.DEVNULL,
+                    stdin=asyncio.subprocess.PIPE if prompt is not None or stdio_rpc else asyncio.subprocess.DEVNULL,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.STDOUT if include_stderr else asyncio.subprocess.PIPE,
-                    limit=MAX_LINE,
+                    limit=MAX_OUTPUT if stdio_rpc else MAX_LINE,
                 )
                 if not include_stderr:
                     stderr_task = asyncio.create_task(read_stderr())
                 stdin_error = None
-                if prompt is not None:
+                if stdio_rpc:
+                    stage = "app-server"
+                    return await stdio_rpc(process)
+                elif prompt is not None:
                     stage = "stdin"
                     try:
                         process.stdin.write(prompt.encode())
@@ -202,7 +207,7 @@ class CodexCLI:
                 "cwd=%s stdout_bytes=%d stderr_bytes=%d stderr_hints=%s",
                 stage, type(exc).__name__, getattr(exc, "errno", None),
                 process.returncode if process is not None else None, monotonic() - started,
-                "pipe" if prompt is not None else "closed", "role-home" if self.cwd == self.home else "configured",
+                "pipe" if prompt is not None or stdio_rpc else "closed", "role-home" if self.cwd == self.home else "configured",
                 size, stderr_size, diagnostic_hints(stderr_tail),
             )
             if isinstance(exc, CLIError):
@@ -220,6 +225,62 @@ class CodexCLI:
                 # Drain stdout so asyncio can finish waiting even with a full pipe.
                 await process.communicate()
         return b"".join(lines)
+
+    async def read_app_server(self, method, params, *, local_thread=None):
+        # The installed stdio app server has the local store and model catalog.
+        # Its native Cloud client is available through interactive CLI modes only.
+        if method not in {"thread/list", "thread/items/list", "model/list"}:
+            raise CLIError("Unsupported app-server read")
+        if method == "thread/items/list" and (not local_thread or params.get("threadId") != local_thread):
+            raise CLIError("Local history requires an account-scoped thread check")
+
+        async def rpc(process):
+            size = 0
+
+            async def request(number, name, fields, *, initialized=False):
+                nonlocal size
+                if initialized:
+                    process.stdin.write(b'{"method":"initialized"}\n')
+                payload = {"id": number, "method": name, "params": fields}
+                process.stdin.write(json.dumps(payload).encode() + b"\n")
+                await process.stdin.drain()
+                async for line in process.stdout:
+                    size += len(line)
+                    if size > MAX_OUTPUT:
+                        raise CLIError("App-server output limit exceeded")
+                    event = json.loads(line)
+                    if isinstance(event, dict) and event.get("id") == number and "method" not in event:
+                        result = event.get("result")
+                        if not isinstance(result, dict):
+                            raise CLIError("App-server read failed")
+                        return result
+                raise CLIError("App-server disconnected")
+
+            await request(0, "initialize", {
+                "clientInfo": {"name": "agentrelay", "version": "0.1"},
+                "capabilities": {"experimentalApi": True},
+            })
+            if local_thread is not None:
+                visible = await request(1, "thread/list", {
+                    "currentAccountOnly": True, "includedThreadIds": [local_thread],
+                    "sourceKinds": LOCAL_SOURCES, "limit": 1,
+                }, initialized=True)
+                if not any(isinstance(entry, dict) and entry.get("id") == local_thread
+                           for entry in visible.get("data", [])):
+                    raise DirectProblem("session")
+            result = await request(2, method, params, initialized=local_thread is None)
+            process.stdin.close()
+            while chunk := await process.stdout.read(4096):
+                size += len(chunk)
+                if size > MAX_OUTPUT:
+                    raise CLIError("App-server output limit exceeded")
+            await process.wait()
+            if process.returncode:
+                raise CLIError("App-server exited unsuccessfully")
+            return result
+
+        return await self.run(("app-server", "--stdio", "-c", 'cli_auth_credentials_store="file"'),
+                              preflight=True, stdio_rpc=rpc)
 
     async def verify_account(self):
         if not self.enabled:
