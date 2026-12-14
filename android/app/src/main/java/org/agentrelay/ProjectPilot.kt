@@ -126,7 +126,8 @@ private fun PilotDetails(p: JSONObject, enabled: Boolean, submit: (String, JSONO
     val context = LocalContext.current
     val state = p.str("state")
     var environment by rememberSaveable { mutableStateOf("") }
-    fun act(action: String) = submit(p.str("id") + "/" + action, JSONObject().put("environment", environment))
+    var site by rememberSaveable { mutableStateOf(false) }
+    fun act(action: String) = submit(p.str("id") + "/" + action, JSONObject().put("environment", environment).put("site", site))
     Text(p.str("idea"), style = MaterialTheme.typography.titleMedium)
     Text(p.str("target"))
     Text(p.str("acceptance"))
@@ -160,6 +161,10 @@ private fun PilotDetails(p: JSONObject, enabled: Boolean, submit: (String, JSONO
         "environment" -> {
             Text("Connect a saved Codex Cloud environment limited to this repository. Approve branch pushes and template CI within the displayed limits.")
             OutlinedTextField(environment, { environment = it }, label = { Text("Environment ID or link") })
+            Row {
+                Checkbox(checked = site, onCheckedChange = { site = it })
+                Text("Static website only. Authorize the relay to create the work branch and commit Codex’s HTML to site/index.html for each task.")
+            }
             Button(onClick = { act("start") }, enabled = enabled && environment.isNotBlank()) { Text("Approve and start backlog") }
         }
     }

@@ -344,3 +344,37 @@ def test_pilot_requires_matching_commit_and_build(monkeypatch):
     assert github.inspect(project) is None
     data[f"repos/example/demo/commits/{sha}"]["commit"]["message"] = "Build\nAgentRelay-Task: abc"
     assert github.inspect(project)["artifact"] == "https://github.com/example/demo/actions/runs/44/artifacts/7"
+
+
+def test_static_project_handoff_waits_for_resume_and_never_runs_html(tmp_path):
+    from project_pilot import ProjectPilot
+
+    published = []
+    html = "<!doctype html><html><body>Calculator</body></html>"
+
+    class Codex:
+        async def send(self, environment, session, model, prompt, remember):
+            assert "Do not push" in prompt
+            remember(THREAD)
+            return {"text": html}
+
+    github = SimpleNamespace(owner="example", template="example/demo",
+                             publish_site=lambda project, content: published.append(content))
+    pilot = ProjectPilot(tmp_path / "relay.db", github, Codex())
+    pilot.initialize()
+    uid = str(uuid4())
+    project = dict(id=uid, state="next", paused=False, site=True, tasks=["Add"],
+                   results=[], repo="example/test", branch="work", previous="a" * 40,
+                   template=github.template, idea="Calculator", target="Web", acceptance="Add",
+                   thread=None, environment="sample")
+    from dispatch import connect
+    import json
+    with connect(pilot.path) as db:
+        db.execute("INSERT INTO pilot_projects VALUES (?,?)", (uid, json.dumps(project)))
+    asyncio.run(pilot.advance(project))
+    result = pilot.load(uid)
+    assert result["state"] == "generated" and not published
+    asyncio.run(pilot.advance(result | {"paused": True}))
+    assert not published
+    asyncio.run(pilot.advance(result))
+    assert pilot.load(uid)["state"] == "waiting" and published == [html]

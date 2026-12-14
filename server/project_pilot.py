@@ -1,5 +1,6 @@
 """One serial, owner-approved Codex backlog per private GitHub project."""
 import asyncio
+import base64
 import json
 import time
 from urllib.error import HTTPError
@@ -47,6 +48,38 @@ class PilotGitHub:
                 or not valid_branch(repo["default_branch"]) or type(repo["id"]) is not int):
             raise ValueError("Unexpected repository")
         return {"repo_id": repo["id"], "base": repo["default_branch"]}
+
+    def publish_site(self, project, html):
+        # Only this constant file and the relay-generated branch are writable.
+        repo, branch = project["repo"], project["branch"]
+        root = f"repos/{repo}"
+        reader = GitHubReader(self.token, [repo])
+        identity = reader.get(root)
+        if (identity["id"] != project["repo_id"] or identity["private"] is not True
+                or identity["full_name"].lower() != repo or identity["default_branch"] == branch
+                or branch != "agentrelay-" + UUID(project["id"]).hex):
+            raise ValueError("Unexpected repository or branch")
+
+        def write(method, path, fields):
+            request = GitHubRequest(
+                f"https://api.github.com/{root}/{path}", method=method,
+                data=json.dumps(fields).encode(),
+                headers={"Authorization": f"Bearer {self.token}", "Content-Type": "application/json",
+                         "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"},
+            )
+            with build_opener(NoRedirect()).open(request, timeout=10) as response:
+                return json.loads(response.read(512 * 1024))
+
+        path = "contents/site/index.html"
+        fields = {"branch": branch, "message": project["results"][-1]["marker"],
+                  "content": base64.b64encode(html.encode()).decode()}
+        if len(project["results"]) == 1:
+            write("POST", "git/refs", {"ref": f"refs/heads/{branch}", "sha": project["previous"]})
+        else:
+            fields["sha"] = reader.get(f"{root}/{path}?ref={project['previous']}")["sha"]
+        if reader.get(f"{root}/git/ref/heads/{branch}")["object"]["sha"] != project["previous"]:
+            raise ValueError("Work branch moved")
+        write("PUT", path, fields)
 
     def inspect(self, project):
         repo = project["repo"]
@@ -112,7 +145,7 @@ class ProjectPilot:
             db.execute("CREATE TABLE IF NOT EXISTS pilot_projects(id TEXT PRIMARY KEY, data TEXT NOT NULL)")
             db.execute("""UPDATE pilot_projects SET data=json_set(data,'$.state','unknown',
                        '$.note','Interrupted operation. Check GitHub and Codex before taking further action.')
-                       WHERE json_extract(data,'$.state') IN ('creating','sending')""")
+                       WHERE json_extract(data,'$.state') IN ('creating','sending','publishing')""")
 
     def load(self, uid):
         with connect(self.path) as db:
@@ -132,8 +165,10 @@ class ProjectPilot:
         async def projects():
             with connect(self.path) as db:
                 rows = db.execute("SELECT data FROM pilot_projects ORDER BY rowid DESC")
-                return {"owner": self.github.owner, "template": self.github.template,
-                        "projects": [json.loads(row[0]) for row in rows]}
+                projects = [json.loads(row[0]) for row in rows]
+                for project in projects:
+                    project.pop("html", None)
+                return {"owner": self.github.owner, "template": self.github.template, "projects": projects}
 
         @router.post("/{identifier}")
         async def propose(identifier: UUID, request: Request):
@@ -167,12 +202,14 @@ class ProjectPilot:
                 project["state"] = "approved"
             elif action == "start" and state == "environment":
                 try:
-                    env = environment_reference(json.loads(body)["environment"])
+                    settings = json.loads(body)
+                    env = environment_reference(settings["environment"])
                     if not env:
                         raise ValueError()
                 except (ValueError, KeyError, TypeError, AttributeError):
                     raise HTTPException(422, "Supply the saved Codex environment for this repository.") from None
-                project.update(state="ready", environment=env, deadline=time.time() + project["minutes"] * 60)
+                project.update(state="ready", environment=env, site=settings.get("site") is True,
+                               deadline=time.time() + project["minutes"] * 60)
             elif action in ("pause", "resume", "cancel") and state not in ("complete", "cancelled"):
                 if action == "cancel":
                     project["state"] = "cancelled"
@@ -188,7 +225,7 @@ class ProjectPilot:
     async def advance(self, project):
         uid = project["id"]
         state = project["state"]
-        if project["paused"] or state not in ("approved", "ready", "waiting", "next"):
+        if project["paused"] or state not in ("approved", "ready", "waiting", "next", "generated"):
             return
         if project["template"] != self.github.template or project["repo"].split("/")[0] != self.github.owner:
             return
@@ -204,6 +241,16 @@ class ProjectPilot:
             project.update(result)
             if project["state"] == "creating":
                 project["state"] = "environment"
+            self.save(project)
+            return
+        if state == "generated":
+            project["state"] = "publishing"
+            self.save(project)
+            await asyncio.to_thread(self.github.publish_site, project, project["html"])
+            project = self.load(uid)
+            project.pop("html", None)
+            if project["state"] == "publishing":
+                project["state"] = "waiting"
             self.save(project)
             return
         if state in ("ready", "waiting"):
@@ -232,13 +279,23 @@ class ProjectPilot:
 
         task = project["tasks"][len(project["results"])]
         marker = f"AgentRelay-Task: {uuid4()}"
-        prompt = (
+        instruction = (
             f"Work only in {project['repo']}. Verify the remote matches before writing. "
             f"Use branch {project['branch']} from {project['previous']}. "
             "Stop on mismatch. Implement only the current task, test, commit and push that branch. "
             "Do not change workflows, merge, deploy, release, spend money, delete data or force push. "
             f"Include this exact line in your final commit message:\n{marker}\n"
             "Report what changed and any blockers.\n"
+        )
+        if project.get("site"):
+            instruction = (
+                "Return only a complete self-contained HTML document for site/index.html. "
+                "Start with <!doctype html> and end with </html>. No fences, explanations or external assets. "
+                "Keep the document under 14000 characters. Incorporate earlier work from this conversation. "
+                "Do not push, write files, execute commands, or use external services. The relay will commit it.\n"
+            )
+        prompt = (
+            instruction +
             f"Objective: {project['idea']}\nTarget: {project['target']}\n"
             f"Acceptance: {project['acceptance']}\nCurrent task: {task}"
         )
@@ -259,7 +316,9 @@ class ProjectPilot:
             project = self.load(uid)
             if project["state"] != "sending":
                 return
-            if isinstance(exc, DirectProblem) and exc.uncertain:
+            if isinstance(exc, DirectProblem) and exc.uncertain and project.get("site"):
+                project.update(state="unknown", note="Check Codex. The complete HTML result was not received.")
+            elif isinstance(exc, DirectProblem) and exc.uncertain:
                 project.update(state="waiting", note="Unconfirmed delivery. Checking GitHub for the task commit.")
             else:
                 reason = exc.reason if isinstance(exc, DirectProblem) else "role"
@@ -267,9 +326,18 @@ class ProjectPilot:
             self.save(project)
             return
         project = self.load(uid)
-        project["results"][-1]["reply"] = clean_text(response.get("text") or "")[:2000]
+        reply = (response.get("text") or "").strip()
         if project["state"] == "sending":
-            project["state"] = "waiting"
+            if project.get("site"):
+                if (not reply.lower().startswith("<!doctype html>") or not reply.lower().endswith("</html>")
+                        or len(reply) >= 16000 or not safe_approved_text(reply)):
+                    project.update(state="blocked", note="Codex did not return a complete, bounded HTML file.")
+                else:
+                    project["results"][-1]["reply"] = "Received site/index.html from Codex Cloud."
+                    project.update(state="generated", html=reply)
+            else:
+                project["results"][-1]["reply"] = clean_text(reply)[:2000]
+                project["state"] = "waiting"
         self.save(project)
 
     async def run(self):
@@ -281,7 +349,7 @@ class ProjectPilot:
                     await self.advance(self.load(uid))
                 except Exception as exc:
                     current = self.load(uid)
-                    if current["state"] in ("sending", "creating"):
+                    if current["state"] in ("sending", "creating", "publishing"):
                         current.update(state="unknown", note="Check Codex and GitHub. Delivery is uncertain.")
                     elif current["state"] in ("ready", "waiting"):
                         if isinstance(exc, HTTPError) or isinstance(exc.__cause__, HTTPError):

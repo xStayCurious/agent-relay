@@ -39,7 +39,9 @@ disposable project. Keep merges, deployments and releases owner-controlled.
 
 Create a short-lived [fine-grained GitHub token](https://github.com/settings/personal-access-tokens)
 for the chosen owner. Creating from a template requires Administration write
-and Contents read. Grant Actions read for build evidence. The token must cover
+and Contents read. Grant Actions read for build evidence. For the static site
+pilot, choose Contents write so the relay can create a work branch and write
+`site/index.html`. The token must cover
 the template and newly created repositories. Use a dedicated pilot owner
 because all-repositories administration access is powerful. The relay reads
 this token from a file and never passes it to Codex or the phone.
@@ -87,8 +89,11 @@ The Pi database keeps project state and known Direct session IDs.
    repository creation. Wait for **Open repository**. Enable Actions for this
    repository and confirm its branch and workflow protections.
 3. In Codex Cloud, create a saved environment scoped to that repository.
-   Verify its GitHub access supports pushing the work branch. Paste the
-   environment ID into the project and approve the backlog. The CLI exposes
+   Paste the environment ID and select **Static website only** for the
+   supplied starter. This authorizes the relay to commit one self-contained
+   HTML file per task from the Codex reply. The file must fit under 16,000
+   characters. For other targets, leave the box clear and verify the environment
+   can push the work branch directly. Approve the backlog. The CLI exposes
    no supported preflight here for checking that mapping. Verify it yourself.
 4. The Pi runs while Android is closed. Open **Projects** to review the reply,
    CI run and **Download build** link. Sign in to GitHub in the browser.
