@@ -148,7 +148,7 @@ internal class WorkspaceModel(app: Context, private val scope: CoroutineScope) {
         return null
     }
 
-    fun setTheme(value: String) {
+    fun chooseTheme(value: String) {
         theme = value
         prefs.edit().putString("theme", value).apply()
     }

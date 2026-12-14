@@ -498,7 +498,7 @@ private fun SettingsScreen(model: WorkspaceModel, openProfiles: () -> Unit, open
         Text("Appearance", style = MaterialTheme.typography.titleMedium)
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             listOf("system" to "System", "light" to "Light", "dark" to "Dark").forEach { (key, label) ->
-                FilterChip(selected = model.theme == key, onClick = { model.setTheme(key) }, label = { Text(label) })
+                FilterChip(selected = model.theme == key, onClick = { model.chooseTheme(key) }, label = { Text(label) })
             }
         }
 
