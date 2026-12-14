@@ -272,6 +272,13 @@ internal fun ProjectScreen(model: WorkspaceModel, pid: String, back: () -> Unit)
             style = MaterialTheme.typography.labelSmall)
         if (status == "uncertain") {
             project.optJSONObject("flight")?.let { Text(listOfNotNull(it.strOrNull("operation"), it.strOrNull("thread")).joinToString(" · ")) }
+            Text("Check the Codex thread and GitHub first. Retry repeats the interrupted step; Skip task drops the active task.",
+                style = MaterialTheme.typography.bodySmall)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = { send("/control", JSONObject().put("action", "retry"), "Retrying after inspection…") }) { Text("Retry") }
+                OutlinedButton(onClick = { send("/control", JSONObject().put("action", "skip"), "Skipping the active task…") }) { Text("Skip task") }
+                OutlinedButton(onClick = { send("/control", JSONObject().put("action", "stop"), "Stopping…") }) { Text("Stop") }
+            }
         } else Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             if (status in setOf("paused", "blocked", "stopped", "done")) {
                 Button(onClick = { send("/control", JSONObject().put("action", "resume"), "Resuming…") }) { Text("Resume") }

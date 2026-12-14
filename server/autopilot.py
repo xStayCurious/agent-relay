@@ -11,6 +11,7 @@ import logging
 import re
 import time
 from contextlib import suppress
+from datetime import datetime
 from typing import Literal
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
@@ -283,7 +284,7 @@ class Decision(Strict):
 
 
 class Control(Strict):
-    action: Literal["pause", "resume", "stop"]
+    action: Literal["pause", "resume", "stop", "retry", "skip"]
     max_iterations: int | None = Field(None, ge=1, le=MAX_ITERATIONS)
     max_hours: float | None = Field(None, gt=0, le=MAX_HOURS)
     autonomy: Literal["every_task", "milestones", "autonomous", "notify"] | None = None
@@ -339,6 +340,7 @@ class Autopilot:
             for (data,) in db.execute("SELECT data FROM autopilot_projects").fetchall():
                 project = json.loads(data)
                 if project.get("flight") or any(t["status"] == "working" for t in project["tasks"]):
+                    project.setdefault("frozen_from", project["status"])
                     project.update(status="uncertain", reason="Interrupted operation. Check Cloud and GitHub before starting any replacement.")
                     db.execute("UPDATE autopilot_projects SET data=? WHERE id=?", (json.dumps(project), project["id"]))
 
@@ -404,6 +406,8 @@ class Autopilot:
         self.event(project, "error", message)
 
     def pause(self, project, reason, status="paused"):
+        if status == "uncertain" and project["status"] != "uncertain":
+            project["frozen_from"] = project["status"]
         project["status"], project["reason"] = status, reason
         self.save(project)
         self.event(project, status, reason)
@@ -545,6 +549,14 @@ class Autopilot:
             project["tasks"].append(task)
         return task
 
+    @staticmethod
+    def known(project, depends, default):
+        """Keep only dependency IDs that exist; the manager may name tasks that do not."""
+        if not isinstance(depends, list):
+            return [default]
+        ids = {t["id"] for t in project["tasks"]}
+        return [d for d in depends if isinstance(d, str) and d in ids][:10]
+
     def approval(self, project, kind, text, task=None, value=None):
         item = {"id": uuid4().hex[:12], "kind": kind, "text": clip(text, 500), "task": task, "value": value,
                 "status": "pending", "at": self.clock()}
@@ -565,16 +577,28 @@ class Autopilot:
         repo = f"{owner}/{name}"
         project["flight"] = {"operation": "initialize " + repo}
         self.save(project)
-        created = await self.github.create_repo(owner, name, project["private"], project["plan"]["summary"] or project["idea"])
+        try:
+            created = await self.github.create_repo(owner, name, project["private"], project["plan"]["summary"] or project["idea"])
+        except GitHubError as exc:
+            if exc.status != 422 or not project.get("adopt"):
+                raise
+            created = await self.github.call("GET", f"/repos/{repo}")
+            made = datetime.fromisoformat(created["created_at"].replace("Z", "+00:00")).timestamp()
+            if created["private"] != project["private"] or made < project["created"] - 60:
+                raise ValueError(f"{repo} already exists and was not created by this project. Choose another name.")
+        project.pop("adopt", None)
         project.update(repository=repo, repo_id=created["id"])
         self.save(project)
         await self.github.identity(project)
-        readme =        readme = f"# {name}\n\n{project['plan']['summary'] or project['idea']}\n\nPlatform: {project['plan']['platform']}\n\nStack: {project['plan']['stack']}\n\nBuilt by AgentRelay.\n"
+        readme = f"# {name}\n\n{project['plan']['summary'] or project['idea']}\n\nPlatform: {project['plan']['platform']}\n\nStack: {project['plan']['stack']}\n\nBuilt by AgentRelay.\n"
         files = [{"path": "README.md", "content": readme}, {"path": "AGENTS.md", "content": AGENT_RULES},
                  {"path": ".github/workflows/build.yml", "content": workflow(project["plan"]["build"])}]
         for attempt in range(5):  # the auto-init commit can take a moment to appear
             try:
                 initial = await self.github.head(repo, "main")
+                with suppress(GitHubError, ValueError, KeyError):
+                    project["workflow"] = await self.github.definition(repo, initial)
+                    break  # already seeded by the interrupted attempt
                 seeded = await self.github.commit_files(repo, "main", "main", "Initialize project with AgentRelay", files, expected=initial)
                 project["workflow"] = await self.github.definition(repo, seeded)
                 break
@@ -704,35 +728,36 @@ class Autopilot:
             self.save(project)
             return
         text, task["session"] = result
-        project["flight"] = {"operation": "verify push" if push else "publish edits", "thread": task["session"]}
-        self.save(project)
-        report = extract_json(text)
-        task["summary"] = clip(report.get("summary"), 1000)
-        await gh.identity(project)
-        if await gh.head(repo, "main") != base:
-            raise ValueError("Base moved during execution")
         if push:
+            project["flight"] = {"operation": "verify push", "thread": task["session"]}
+            self.save(project)
+            report = extract_json(text)
+            task["summary"] = clip(report.get("summary"), 1000)
+            await gh.identity(project)
+            if await gh.head(repo, "main") != base:
+                raise ValueError("Base moved during execution")
             sha = report.get("sha", "")
         else:
-            changes = {}
-            if report.get("delete") or report.get("more"):
-                raise ValueError("Deletion or incomplete delivery refused")
-            for f in report.get("files", []):
-                path = f["path"]
-                if not allowed(path) or path in tree or path in changes or not isinstance(f["content"], str):
-                    raise ValueError("Expected a new safe source path")
-                changes[path] = f["content"]
-            for edit in report.get("edits", []):
-                path, old = edit["path"], edit["old"]
-                if path not in paths or not old:
-                    raise ValueError("Invalid edit target")
-                if path not in changes:
-                    changes[path] = await gh.source(repo, tree[path])
-                if changes[path].count(old) != 1:
-                    raise ValueError("Edit does not match a unique source location")
-                changes[path] = changes[path].replace(old, edit["new"], 1)
-            if not 0 < len(changes) <= 50:
-                raise ValueError("Expected 1 to 50 changes")
+            try:
+                report = extract_json(text)
+                changes = await self.changes(report, tree, paths, repo)
+            except (ValueError, KeyError, TypeError, AttributeError) as exc:
+                # Nothing was written to GitHub: send the task back instead of freezing the project.
+                self.event(project, "task", f"{task['id']}: unusable worker reply ({clip(exc, 200)}).\n{clip(text, 600)}")
+                if task["attempts"] >= 3:
+                    task["status"] = "failed"
+                    self.pause(project, f"{task['id']} returned no usable change after {task['attempts']} attempts. "
+                                        "Give feedback or resume to retry.", "blocked")
+                else:
+                    task["status"] = "fixing" if fixing else "todo"
+                    self.save(project)
+                return
+            task["summary"] = clip(report.get("summary"), 1000)
+            await gh.identity(project)
+            if await gh.head(repo, "main") != base:
+                raise ValueError("Base moved during execution")
+            project["flight"] = {"operation": "publish edits", "thread": task["session"], "branch": branch}
+            self.save(project)
             sha = await gh.commit_files(repo, branch, "main", f"{task['title']}\n\n{marker}",
                                         [{"path": p, "content": c} for p, c in changes.items()], expected=previous)
         await gh.verify_commit(project, task, sha)
@@ -748,7 +773,37 @@ class Autopilot:
         self.save(project)
         self.event(project, "pr", f"{task['id']}: https://github.com/{repo}/pull/{task['pr']} at {sha}")
 
+    async def changes(self, report, tree, paths, repo):
+        """Validate a relay-delivery reply into {path: content}; raises ValueError on anything unsafe."""
+        changes = {}
+        if report.get("delete") or report.get("more"):
+            raise ValueError("Deletion or incomplete delivery refused")
+        for f in report.get("files") or []:
+            path = f["path"]
+            if not allowed(path) or path in tree or path in changes or not isinstance(f["content"], str):
+                raise ValueError("Expected a new safe source path")
+            changes[path] = f["content"]
+        for edit in report.get("edits") or []:
+            path, old, new = edit["path"], edit["old"], edit["new"]
+            if path not in paths or not isinstance(old, str) or not old or not isinstance(new, str):
+                raise ValueError("Invalid edit target")
+            if path not in changes:
+                changes[path] = await self.github.source(repo, tree[path])
+            if changes[path].count(old) != 1:
+                raise ValueError("Edit does not match a unique source location")
+            changes[path] = changes[path].replace(old, new, 1)
+        if not 0 < len(changes) <= 50:
+            raise ValueError("Expected 1 to 50 changes")
+        return changes
+
     async def follow_ci(self, project, task):
+        if task["status"] == "merging":
+            pr = await self.github.call("GET", f"/repos/{project['repository']}/pulls/{task['pr']}")
+            if pr.get("merged") is True and pr["head"]["sha"] == task["sha"]:
+                self.merged(project, task)  # an earlier merge request succeeded
+                if not self.limit_reason(project):
+                    await self.review_progress(project, task)
+                return
         run, artifacts = await self.github.evidence(project, task)
         if not run or (run["conclusion"] == "success" and not artifacts):
             if self.clock() - task["ci_since"] > 1800:
@@ -804,16 +859,27 @@ class Autopilot:
             return
         project["flight"] = {"operation": f"merge PR #{task['pr']}", "sha": task["sha"]}
         self.save(project)
-        response = await self.github.call("PUT", f"/repos/{project['repository']}/pulls/{task['pr']}/merge",
-                                          {"merge_method": "squash", "sha": task["sha"]})
+        try:
+            response = await self.github.call("PUT", f"/repos/{project['repository']}/pulls/{task['pr']}/merge",
+                                              {"merge_method": "squash", "sha": task["sha"]})
+        except GitHubError as exc:
+            if exc.status not in (405, 409, 422):
+                raise
+            project.pop("flight", None)  # GitHub refused definitively; nothing was merged
+            task["status"] = "failed"
+            self.pause(project, f"GitHub refused to merge PR #{task['pr']} ({exc}). Resolve it on GitHub, then resume.", "blocked")
+            return
         if response.get("merged") is not True:
             raise ValueError("GitHub did not confirm the merge")
-        project.pop("flight")
+        self.merged(project, task)
+        if not self.limit_reason(project):
+            await self.review_progress(project, task)
+
+    def merged(self, project, task):
+        project.pop("flight", None)
         task["status"] = "done"
         self.save(project)
         self.event(project, "merge", f"{task['id']}: merged PR #{task['pr']}")
-        if not self.limit_reason(project):
-            await self.review_progress(project, task)
 
     async def review_progress(self, project, task):
         """Tell the manager what happened and let it adjust the backlog."""
@@ -836,7 +902,7 @@ class Autopilot:
             return
         for item in (data.get("add_tasks") or [])[:5]:
             if isinstance(item, dict):
-                self.add_task(project, item.get("title"), item.get("objective"), item.get("acceptance"), task["milestone"], depends=item.get("depends_on", [task["id"]]))
+                self.add_task(project, item.get("title"), item.get("objective"), item.get("acceptance"), task["milestone"], depends=self.known(project, item.get("depends_on"), task["id"]))
         if data.get("note"):
             self.event(project, "manager", clip(data["note"], 800))
         if data.get("done") is True:
@@ -849,8 +915,12 @@ class Autopilot:
 
     def check(self, project, kind, body):
         """Reject commands that cannot apply, so the owner gets an immediate error."""
-        if project.get("flight") and project["status"] == "uncertain":
-            raise HTTPException(409, "Inspect the interrupted operation. This project is frozen.")
+        if project["status"] == "uncertain" and kind != "control":
+            raise HTTPException(409, "Inspect the interrupted operation, then choose Retry, Skip task or Stop.")
+        if kind == "control" and project["status"] == "uncertain" and body["action"] not in {"retry", "skip", "stop"}:
+            raise HTTPException(409, "Inspect the interrupted operation, then choose Retry, Skip task or Stop.")
+        if kind == "control" and body["action"] in {"retry", "skip"} and project["status"] != "uncertain":
+            raise HTTPException(409, "Only an interrupted project can be retried or skipped")
         if kind == "answers" and project["status"] != "answering":
             raise HTTPException(409, "The manager is not waiting for answers")
         if kind == "decision" and project["status"] != "awaiting_approval":
@@ -935,6 +1005,9 @@ class Autopilot:
         if body.get("autonomy"):
             project["autonomy"] = body["autonomy"]
         action = body["action"]
+        if project["status"] == "uncertain":
+            self.resolve(project, action)
+            return
         if action == "pause" and project["status"] not in {"stopped", "done", "paused"}:
             project["resume_to"] = project["status"]
             project["status"], project["reason"] = "paused", "Paused by the owner."
@@ -960,6 +1033,26 @@ class Autopilot:
                     t["ci_since"] = self.clock()
             project["status"], project["reason"], project["resume_to"], project["error"] = target, "", None, ""
             self.event(project, "resumed", "Resumed by the owner.")
+
+    def resolve(self, project, action):
+        """The owner inspected an interrupted operation and decides how to continue."""
+        flight = project.pop("flight", None) or {}
+        origin = project.pop("frozen_from", None) or "running"
+        stuck = [t for t in project["tasks"] if t["status"] in {"working", "fixing", "ci", "merging"}]
+        if action == "stop":
+            project["status"], project["reason"] = "stopped", "Stopped by the owner after an interrupted operation."
+        else:
+            for t in stuck:
+                if t["status"] == "working":
+                    t["status"] = "fixing" if t.get("pr") and t.get("sha") else "todo"
+                if action == "skip":
+                    t["status"] = "skipped"
+            if origin == "creating_repo":
+                project["adopt"] = True  # the repository may already exist from the interrupted attempt
+            project["status"] = origin if origin in self.ACTIVE else "running"
+            project["reason"] = ""
+        project["error"], project["retry_at"] = "", 0
+        self.event(project, "resolved", f"Owner chose {action} after: {flight.get('operation', 'interrupted operation')}")
 
     def apply_feedback(self, project, body):
         task = self.add_task(project, "Owner feedback: " + body["text"].split("\n")[0][:80], body["text"],

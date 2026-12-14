@@ -168,3 +168,94 @@ def test_autopilot_pause_is_applied_between_steps_and_limits_stop_work(tmp_path)
         assert "limit" in project()["reason"].lower()
         client.post(f"/projects/{pid}/control", headers=OWNER_AUTH, json={"action": "stop"})
         wait_for(lambda: project()["status"] == "stopped")
+
+
+class FlakyCodex(FakeCodex):
+    """First task turn returns prose, the second is lost in flight; the owner then retries."""
+    def __init__(self):
+        super().__init__()
+        self.busy_once, self.task_turns = False, 0
+
+    async def project_send(self, environment, session, model, prompt, remember):
+        if "developer agent" in prompt and "CI build failed" not in prompt and "Split bill" not in prompt:
+            self.task_turns += 1
+            if self.task_turns == 1:
+                return {"text": "I could not finish, sorry."}
+            if self.task_turns == 2:
+                from dispatch_contract import SubmissionUncertain
+                raise SubmissionUncertain("lost")
+        return await super().project_send(environment, session, model, prompt, remember)
+
+
+def test_bad_reply_retries_and_owner_resolves_interrupted_turn(tmp_path):
+    path = str(tmp_path / "relay.db")
+    codex, github = FlakyCodex(), FakeGitHub()
+    pilot = Autopilot(path, codex, github, poll=0.01, backoff=0)
+    with TestClient(create_app(path, KEY, owner_key=OWNER, autopilot=pilot)) as client:
+        pid = client.post("/projects", headers=OWNER_AUTH, json={
+            "idea": "Tip", "planning": "immediate", "autonomy": "autonomous", "max_iterations": 10}).json()["id"]
+
+        def project():
+            return client.get(f"/projects/{pid}", headers=OWNER_AUTH).json()
+
+        wait_for(lambda: project()["status"] == "awaiting_approval")
+        client.post(f"/projects/{pid}/approvals/{project()['approvals'][0]['id']}", headers=OWNER_AUTH,
+                    json={"decision": "approve"})
+        wait_for(lambda: project()["status"] == "uncertain")
+        frozen = project()
+        assert frozen["flight"]["operation"] == "cloud turn" and codex.task_turns == 2
+        assert github.commits[1:] == []  # the prose reply wrote nothing and did not freeze the project
+        assert client.post(f"/projects/{pid}/control", headers=OWNER_AUTH, json={"action": "resume"}).status_code == 409
+        assert client.post(f"/projects/{pid}/feedback", headers=OWNER_AUTH, json={"text": "x"}).status_code == 409
+        assert client.post(f"/projects/{pid}/control", headers=OWNER_AUTH, json={"action": "retry"}).status_code == 202
+        wait_for(lambda: project()["status"] == "done")
+        assert [t["status"] for t in project()["tasks"]] == ["done", "done"]
+
+
+def test_restart_freezes_in_flight_work_and_unknown_dependencies_are_dropped(tmp_path):
+    path = str(tmp_path / "relay.db")
+    pilot = Autopilot(path, None)
+    pilot.initialize()
+    project = {"id": "p1", "status": "running", "tasks": [], "flight": {"operation": "merge PR #1"}}
+    pilot.save(project)
+    Autopilot(path, None).initialize()
+    frozen = pilot.load("p1")
+    assert frozen["status"] == "uncertain" and frozen["frozen_from"] == "running"
+    frozen["tasks"] = [{"id": "t1", "status": "merging", "pr": 1, "sha": "a"}]
+    pilot.resolve(frozen, "skip")
+    assert frozen["status"] == "running" and "flight" not in frozen and frozen["tasks"][0]["status"] == "skipped"
+    assert Autopilot.known(frozen, ["t1", "t9", 3], "t1") == ["t1"]
+    assert Autopilot.known(frozen, None, "t1") == ["t1"]
+
+
+def test_verify_commit_rejects_foreign_provenance():
+    import asyncio
+    import pytest
+    sha, parent = "b" * 40, "c" * 40
+    good = {"parents": [{"sha": parent}], "commit": {"message": "Task\n\nAgentRelay-m1"},
+            "files": [{"filename": "app/Main.kt", "status": "modified"}]}
+    bad = [{"parents": [{"sha": "d" * 40}]}, {"commit": {"message": "Task AgentRelay-m1 inline"}},
+           {"files": [{"filename": "app/Main.kt", "status": "removed"}]},
+           {"files": [{"filename": ".github/workflows/build.yml", "status": "modified"}]}]
+
+    class Repo(GitHub):
+        def __init__(self, commit, workflow="a" * 40):
+            self.commit, self.workflow = commit, workflow
+
+        async def call(self, method, path, body=None):
+            if "/git/ref/heads/" in path:
+                return {"object": {"sha": sha}}
+            if "/contents/" in path:
+                return {"type": "file", "sha": self.workflow}
+            return self.commit
+
+    project = {"repository": "owner/tool", "workflow": "a" * 40}
+    task = {"branch": "agent/t1-x", "previous": parent, "marker": "AgentRelay-m1"}
+    asyncio.run(Repo(good).verify_commit(project, task, sha))
+    for change in bad:
+        with pytest.raises(ValueError):
+            asyncio.run(Repo(good | change).verify_commit(project, task, sha))
+    with pytest.raises(ValueError):
+        asyncio.run(Repo(good, workflow="e" * 40).verify_commit(project, task, sha))
+    with pytest.raises(ValueError):
+        asyncio.run(Repo(good).verify_commit(project, task, "f" * 40))
