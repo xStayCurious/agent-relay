@@ -1,5 +1,53 @@
 # Resume here
 
+## Canonical Projects integration · issues #20 and #21
+
+Branch `feat/20-canonical-projects`, latest implementation `6db5df9` on consolidation
+`5818cfe`. Use `git log -1 --oneline` for the tip including this handoff. Base is
+#19 at 95c8713. #22 and #23 are superseded. Do not separately merge them or bring
+back project_pilot.py. No merge without owner approval.
+
+- Kept Claude's #23 adaptive interviews, plan, backlog, issue/PR creation, CI fixes,
+  feedback and Android Projects so there is one API and one SQLite worker.
+- Ported #22 safeguards into server/autopilot.py. Tasks depend on earlier task IDs.
+  Check repo, workflow, parent, attempt marker, branch, PR, exact push run and
+  artifact before SHA-bound squash. A lost turn or write freezes for inspection.
+- server/role_ipc.py and server/codex_cli.py give Projects a separate bounded lane
+  with same-session exclusion, 30 minute CLI, 32,768 characters and 128 KiB reply.
+  Direct stays compatible. Projects.kt displays dependencies, acceptance, evidence,
+  uncertainty and code delivery. Default relay edits use pinned source snippets and
+  exact replacements, avoiding manual Cloud environments. Optional push consumes a
+  structured commit report and requires an already authorized environment.
+- server/test_autopilot.py exercises the default lifecycle, CI repair and limits.
+  Local targeted Projects + Direct tests passed (15). No live autonomous run.
+
+### Next actions in order
+
+1. Finish approval/restart edge checks, validate long turns and negative provenance.
+2. Replace the stale setup in deploy/projects-autopilot.md with the Pi upgrade,
+   UID 10001 secret access, role update, scoped GitHub options and first pilot.
+3. Open one PR against feat/android-discovery, confirm Android and server CI,
+   link the one matching APK and notify #21. Preserve Direct and Tailscale.
+4. Owner runs a private disposable project. Direct push capability is unverified,
+   no documented headless environment creation. Existing projects need main
+   and .github/workflows/build.yml with matching push artifacts. No migration
+   from #22's experimental tables. Ambiguous operations require manual inspection.
+
+Resume in the existing checkout after checking for local changes.
+
+```bash
+git status -sb
+git fetch origin feat/20-canonical-projects
+git switch feat/20-canonical-projects
+git pull --ff-only origin feat/20-canonical-projects
+git log -3 --oneline
+gh issue view 21 --comments
+.venv/bin/python -m pytest -q server/test_autopilot.py server/test_direct.py
+gh run list --branch feat/20-canonical-projects --limit 3
+```
+
+Earlier handoffs below are historical.
+
 ## Owner-confirmed live Codex Direct
 
 On December 14, 2026, the owner confirmed live Codex Cloud creation and
