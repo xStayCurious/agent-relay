@@ -5,12 +5,12 @@ from uuid import uuid4
 import pytest
 from fastapi.testclient import TestClient
 
-from codex_cli import CodexCloud
+from codex_cli import CodexCloud, DirectProblem
 from direct import Direct, Profile
 from main import create_app
 from role_ipc import send_claude
 from test_main import AUTH, KEY, wait_for
-from test_phase2 import OWNER, OWNER_AUTH, THREAD
+from test_phase2 import OWNER, OWNER_AUTH, THREAD, fake_cli
 
 
 def test_codex_direct_start_and_continue_preserve_provider_output():
@@ -39,6 +39,32 @@ def test_codex_direct_start_and_continue_preserve_provider_output():
     assert calls[2][-3:] == ("resume", THREAD, "-")
     assert all("--env" not in args for args in calls[1:])
     assert all(reference.identifier == THREAD for reference in references)
+
+
+def test_codex_direct_logs_sanitized_failure_without_redispatch(tmp_path, caplog):
+    cli = fake_cli(
+        tmp_path,
+        "assert sys.stdin.read() == 'private-prompt'\n"
+        "with open('sends', 'a') as calls: calls.write('sent\\n')\n"
+        f"print(json.dumps({{'type': 'thread.started', 'thread_id': {THREAD!r}}}), flush=True)\n"
+        "print(json.dumps({'type': 'turn.failed', 'error': {'message': 'connection refused: private-url'}}))\n"
+        "sys.stderr.write('private-output ' * 16000)\n"
+        "sys.stderr.write('dns error: private-prompt; token=private-key\\n')\n"
+        "raise SystemExit(7)\n",
+    )
+    refs = []
+    with pytest.raises(DirectProblem) as failure:
+        asyncio.run(CodexCloud(cli, {}).direct(None, None, None, "private-prompt", refs.append))
+    assert failure.value.uncertain
+    assert (tmp_path / "sends").read_text() == "sent\n"
+    assert [ref.identifier for ref in refs] == [THREAD]
+    assert "exit=7" in caplog.text
+    assert "stderr_hints=dns" in caplog.text
+    assert "event_stage=turn-failed" in caplog.text
+    assert "event_hints=connect" in caplog.text
+    assert "thread_seen=True completed=False" in caplog.text
+    assert "private-" not in caplog.text
+    assert THREAD not in caplog.text
 
 
 def test_claude_uses_official_account_and_confirmed_existing_session():

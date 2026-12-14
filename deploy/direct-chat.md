@@ -21,6 +21,27 @@ sudo systemctl restart agentrelay-role@codex.service
 Then run the Compose build command below and install the matching APK. Your
 existing sign-in, profiles, keys, and Tailscale configuration stay in place.
 
+If Codex signs in but Direct reports **Delivery uncertain**, check
+`sudo journalctl -u agentrelay-role@codex.service -n 40 --no-pager`. CLI
+failures report the exit status, failing stage and allowlisted stderr hints.
+For Ubuntu hosts using systemd-resolved's `127.0.0.53` or `127.0.0.54` stub,
+point the pinned musl CLI at the upstream nameservers inside the Codex unit.
+This keeps the localhost and Tailscale restrictions in effect.
+
+```bash
+if awk '$1 == "nameserver" && $2 ~ /^127\.0\.0\.(53|54)$/ {found=1} END {exit !found}' /etc/resolv.conf &&
+   test -s /run/systemd/resolve/resolv.conf; then
+  sudo install -D -m 0644 deploy/systemd/codex-upstream-dns.conf \
+    /etc/systemd/system/agentrelay-role@codex.service.d/20-upstream-dns.conf
+  sudo systemctl daemon-reload
+  sudo systemctl restart agentrelay-role@codex.service
+fi
+```
+
+Restart the role when upstream DNS changes so the bind mount picks up the
+updated resolver file. Check the provider for any previous uncertain send
+before manually submitting another request.
+
 ## Set up once
 
 1. Use rootful Docker without UID remapping for the role sockets. Keep Tailscale Serve on the existing private hostname and retain the relay

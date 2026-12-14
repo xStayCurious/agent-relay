@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 import os
 import socket
 import struct
@@ -17,6 +18,7 @@ from manager import CodexManager, Plan
 from owner_actions import decode_spec
 
 MAX_FRAME = 512 * 1024
+LOG = logging.getLogger(__name__)
 
 
 def frame(data):
@@ -180,6 +182,7 @@ def service(role, config):
     async def handle(reader, writer):
         client = writer.get_extra_info("socket")
         _, uid, _ = struct.unpack("3i", client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+        method = None
         try:
             if uid != relay_uid:
                 raise NotSubmitted("Role peer is unauthorized")
@@ -246,7 +249,9 @@ def service(role, config):
             writer.write(frame({"error": "direct_problem", "reason": exc.reason, "uncertain": exc.uncertain}))
         except NotSubmitted:
             writer.write(frame({"error": "not_submitted"}))
-        except Exception:
+        except Exception as exc:
+            if role == "codex" and method == "direct_send":
+                LOG.warning("Codex Direct role IPC failure exception=%s", type(exc).__name__)
             writer.write(frame({"error": "uncertain"}))
         finally:
             try:
