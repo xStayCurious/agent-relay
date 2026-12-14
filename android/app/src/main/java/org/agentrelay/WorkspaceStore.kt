@@ -29,6 +29,11 @@ internal data class Convo(
     val model: String?,
     val updated: Long,
     val messages: List<Msg>,
+    val pinned: Boolean = false,
+    val archived: Boolean = false,
+    val unread: Boolean = false,
+    /** Native provider link the owner imported or the relay reported, if any. */
+    val link: String? = null,
 )
 
 internal data class Saved(val current: String?, val hidden: Set<String>, val convos: List<Convo>)
@@ -48,6 +53,7 @@ private fun msgOf(o: JSONObject) = Msg(
 private fun Convo.toJson() = JSONObject().put("id", id).put("title", title).put("customTitle", customTitle)
     .put("profile", profile).put("provider", provider).put("session", session ?: JSONObject.NULL)
     .put("model", model ?: JSONObject.NULL).put("updated", updated)
+    .put("pinned", pinned).put("archived", archived).put("unread", unread).put("link", link ?: JSONObject.NULL)
     .put("messages", JSONArray().also { a -> messages.forEach { a.put(it.toJson()) } })
 
 private fun convoOf(o: JSONObject): Convo {
@@ -56,6 +62,7 @@ private fun convoOf(o: JSONObject): Convo {
         o.getString("id"), o.str("title"), o.optBoolean("customTitle"), o.str("profile"), o.str("provider"),
         o.strOrNull("session"), o.strOrNull("model"), o.optLong("updated"),
         (0 until arr.length()).map { msgOf(arr.getJSONObject(it)) },
+        o.optBoolean("pinned"), o.optBoolean("archived"), o.optBoolean("unread"), o.strOrNull("link"),
     )
 }
 
