@@ -1,0 +1,12 @@
+services:
+  relay:
+    environment:
+      RELAY_PROJECT_OWNER: ${AGENTRELAY_PROJECT_OWNER:?set the GitHub owner}
+      RELAY_PROJECT_TEMPLATE: ${AGENTRELAY_PROJECT_TEMPLATE:?set owner/template}
+      RELAY_PROJECT_TOKEN_FILE: /run/secrets/project-github
+    secrets:
+      - source: project_github
+        target: project-github
+secrets:
+  project_github:
+    file: ${AGENTRELAY_PROJECT_TOKEN_FILE:?provide the private GitHub token file}

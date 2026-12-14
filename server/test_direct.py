@@ -259,3 +259,62 @@ def test_owner_can_edit_profiles_import_links_and_keep_settings_after_restart(tm
             "id": uid, "profile": "personal", "prompt": "Hello",
         }).status_code == 202
         wait_for(lambda: client.get(f"/direct/messages/{uid}", headers=OWNER_AUTH).json()["status"] == "completed")
+
+
+def test_project_pilot_approval_restart_and_artifact(tmp_path):
+    from project_pilot import ProjectPilot
+
+    class Github:
+        owner = "example"
+        template = "example/starter"
+
+        def create(self, project):
+            return {"repo_id": 123, "base": "main"}
+
+        def inspect(self, project):
+            if project["state"] == "ready":
+                return {"previous": "a" * 40, "workflow": "b" * 40}
+            return {"sha": "c" * 40, "artifact": "https://github.com/example/demo/actions/runs/1/artifacts/2"}
+
+    calls = []
+
+    class Codex:
+        async def send(self, environment, session, model, prompt, remember):
+            calls.append((environment, session))
+            remember(THREAD)
+            return {"session": THREAD, "text": "Pushed"}
+
+    path = tmp_path / "relay.db"
+    pilot = ProjectPilot(path, Github(), Codex())
+    uid = str(uuid4())
+    url = "/projects/" + uid
+    with TestClient(create_app(path, KEY, owner_key=OWNER, pilot=pilot)) as client:
+        data = dict(idea="Create a calculator", target="Browser", acceptance="Add", name="demo",
+                    tasks=["Add", "Test"], iterations=2, minutes=10)
+        assert client.post(url, json=data, headers=OWNER_AUTH).json()["state"] == "draft"
+        assert client.post(url + "/create", json={}, headers=AUTH).status_code == 403
+        assert client.post(url + "/create", json={}, headers=OWNER_AUTH).status_code == 200
+        assert client.post(url + "/create", json={}, headers=OWNER_AUTH).status_code == 409
+
+        def advance():
+            asyncio.run(pilot.advance(pilot.load(uid)))
+
+        advance()
+        assert client.post(url + "/start", json={"environment": "demo"}, headers=OWNER_AUTH).status_code == 200
+        advance()
+        client.post(url + "/pause", json={}, headers=OWNER_AUTH)
+        advance()
+        assert not calls
+        client.post(url + "/resume", json={}, headers=OWNER_AUTH)
+        advance()
+        pilot.initialize()
+        advance()
+        advance()
+        advance()
+        result = client.get("/projects", headers=OWNER_AUTH).json()["projects"][0]
+        assert result["state"] == "complete" and result["results"][1]["artifact"]
+        assert calls == [("demo", None), ("demo", THREAD)]
+        pilot.save(result | {"state": "sending"})
+        pilot.initialize()
+        advance()
+        assert pilot.load(uid)["state"] == "unknown" and len(calls) == 2

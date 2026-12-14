@@ -78,7 +78,7 @@ finish_work = dispatch.finish
 
 def create_app(path: str, key: str, provider: Provider = Mock(), *,
                planner=None, projects=None, adapters=None, github=None, owner_key=None, publisher=None,
-               runtime_mode="mock", simulator=None, probes=None, direct=None):
+               runtime_mode="mock", simulator=None, probes=None, direct=None, pilot=None):
     registry = dict(projects or {})
     adapters = dict(adapters or {})
     revisions = {project: manager.policy_revision(policy) for project, policy in registry.items()}
@@ -190,6 +190,8 @@ def create_app(path: str, key: str, provider: Provider = Mock(), *,
                 db.execute("BEGIN IMMEDIATE")
                 dispatch.recover(db, 0, startup=True)
                 db.execute("UPDATE follow_ups SET phase='unknown' WHERE phase='submitting'")
+            if pilot is not None:
+                pilot.initialize()
             app.state.worker_db_error = False
             app.state.planner_lock = asyncio.Lock()
             app.state.external_lock = asyncio.Lock()
@@ -200,9 +202,16 @@ def create_app(path: str, key: str, provider: Provider = Mock(), *,
                     LOG.error("Worker stopped unexpectedly", exc_info=worker.exception())
 
             app.state.worker.add_done_callback(report_failure)
+            if pilot is not None:
+                app.state.pilot_worker = asyncio.create_task(pilot.run())
+                app.state.pilot_worker.add_done_callback(report_failure)
             try:
                 yield
             finally:
+                if pilot is not None:
+                    app.state.pilot_worker.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await app.state.pilot_worker
                 if direct is not None:
                     await direct.close()
                 app.state.worker.cancel()
@@ -219,7 +228,7 @@ def create_app(path: str, key: str, provider: Provider = Mock(), *,
 
     @owner_routes.get("/health")
     def health():
-        if app.state.worker.done() or app.state.worker_db_error:
+        if app.state.worker.done() or app.state.worker_db_error or (pilot and app.state.pilot_worker.done()):
             raise HTTPException(503, "Worker unavailable")
         with connect(path) as db:
             db.execute("SELECT id FROM tasks LIMIT 1").fetchone()
@@ -234,7 +243,7 @@ def create_app(path: str, key: str, provider: Provider = Mock(), *,
         return Response(status_code=204)
 
     def admit_work():
-        if app.state.worker.done() or app.state.worker_db_error:
+        if app.state.worker.done() or app.state.worker_db_error or (pilot and app.state.pilot_worker.done()):
             raise HTTPException(503, "Worker unavailable")
 
     async def bounded_body(http_request):
@@ -641,6 +650,8 @@ def create_app(path: str, key: str, provider: Provider = Mock(), *,
             raise HTTPException(503, "Role isolation or socket probe failed") from None
 
     app.include_router(owner_routes)
+    if pilot is not None:
+        app.include_router(pilot.routes(authorize, require_owner, bounded_body))
     if direct is not None:
         app.include_router(direct.routes(authorize, require_owner, bounded_body))
     return app

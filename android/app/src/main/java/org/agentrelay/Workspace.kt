@@ -70,6 +70,7 @@ private fun Shell(model: WorkspaceModel) {
             Column(Modifier.fillMaxSize()) {
                 val convo = model.currentConvo
                 val title = when (screen) {
+                    "projects" -> "Projects"
                     "profiles" -> "Agent profiles"
                     "discover" -> "Discover conversations"
                     "history" -> "Local history (read-only)"
@@ -99,6 +100,7 @@ private fun Shell(model: WorkspaceModel) {
                 if (model.busy) LinearProgressIndicator(Modifier.fillMaxWidth()) else HorizontalDivider()
                 Box(Modifier.weight(1f).fillMaxWidth()) {
                     when (screen) {
+                        "projects" -> ProjectPilot(model.conn)
                         "profiles" -> ProfilesScreen(model)
                         "settings" -> SettingsScreen(model, openProfiles = { screen = "profiles" }, openLegacy = { screen = "legacy" }, done = { screen = "chat" })
                         "legacy" -> Chat()
@@ -170,6 +172,7 @@ private fun Sidebar(model: WorkspaceModel, screen: String, go: (String) -> Unit,
             }
         }
         HorizontalDivider(Modifier.padding(vertical = 4.dp))
+        NavButton("Projects", screen == "projects") { go("projects") }
         NavButton("Import conversation") { onImport() }
         NavButton("Discover conversations", screen == "discover" || screen == "history") { go("discover") }
         NavButton("Agent profiles", screen == "profiles") { go("profiles") }
