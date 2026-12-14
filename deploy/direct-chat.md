@@ -6,6 +6,21 @@ messages into existing sessions and opens the official Claude session for
 replies. Start a Claude session on Claude's site first. The CLI does not
 return the reply or create a fresh non-interactive session in this mode.
 
+## Update an existing Direct deployment
+
+Once the new revision is checked out, update the Pi’s host role code before
+rebuilding the relay with the same Direct Compose files and project name:
+
+```bash
+sudo install -o root -g root -m 0644 server/{codex_cli,direct,role_ipc}.py /opt/agentrelay/server/
+sudo systemctl restart agentrelay-role@codex.service
+# If you also enabled Claude:
+# sudo systemctl restart agentrelay-role@claude.service
+```
+
+Then run the Compose build command below and install the matching APK. Your
+existing sign-in, profiles, keys, and Tailscale configuration stay in place.
+
 ## Set up once
 
 1. Use rootful Docker without UID remapping for the role sockets. Keep Tailscale Serve on the existing private hostname and retain the relay
