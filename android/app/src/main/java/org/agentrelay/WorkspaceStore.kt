@@ -107,7 +107,10 @@ internal data class Discovered(
 
 internal data class DiscoveryPage(val items: List<Discovered>, val next: String?, val providerListing: Boolean, val source: String)
 
-internal data class CatalogModel(val id: String, val title: String, val description: String, val isDefault: Boolean)
+internal data class CatalogModel(
+    val id: String, val title: String, val description: String, val isDefault: Boolean,
+    val efforts: List<String> = emptyList(), val defaultEffort: String? = null,
+)
 
 internal data class DiscoveryCache(
     val items: Map<String, Discovered>,
@@ -133,7 +136,9 @@ internal class DiscoveryStore(context: Context) {
             }.associateBy { it.key },
             (0 until models.length()).map { i ->
                 val m = models.getJSONObject(i)
-                CatalogModel(m.str("id"), m.str("title"), m.str("description"), m.optBoolean("isDefault"))
+                CatalogModel(m.str("id"), m.str("title"), m.str("description"), m.optBoolean("isDefault"),
+                    m.optJSONArray("efforts").let { e -> if (e == null) emptyList() else (0 until e.length()).map { e.optString(it) } },
+                    m.strOrNull("defaultEffort"))
             },
             o.optLong("modelsFetched"),
             (0 until verified.length()).map { verified.getString(it) }.toSet(),
@@ -150,7 +155,8 @@ internal class DiscoveryStore(context: Context) {
                 }
             })
             .put("models", JSONArray().also { a ->
-                c.models.forEach { m -> a.put(JSONObject().put("id", m.id).put("title", m.title).put("description", m.description).put("isDefault", m.isDefault)) }
+                c.models.forEach { m -> a.put(JSONObject().put("id", m.id).put("title", m.title).put("description", m.description).put("isDefault", m.isDefault)
+                    .put("efforts", JSONArray(m.efforts)).put("defaultEffort", m.defaultEffort ?: JSONObject.NULL)) }
             })
             .put("modelsFetched", c.modelsFetched)
             .put("verified", JSONArray(c.verified.toList()))

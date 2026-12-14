@@ -43,7 +43,7 @@ internal fun WorkspaceApp(shared: String = "", consumeShared: () -> Unit = {}) {
         "dark" -> true
         else -> isSystemInDarkTheme()
     }
-    MaterialTheme(colorScheme = if (dark) darkColorScheme() else lightColorScheme()) {
+    AgentRelayTheme(dark, model.density) {
         Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) { Shell(model) }
     }
 }
@@ -601,8 +601,39 @@ private fun SettingsScreen(model: WorkspaceModel, openProfiles: () -> Unit, open
         Text("Appearance", style = MaterialTheme.typography.titleMedium)
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             listOf("system" to "System", "light" to "Light", "dark" to "Dark").forEach { (key, label) ->
-                FilterChip(selected = model.theme == key, onClick = { model.chooseTheme(key) }, label = { Text(label) })
+                FilterPill(label, model.theme == key) { model.chooseTheme(key) }
             }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            listOf("compact" to "Compact", "comfortable" to "Comfortable").forEach { (key, label) ->
+                FilterPill(label, model.density == key) { model.chooseDensity(key) }
+            }
+        }
+
+        HorizontalDivider(Modifier.padding(vertical = 8.dp))
+        Text("Project defaults", style = MaterialTheme.typography.titleMedium)
+        Text("Models and budgets every project inherits unless it sets its own.", style = MaterialTheme.typography.bodySmall)
+        if (model.connected) {
+            var defaults by remember { mutableStateOf<org.json.JSONObject?>(null) }
+            var saved by remember { mutableStateOf("") }
+            val settingsScope = rememberCoroutineScope()
+            LaunchedEffect(Unit) {
+                defaults = runCatching { model.projects("/settings") }.getOrNull()
+            }
+            val d = defaults
+            if (d == null) Text("Loading project defaults… (needs a relay with Projects model policies)", style = MaterialTheme.typography.labelSmall)
+            else PolicyEditor(model, d.optJSONObject("settings") ?: org.json.JSONObject(), null, project = false) { body ->
+                settingsScope.launch {
+                    saved = try {
+                        defaults = model.projects("/settings", body)
+                        "Defaults saved."
+                    } catch (e: Exception) {
+                        if (e is kotlinx.coroutines.CancellationException) throw e
+                        describe(e)
+                    }
+                }
+            }
+            if (saved.isNotBlank()) Text(saved, style = MaterialTheme.typography.labelSmall)
         }
 
         HorizontalDivider(Modifier.padding(vertical = 8.dp))

@@ -83,6 +83,7 @@ internal class WorkspaceModel(app: Context, private val scope: CoroutineScope) {
     var conn by mutableStateOf(Connection())
     var credentialsProblem by mutableStateOf(false)
     var theme by mutableStateOf(prefs.getString("theme", "system") ?: "system")
+    var density by mutableStateOf(prefs.getString("density", "compact") ?: "compact")
     var profiles by mutableStateOf<List<ProfileInfo>>(emptyList())
     var providers by mutableStateOf<List<String>>(emptyList())
     var convos by mutableStateOf(saved.convos)
@@ -177,6 +178,11 @@ internal class WorkspaceModel(app: Context, private val scope: CoroutineScope) {
     fun chooseTheme(value: String) {
         theme = value
         prefs.edit().putString("theme", value).apply()
+    }
+
+    fun chooseDensity(value: String) {
+        density = value
+        prefs.edit().putString("density", value).apply()
     }
 
     // ---- profiles -----------------------------------------------------------------------
@@ -531,7 +537,9 @@ internal class WorkspaceModel(app: Context, private val scope: CoroutineScope) {
                 val arr = r.optJSONArray("models") ?: JSONArray()
                 for (i in 0 until arr.length()) {
                     val o = arr.getJSONObject(i)
-                    if (o.str("id").isNotBlank()) all.add(CatalogModel(o.str("id"), o.str("title"), o.str("description"), o.optBoolean("is_default")))
+                    if (o.str("id").isNotBlank()) all.add(CatalogModel(o.str("id"), o.str("title"), o.str("description"), o.optBoolean("is_default"),
+                        o.optJSONArray("efforts").let { e -> if (e == null) emptyList() else (0 until e.length()).map { e.optString(it) } },
+                        o.strOrNull("default_effort")))
                 }
                 cursor = r.strOrNull("next_cursor")
             } while (cursor != null && ++pages < 10)
