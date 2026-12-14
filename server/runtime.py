@@ -149,6 +149,14 @@ def options(env=None):
         paths, probes = role_wiring(providers, {provider: uids[provider] for provider in providers})
         kwargs.update(direct=Direct(path, profiles, {name: DirectClient(sock) for name, sock in paths.items()}),
                       probes=probes)
+        if env.get("RELAY_PROJECT_TEMPLATE"):
+            from project_pilot import PilotGitHub, ProjectPilot
+
+            if "codex" not in providers:
+                raise ValueError("Project pilot requires the Codex Direct role")
+            token = credential(env, "RELAY_PROJECT_TOKEN", required=True, file_only=True)
+            github = PilotGitHub(env["RELAY_PROJECT_OWNER"], env["RELAY_PROJECT_TEMPLATE"], token)
+            kwargs["pilot"] = ProjectPilot(path, github, kwargs["direct"].clients["codex"])
         return path, key, kwargs
     policies = load_registry(env["RELAY_PROJECTS_FILE"])
     kwargs["projects"] = policies

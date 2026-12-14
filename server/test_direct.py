@@ -259,3 +259,122 @@ def test_owner_can_edit_profiles_import_links_and_keep_settings_after_restart(tm
             "id": uid, "profile": "personal", "prompt": "Hello",
         }).status_code == 202
         wait_for(lambda: client.get(f"/direct/messages/{uid}", headers=OWNER_AUTH).json()["status"] == "completed")
+
+
+def test_project_pilot_approval_restart_and_artifact(tmp_path):
+    from project_pilot import ProjectPilot
+
+    class Github:
+        owner = "example"
+        template = "example/starter"
+
+        def create(self, project):
+            return {"repo_id": 123, "base": "main"}
+
+        def inspect(self, project):
+            if project["state"] == "ready":
+                return {"previous": "a" * 40, "workflow": "b" * 40}
+            return {"sha": "c" * 40, "artifact": "https://github.com/example/demo/actions/runs/1/artifacts/2"}
+
+    calls = []
+
+    class Codex:
+        async def send(self, environment, session, model, prompt, remember):
+            calls.append((environment, session))
+            remember(THREAD)
+            return {"session": THREAD, "text": "Pushed"}
+
+    path = tmp_path / "relay.db"
+    pilot = ProjectPilot(path, Github(), Codex())
+    uid = str(uuid4())
+    url = "/projects/" + uid
+    with TestClient(create_app(path, KEY, owner_key=OWNER, pilot=pilot)) as client:
+        data = dict(idea="Create a calculator", target="Browser", acceptance="Add", name="demo",
+                    tasks=["Add", "Test"], iterations=2, minutes=10)
+        assert client.post(url, json=data, headers=OWNER_AUTH).json()["state"] == "draft"
+        assert client.post(url + "/create", json={}, headers=AUTH).status_code == 403
+        assert client.post(url + "/create", json={}, headers=OWNER_AUTH).status_code == 200
+        assert client.post(url + "/create", json={}, headers=OWNER_AUTH).status_code == 409
+
+        def advance():
+            asyncio.run(pilot.advance(pilot.load(uid)))
+
+        advance()
+        assert client.post(url + "/start", json={"environment": "demo"}, headers=OWNER_AUTH).status_code == 200
+        advance()
+        client.post(url + "/pause", json={}, headers=OWNER_AUTH)
+        advance()
+        assert not calls
+        client.post(url + "/resume", json={}, headers=OWNER_AUTH)
+        advance()
+        pilot.initialize()
+        advance()
+        advance()
+        advance()
+        result = client.get("/projects", headers=OWNER_AUTH).json()["projects"][0]
+        assert result["state"] == "complete" and result["results"][1]["artifact"]
+        assert calls == [("demo", None), ("demo", THREAD)]
+        pilot.save(result | {"state": "sending"})
+        pilot.initialize()
+        advance()
+        assert pilot.load(uid)["state"] == "unknown" and len(calls) == 2
+
+
+def test_pilot_requires_matching_commit_and_build(monkeypatch):
+    from project_pilot import PilotGitHub
+
+    sha, previous = "c" * 40, "a" * 40
+    data = {
+        "repos/example/demo": {"full_name": "example/demo", "private": True, "id": 1, "default_branch": "main"},
+        "repos/example/demo/git/ref/heads/work": {"object": {"sha": sha}},
+        f"repos/example/demo/commits/{sha}": {"commit": {"message": "Unrelated"}},
+        f"repos/example/demo/compare/{previous}...{sha}?per_page=100": {
+            "status": "ahead", "merge_base_commit": {"sha": previous}},
+        f"repos/example/demo/contents/.github/workflows/agentrelay.yml?ref={sha}": {"sha": "b" * 40},
+        f"repos/example/demo/actions/workflows/agentrelay.yml/runs?head_sha={sha}&event=push&per_page=100": {
+            "workflow_runs": [{"id": 44, "head_sha": sha, "head_branch": "work", "head_repository": {"id": 1},
+                               "status": "completed", "event": "push", "conclusion": "success"}]},
+        "repos/example/demo/actions/runs/44/artifacts?per_page=100": {
+            "artifacts": [{"id": 7, "name": "agentrelay-build", "expired": False, "size_in_bytes": 123}]},
+    }
+    monkeypatch.setattr("project_pilot.GitHubReader.get", lambda self, path: data[path])
+    github = PilotGitHub("example", "example/template", "test")
+    project = dict(repo="example/demo", repo_id=1, base="main", state="waiting", branch="work",
+                   previous=previous, workflow="b" * 40, results=[{"marker": "AgentRelay-Task: abc"}])
+    assert github.inspect(project) is None
+    data[f"repos/example/demo/commits/{sha}"]["commit"]["message"] = "Build\nAgentRelay-Task: abc"
+    assert github.inspect(project)["artifact"] == "https://github.com/example/demo/actions/runs/44/artifacts/7"
+
+
+def test_static_project_handoff_waits_for_resume_and_never_runs_html(tmp_path):
+    from project_pilot import ProjectPilot
+
+    published = []
+    html = "<!doctype html><html><body>Calculator</body></html>"
+
+    class Codex:
+        async def send(self, environment, session, model, prompt, remember):
+            assert "Do not push" in prompt
+            remember(THREAD)
+            return {"text": html}
+
+    github = SimpleNamespace(owner="example", template="example/demo",
+                             publish_site=lambda project, content: published.append(content))
+    pilot = ProjectPilot(tmp_path / "relay.db", github, Codex())
+    pilot.initialize()
+    uid = str(uuid4())
+    project = dict(id=uid, state="next", paused=False, site=True, tasks=["Add"],
+                   results=[], repo="example/test", branch="work", previous="a" * 40,
+                   template=github.template, idea="Calculator", target="Web", acceptance="Add",
+                   thread=None, environment="sample")
+    from dispatch import connect
+    import json
+    with connect(pilot.path) as db:
+        db.execute("INSERT INTO pilot_projects VALUES (?,?)", (uid, json.dumps(project)))
+    asyncio.run(pilot.advance(project))
+    result = pilot.load(uid)
+    assert result["state"] == "generated" and not published
+    asyncio.run(pilot.advance(result | {"paused": True}))
+    assert not published
+    asyncio.run(pilot.advance(result))
+    assert pilot.load(uid)["state"] == "waiting" and published == [html]
