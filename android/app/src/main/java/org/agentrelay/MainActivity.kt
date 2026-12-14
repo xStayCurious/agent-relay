@@ -23,12 +23,12 @@ import javax.net.ssl.HttpsURLConnection
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContent { MaterialTheme { Chat() } }
+        setContent { WorkspaceApp() }
     }
 }
 
 @Composable
-private fun Chat() {
+internal fun Chat() {
     val context = LocalContext.current
     val store = remember { ConnectionStore(context) }
     val saved = remember { runCatching { store.read() } }
