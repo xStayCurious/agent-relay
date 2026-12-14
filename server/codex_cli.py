@@ -16,8 +16,8 @@ from uuid import UUID
 from dispatch_contract import (ExternalRef, NotSubmitted, Reconciliation, ReconciliationStatus,
                                validate_spec)
 
-MAX_OUTPUT = 512 * 1024
-MAX_LINE = 64 * 1024
+MAX_OUTPUT = 4 * 1024 * 1024
+MAX_LINE = 1024 * 1024
 MAX_STDERR = 16 * 1024
 VERSION = "codex-cli 0.177.4"
 LOCAL_SOURCES = ("cli", "vscode", "exec", "appServer")
@@ -132,7 +132,7 @@ class CodexCLI:
         self.validate_boundary()
         if not all(path.is_absolute() for path in (self.executable, self.home, self.cwd)):
             raise CLIError("CLI paths must be absolute")
-        if not 0 < self.timeout <= 120:
+        if not 0 < self.timeout <= 1800:
             raise CLIError("Invalid CLI timeout")
         # A dedicated CLI home and fixed environment exclude the relay key, other
         # provider homes, GitHub access and inference API credentials.
@@ -343,7 +343,7 @@ class CodexCloud:
             raise CLIError("Cloud did not report a thread reference")
         return reference
 
-    async def direct(self, environment, session, model, prompt, remember):
+    async def direct(self, environment, session, model, prompt, remember, *, project=False):
         try:
             if not session and environment and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", environment):
                 raise CLIError("Invalid saved environment")
@@ -383,7 +383,9 @@ class CodexCloud:
             if kind == "item.completed":
                 item = event.get("item")
                 if isinstance(item, dict) and item.get("type") == "agent_message" and isinstance(item.get("text"), str):
-                    reply = item["text"][:16000]
+                    if project and len(item["text"].encode()) > 128 * 1024:
+                        raise CLIError("Project response exceeds 128 KiB")
+                    reply = item["text"] if project else item["text"][:16000]
             if kind == "turn.completed":
                 event_stage = "turn-completed"
                 completed = True

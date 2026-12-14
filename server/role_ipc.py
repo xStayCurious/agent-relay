@@ -8,7 +8,7 @@ import re
 import socket
 import struct
 import sys
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 
 from codex_cli import (CLIError, LOCAL_SOURCES, CodexCLI, CodexCloud, DirectProblem,
@@ -19,7 +19,7 @@ from dispatch_contract import (safe_approved_text, ExternalRef, NotSubmitted, Re
 from manager import CodexManager, Plan
 from owner_actions import decode_spec
 
-MAX_FRAME = 512 * 1024
+MAX_FRAME = 1024 * 1024
 LOG = logging.getLogger(__name__)
 
 
@@ -28,7 +28,7 @@ def frame(data):
 
 
 async def exchange(path, request, on_reference=lambda ref: None):
-    async with asyncio.timeout(245):
+    async with asyncio.timeout(1860 if request.get("method") == "project_send" else 245):
         reader, writer = await asyncio.open_unix_connection(path, limit=MAX_FRAME)
         try:
             encoded = frame(request)
@@ -117,6 +117,11 @@ class DirectClient:
         async with asyncio.timeout(25):
             return await exchange(self.path, {"method": "direct_discover", "operation": operation,
                                               "cursor": cursor, "query": query, "thread": thread})
+
+    async def project_send(self, environment, session, model, prompt, remember):
+        return await exchange(self.path, {"method": "project_send", "environment": environment,
+                                          "session": session, "model": model, "prompt": prompt},
+                              on_reference=lambda ref: remember(ref.identifier))
 
     async def send(self, environment, session, model, prompt, remember):
         return await exchange(self.path, {"method": "direct_send", "environment": environment,
@@ -279,11 +284,13 @@ def service(role, config):
         cloud = CodexCloud(cli, {int(repo): env for repo, env in config.get("environments", {}).items()})
     lock = asyncio.Lock()
     discovery_lock = asyncio.Lock()
+    project_lock = asyncio.Lock()
+    sessions = set()
 
     async def handle(reader, writer):
         client = writer.get_extra_info("socket")
         _, uid, _ = struct.unpack("3i", client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
-        method = None
+        method = claimed = None
         try:
             if uid != relay_uid:
                 raise NotSubmitted("Role peer is unauthorized")
@@ -300,10 +307,12 @@ def service(role, config):
                 async with discovery_lock, asyncio.timeout(24):
                     writer.write(frame({"value": await discover_codex(cli, data)}))
                 return
-            if lock.locked() or not enabled:
+            project = method == "project_send" and role == "codex"
+            lane = project_lock if project else lock
+            if lane.locked() or not enabled:
                 raise NotSubmitted("Role is unavailable")
-            async with lock, asyncio.timeout(240):
-                if method in {"direct_check", "direct_send"} and role in {"codex", "claude"}:
+            async with lane, asyncio.timeout(1840 if project else 240):
+                if project or (method in {"direct_check", "direct_send"} and role in {"codex", "claude"}):
                     if config.get("enable_direct") is not True:
                         raise NotSubmitted("Direct role is disabled")
                     if method == "direct_check":
@@ -311,15 +320,28 @@ def service(role, config):
                         value = {"status": "signed_in"}
                     else:
                         prompt = data.get("prompt")
-                        if not safe_approved_text(prompt) or not prompt.strip() or len(prompt) > 4000:
+                        if not safe_approved_text(prompt) or not prompt.strip() or len(prompt) > (32768 if project else 4000):
                             raise NotSubmitted("Invalid prompt")
                         session = session_reference(role, data.get("session"))
                         if role == "claude":
                             value = await send_claude(cli, session, prompt)
                         else:
-                            value = await cloud.direct(
+                            if session:
+                                if session in sessions:
+                                    raise NotSubmitted("Conversation is busy")
+                                claimed = session
+                                sessions.add(session)
+
+                            def observed(ref):
+                                nonlocal claimed
+                                claimed = ref.identifier
+                                sessions.add(claimed)
+                                writer.write(frame({"reference": asdict(ref)}))
+
+                            worker = CodexCloud(replace(cli, timeout=1800), {}) if project else cloud
+                            value = await worker.direct(
                                 data.get("environment"), session, data.get("model"), prompt,
-                                lambda ref: writer.write(frame({"reference": asdict(ref)})),
+                                observed, project=project,
                             )
                 elif role == "manager" and method == "propose":
                     from types import SimpleNamespace
@@ -361,6 +383,7 @@ def service(role, config):
                 LOG.warning("Codex Direct role IPC failure exception=%s", type(exc).__name__)
             writer.write(frame({"error": "uncertain"}))
         finally:
+            sessions.discard(claimed)
             try:
                 await writer.drain()
             except OSError:

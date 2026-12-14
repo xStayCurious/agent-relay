@@ -32,6 +32,7 @@ private val STATUS_TEXT = mapOf(
     "running" to "Agents are working",
     "paused" to "Paused",
     "blocked" to "Blocked",
+    "uncertain" to "Inspect Cloud and GitHub",
     "stopped" to "Stopped",
     "done" to "Done",
 )
@@ -143,6 +144,7 @@ internal fun NewProjectScreen(model: WorkspaceModel, created: (String) -> Unit, 
     var hours by rememberSaveable { mutableStateOf("8") }
     var owner by rememberSaveable { mutableStateOf("") }
     var private by rememberSaveable { mutableStateOf(true) }
+    var delivery by rememberSaveable { mutableStateOf("relay") }
     var repository by rememberSaveable { mutableStateOf("") }
     var login by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
@@ -167,6 +169,9 @@ internal fun NewProjectScreen(model: WorkspaceModel, created: (String) -> Unit, 
                 Text(if (private) "  Private repository" else "  Public repository")
             }
         }
+        Choice("Code delivery", listOf("relay" to "Relay edits", "push" to "Agent push"), delivery) { delivery = it }
+        Text(if (delivery == "relay") "Default Codex Cloud environment. Selected source files go to Codex for editing."
+             else "Requires a repository environment with branch push access. Experimental.", style = MaterialTheme.typography.bodySmall)
         Choice("Policy", listOf("rapid" to "Rapid prototype", "balanced" to "Balanced", "production" to "Production-ready"), policy) { policy = it }
         Choice("Planning", listOf("immediate" to "Start immediately", "essential" to "Essential questions",
             "interview" to "Detailed interview", "approval" to "Plan approval"), planning) { planning = it }
@@ -194,7 +199,7 @@ internal fun NewProjectScreen(model: WorkspaceModel, created: (String) -> Unit, 
                         error = ""
                         try {
                             val body = JSONObject().put("idea", idea.trim()).put("mode", mode).put("policy", policy)
-                                .put("planning", planning).put("autonomy", autonomy)
+                                .put("delivery", delivery).put("planning", planning).put("autonomy", autonomy)
                                 .put("max_iterations", (iterations.toIntOrNull() ?: 10).coerceIn(1, 60))
                                 .put("max_hours", (hours.toDoubleOrNull() ?: 8.0).coerceIn(0.5, 72.0))
                                 .put("private", private)
@@ -257,7 +262,7 @@ internal fun ProjectScreen(model: WorkspaceModel, pid: String, back: () -> Unit)
         }
         val status = project.str("status")
         Text(project.str("title"), style = MaterialTheme.typography.titleLarge)
-        Text(statusText(status) + project.str("reason").takeIf { it.isNotBlank() && status in setOf("paused", "blocked", "stopped", "done") }?.let { " — $it" }.orEmpty(),
+        Text(statusText(status) + project.str("reason").takeIf { it.isNotBlank() && status in setOf("paused", "blocked", "stopped", "done", "uncertain") }?.let { " — $it" }.orEmpty(),
             color = statusColor(status), style = MaterialTheme.typography.titleSmall)
         if (project.str("error").isNotBlank()) Text(project.str("error"), style = MaterialTheme.typography.bodySmall)
         project.strOrNull("repository")?.let { repo ->
@@ -265,7 +270,9 @@ internal fun ProjectScreen(model: WorkspaceModel, pid: String, back: () -> Unit)
         }
         Text("${project.optInt("iterations")}/${project.optInt("max_iterations")} iterations · ${project.str("policy")} · autonomy: ${project.str("autonomy").replace('_', ' ')}",
             style = MaterialTheme.typography.labelSmall)
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (status == "uncertain") {
+            project.optJSONObject("flight")?.let { Text(listOfNotNull(it.strOrNull("operation"), it.strOrNull("thread")).joinToString(" · ")) }
+        } else Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             if (status in setOf("paused", "blocked", "stopped", "done")) {
                 Button(onClick = { send("/control", JSONObject().put("action", "resume"), "Resuming…") }) { Text("Resume") }
             } else {
@@ -339,6 +346,7 @@ internal fun ProjectScreen(model: WorkspaceModel, pid: String, back: () -> Unit)
             builds.take(5).forEach { b ->
                 OutlinedCard(Modifier.fillMaxWidth()) {
                     Column(Modifier.padding(10.dp)) {
+                        Text("Verified commit " + b.str("sha").take(12), style = MaterialTheme.typography.labelSmall)
                         Text("${b.str("task")}: ${b.str("title")}", fontWeight = FontWeight.Medium)
                         Text("CI passed · PR #${b.optInt("pr")} · ${secondsAgo(b.optDouble("at", 0.0))}", style = MaterialTheme.typography.labelSmall)
                         b.optJSONArray("artifacts").objects().forEach { art ->
@@ -408,6 +416,11 @@ private fun TaskRow(repo: String?, t: JSONObject) {
                 } + (t.optInt("attempts").takeIf { it > 1 }?.let { " · attempt $it" } ?: ""),
                 style = MaterialTheme.typography.labelSmall,
             )
+            t.optJSONArray("depends_on")?.let { deps ->
+                if (deps.length() > 0) Text("Requires " + (0 until deps.length()).joinToString { deps.optString(it) })
+            }
+            Text(t.str("objective"), style = MaterialTheme.typography.bodySmall)
+            Text(t.str("acceptance"), style = MaterialTheme.typography.bodySmall)
             if (t.str("summary").isNotBlank()) Text(t.str("summary"), style = MaterialTheme.typography.bodySmall, maxLines = 3, overflow = TextOverflow.Ellipsis)
             Row {
                 if (repo != null && t.optInt("pr") > 0) {

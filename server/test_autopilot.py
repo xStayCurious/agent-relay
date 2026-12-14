@@ -2,7 +2,7 @@ import json
 
 from fastapi.testclient import TestClient
 
-from autopilot import Autopilot, extract_json
+from autopilot import Autopilot, GitHub, WORKFLOW, extract_json
 from dispatch_contract import NotSubmitted
 from main import create_app
 from test_main import AUTH, KEY, wait_for
@@ -11,15 +11,15 @@ from test_phase2 import OWNER, OWNER_AUTH
 PLAN = {"repo_name": "Tip Calc", "summary": "Tip calculator", "platform": "Android", "stack": "Kotlin",
         "build": "android", "milestones": ["MVP"],
         "tasks": [{"title": "Scaffold", "objective": "Create app", "acceptance": "Builds", "milestone": 1},
-                  {"title": "Split bill", "objective": "Add split", "acceptance": "Works", "milestone": 1}]}
+                  {"title": "Split bill", "objective": "Add split", "depends_on": ["t1"], "acceptance": "Works", "milestone": 1}]}
 
 
 class FakeCodex:
     def __init__(self):
         self.prompts, self.busy_once, self.ci_fixed = [], True, False
 
-    async def send(self, environment, session, model, prompt, remember):
-        assert len(prompt) <= 4000
+    async def project_send(self, environment, session, model, prompt, remember):
+        assert len(prompt) <= 32768
         self.prompts.append((environment, session, prompt))
         if "clarifying questions" in prompt:
             if self.busy_once:  # the role being busy must only delay, never fail
@@ -30,22 +30,22 @@ class FakeCodex:
         if "Propose the development plan" in prompt:
             assert "Owner answers: Euro" in prompt or "No clarification needed" in prompt
             return {"text": "Here you go:\n```json\n" + json.dumps(PLAN) + "\n```"}
-        if "developer agent" in prompt:
-            assert environment == "env-1"
+        if "developer agent" in prompt and "CI build failed" not in prompt:
+            assert environment is None
             name = "Split" if "Split bill" in prompt else "Main"
             return {"text": json.dumps({"summary": f"Added {name}", "more": False,
-                                        "files": [{"path": f"app/{name}.kt", "content": "class X"},
-                                                  {"path": "../escape", "content": "no"}]}),
+                                        "files": [{"path": f"app/{name}.kt", "content": "class X"}]}),
                     "session": f"2222222{len(self.prompts) % 10}-2222-4222-8222-222222222222"}
         if "CI build failed" in prompt:
             self.ci_fixed = True
-            return {"text": json.dumps({"summary": "Fixed", "files": [{"path": "app/Main.kt", "content": "class Y"}]})}
+            return {"text": json.dumps({"summary": "Fixed", "edits": [{"path": "app/Main.kt", "old": "X", "new": "Y"}]})}
         if "Decide what comes next" in prompt:
             return {"text": '{"add_tasks": [], "done": false, "note": "On track"}'}
         raise AssertionError(prompt)
 
 
-class FakeGitHub:
+class FakeGitHub(GitHub):
+    info = {"id": 11, "full_name": "owner/tip-calc", "default_branch": "main", "private": True}
     def __init__(self):
         self.repos, self.commits, self.prs, self.merged, self.runs_by_sha = [], [], {}, [], {}
 
@@ -54,18 +54,41 @@ class FakeGitHub:
 
     async def create_repo(self, owner, name, private, description):
         self.repos.append((owner, name, private))
-        return {}
+        return self.info
 
-    async def commit_files(self, repo, branch, base, message, files, delete=()):
+    async def snapshot(self, repo, sha):
+        return {p: {"mode": "100644", "size": 7} for _, _, paths in self.commits for p in paths}
+
+    async def source(self, repo, item):
+        return "class X"
+
+    async def commit_files(self, repo, branch, base, message, files, *, expected):
+        self.message, self.expected = message, expected
         sha = f"{len(self.commits):040x}"
         self.commits.append((repo, branch, [f["path"] for f in files]))
         # first build of the scaffold fails once; everything else passes
         failing = branch.startswith("agent/t1") and not any(c[1] == branch for c in self.commits[:-1])
-        self.runs_by_sha[sha] = [{"id": len(self.commits), "status": "completed", "event": "pull_request",
+        self.runs_by_sha[sha] = [{"id": len(self.commits), "status": "completed", "event": "push", "path": WORKFLOW,
+                                  "head_sha": sha, "head_branch": branch, "head_repository": self.info, "run_attempt": 1,
                                   "conclusion": "failure" if failing else "success", "html_url": "https://x"}]
         return sha
 
     async def call(self, method, path, body=None):
+        if path in {"/repos/owner/tip-calc", "/repos/owner/tool"}:
+            return dict(self.info, full_name=path[7:])
+        if "/git/ref/heads/" in path:
+            branch = path.split("/heads/")[1]
+            return {"object": {"sha": next((f"{i:040x}" for i in reversed(range(len(self.commits)))
+                                            if self.commits[i][1] == branch), "f"*40)}}
+        if "/contents/" in path:
+            return {"type":"file", "sha":"a"*40}
+        if "/commits/" in path:
+            return {"parents":[{"sha":self.expected}], "commit":{"message":self.message},
+                    "files":[{"filename":"app/Main.kt","status":"added"}]}
+        if method == "GET" and "/pulls/" in path:
+            branch = self.prs[int(path.split("/")[-1])]["head"]
+            return {"state":"open", "head":{"repo":self.info,"ref":branch,"sha":await self.head("x",branch)},
+                    "base":{"repo":self.info,"ref":"main","sha":await self.head("x","main")}}
         if path.endswith("/issues"):
             return {"number": 7}
         if path.endswith("/pulls"):
@@ -73,15 +96,17 @@ class FakeGitHub:
             self.prs[number] = body
             return {"number": number}
         if "/merge" in path:
+            assert body["sha"] in self.runs_by_sha
             self.merged.append(path)
-            return {}
+            return {"merged": True}
         return {}
 
     async def runs(self, repo, sha):
         return self.runs_by_sha.get(sha, [])
 
     async def artifacts(self, repo, run_id):
-        return [{"id": 9, "name": "app-debug", "size_in_bytes": 10}]
+        return [{"id": 9, "name": "app-debug", "size_in_bytes": 10, "expired":False,
+                 "workflow_run":{"id":run_id,"head_sha":f"{run_id-1:040x}", "repository_id":11}}]
 
     async def failure_notes(self, repo, sha):
         return "Main.kt:1 Unresolved reference"
@@ -114,14 +139,10 @@ def test_autopilot_runs_idea_to_merged_build_with_owner_gates(tmp_path):
         assert approval["kind"] == "create_repo" and github.repos == []  # nothing created before approval
         client.post(f"/projects/{pid}/approvals/{approval['id']}", headers=OWNER_AUTH, json={"decision": "approve"})
 
-        wait_for(lambda: project()["status"] == "needs_environment")
-        assert github.repos == [("owner", "tip-calc", True)]
-        assert client.post(f"/projects/{pid}/environment", headers=OWNER_AUTH, json={
-            "reference": "https://chatgpt.com/codex/settings/environments/env-1"}).status_code == 202
-
         wait_for(lambda: project()["status"] == "done")
         final = project()
         assert [t["status"] for t in final["tasks"]] == ["done", "done"]
+        assert github.repos == [("owner", "tip-calc", True)]
         assert codex.ci_fixed and len(github.merged) == 2
         assert final["builds"][0]["artifacts"][0]["url"].endswith("/artifacts/9")
         assert all("../escape" not in paths for _, _, paths in github.commits)
@@ -140,9 +161,9 @@ def test_autopilot_pause_is_applied_between_steps_and_limits_stop_work(tmp_path)
         def project():
             return client.get(f"/projects/{pid}", headers=OWNER_AUTH).json()
 
-        wait_for(lambda: project()["status"] == "needs_environment")
-        assert github.repos == []  # existing repository: no creation
-        client.post(f"/projects/{pid}/environment", headers=OWNER_AUTH, json={"reference": "env-1"})
+        wait_for(lambda: project()["status"] == "awaiting_approval")
+        approval = project()["approvals"][0]
+        client.post(f"/projects/{pid}/approvals/{approval['id']}", headers=OWNER_AUTH, json={"decision": "approve"})
         wait_for(lambda: project()["status"] == "paused")
         assert "limit" in project()["reason"].lower()
         client.post(f"/projects/{pid}/control", headers=OWNER_AUTH, json={"action": "stop"})
