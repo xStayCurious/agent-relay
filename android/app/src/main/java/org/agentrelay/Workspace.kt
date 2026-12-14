@@ -19,17 +19,25 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 @Composable
-internal fun WorkspaceApp() {
+internal fun WorkspaceApp(shared: String = "", consumeShared: () -> Unit = {}) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val model = remember { WorkspaceModel(context.applicationContext, scope) }
+    LaunchedEffect(shared) {
+        if (shared.isNotBlank()) {
+            model.pendingImport = sharedReference(shared)
+            consumeShared()
+        }
+    }
     val dark = when (model.theme) {
         "light" -> false
         "dark" -> true
@@ -45,13 +53,18 @@ private fun Shell(model: WorkspaceModel) {
     var screen by rememberSaveable { mutableStateOf(if (model.connected) "chat" else "settings") }
     val drawer = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
+    var importing by remember { mutableStateOf(false) }
+    if (importing || model.pendingImport.isNotBlank()) {
+        val close = { importing = false; model.pendingImport = "" }
+        ImportDialog(model, model.pendingImport, onDone = { close(); screen = "chat"; scope.launch { drawer.close() } }, onDismiss = close)
+    }
     BackHandler(enabled = screen != "chat" || drawer.isOpen) {
         if (drawer.isOpen) scope.launch { drawer.close() } else screen = "chat"
     }
     BoxWithConstraints(Modifier.fillMaxSize().safeDrawingPadding()) {
         val wide = maxWidth >= 840.dp
         val sidebar: @Composable () -> Unit = {
-            Sidebar(model, screen, go = { screen = it; scope.launch { drawer.close() } })
+            Sidebar(model, screen, go = { screen = it; scope.launch { drawer.close() } }, onImport = { importing = true })
         }
         val content: @Composable () -> Unit = {
             Column(Modifier.fillMaxSize()) {
@@ -63,7 +76,7 @@ private fun Shell(model: WorkspaceModel) {
                     else -> convo?.title ?: "AgentRelay"
                 }
                 Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                    if (!wide) TextButton(onClick = { scope.launch { drawer.open() } }) { Text("☰", fontSize = 20.sp) }
+                    if (!wide) TextButton(onClick = { scope.launch { drawer.open() } }) { Text("\u2630", fontSize = 20.sp) }
                     Text(
                         title,
                         style = MaterialTheme.typography.titleMedium,
@@ -73,10 +86,12 @@ private fun Shell(model: WorkspaceModel) {
                     )
                     if (screen == "chat" && convo != null) {
                         Text(providerLabel(convo.provider), style = MaterialTheme.typography.labelMedium, modifier = Modifier.padding(end = 4.dp))
-                        if (convo.provider == "claude" && convo.session != null) {
+                        val link = model.nativeLink(convo)
+                        if (link != null) {
                             val ctx = LocalContext.current
-                            TextButton(onClick = { openWebLink(ctx, "https://claude.ai/code/${convo.session}") }) { Text("Open ↗") }
+                            TextButton(onClick = { openWebLink(ctx, link) }) { Text("Open \u2197") }
                         }
+                        ConvoMenu(model, convo)
                     }
                 }
                 if (model.busy) LinearProgressIndicator(Modifier.fillMaxWidth()) else HorizontalDivider()
@@ -102,16 +117,20 @@ private fun ago(ms: Long): String =
     if (ms <= 0L) "" else DateUtils.getRelativeTimeSpanString(ms, System.currentTimeMillis(), DateUtils.MINUTE_IN_MILLIS).toString()
 
 @Composable
-private fun Sidebar(model: WorkspaceModel, screen: String, go: (String) -> Unit) {
+private fun Sidebar(model: WorkspaceModel, screen: String, go: (String) -> Unit, onImport: () -> Unit) {
     var query by rememberSaveable { mutableStateOf("") }
     var renaming by remember { mutableStateOf<Convo?>(null) }
     var removing by remember { mutableStateOf<Convo?>(null) }
-    var importing by remember { mutableStateOf(false) }
+    var provider by rememberSaveable { mutableStateOf("all") }
+    var showArchived by rememberSaveable { mutableStateOf(false) }
     val q = query.trim()
-    val list = remember(model.convos, q) {
-        model.convos.filter { c -> q.isEmpty() || c.title.contains(q, true) || c.messages.any { it.text.contains(q, true) } }
-            .sortedByDescending { it.updated }
+    val list = remember(model.convos, q, provider) {
+        model.convos.filter { c ->
+            (provider == "all" || c.provider == provider) &&
+                (q.isEmpty() || c.title.contains(q, true) || c.session?.contains(q, true) == true || c.messages.any { it.text.contains(q, true) })
+        }.sortedByDescending { it.updated }
     }
+    val sections = remember(list) { sectionsOf(list) }
     Column(Modifier.fillMaxHeight().padding(12.dp)) {
         Text("AgentRelay", style = MaterialTheme.typography.titleLarge, modifier = Modifier.padding(horizontal = 4.dp, vertical = 8.dp))
         Button(onClick = { model.newChat(); go("chat") }, modifier = Modifier.fillMaxWidth()) { Text("+  New chat") }
@@ -120,38 +139,34 @@ private fun Sidebar(model: WorkspaceModel, screen: String, go: (String) -> Unit)
             placeholder = { Text("Search conversations") },
             modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
         )
-        LazyColumn(Modifier.weight(1f).padding(top = 8.dp)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(top = 4.dp)) {
+            listOf("all" to "All", "codex" to "Codex", "claude" to "Claude").forEach { (key, label) ->
+                FilterChip(selected = provider == key, onClick = { provider = key }, label = { Text(label) })
+            }
+        }
+        LazyColumn(Modifier.weight(1f)) {
             if (list.isEmpty()) item { Text("No conversations", Modifier.padding(8.dp), style = MaterialTheme.typography.bodySmall) }
-            items(list, key = { it.id }) { c ->
-                val selected = c.id == model.currentId && screen == "chat"
-                var menu by remember { mutableStateOf(false) }
-                Row(
-                    Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
-                        .background(if (selected) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent)
-                        .clickable { model.select(c.id); go("chat") }
-                        .padding(start = 12.dp, top = 8.dp, bottom = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text(c.title, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium)
-                        val running = c.messages.any { it.status == "sending" || it.status == "processing" }
-                        Text(
-                            listOf(providerLabel(c.provider), if (running) "● running" else ago(c.updated)).filter { it.isNotBlank() }.joinToString(" · "),
-                            style = MaterialTheme.typography.labelSmall,
-                        )
-                    }
-                    Box {
-                        Text("⋮", fontSize = 18.sp, modifier = Modifier.clickable { menu = true }.padding(horizontal = 12.dp, vertical = 4.dp))
-                        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                            DropdownMenuItem(text = { Text("Rename") }, onClick = { menu = false; renaming = c })
-                            DropdownMenuItem(text = { Text("Remove from list") }, onClick = { menu = false; removing = c })
-                        }
-                    }
+            sections.forEach { (name, convos) ->
+                val archived = name == "Archived"
+                val open = !archived || showArchived || q.isNotEmpty()
+                item(key = "section-$name") {
+                    Text(
+                        if (archived) "Archived (${convos.size}) " + if (open) "\u25be" else "\u25b8" else name,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.fillMaxWidth()
+                            .then(if (archived) Modifier.clickable { showArchived = !showArchived } else Modifier)
+                            .padding(start = 12.dp, top = 12.dp, bottom = 4.dp),
+                    )
+                }
+                if (open) items(convos, key = { it.id }) { c ->
+                    ConvoRow(model, c, c.id == model.currentId && screen == "chat", onOpen = { model.select(c.id); go("chat") },
+                        onRename = { renaming = c }, onRemove = { removing = c })
                 }
             }
         }
         HorizontalDivider(Modifier.padding(vertical = 4.dp))
-        NavButton("Import conversation") { importing = true }
+        NavButton("Import conversation") { onImport() }
         NavButton("Agent profiles", screen == "profiles") { go("profiles") }
         NavButton("Settings", screen == "settings") { go("settings") }
         NavButton("Orchestration (legacy)", screen == "legacy") { go("legacy") }
@@ -175,7 +190,6 @@ private fun Sidebar(model: WorkspaceModel, screen: String, go: (String) -> Unit)
             dismissButton = { TextButton(onClick = { removing = null }) { Text("Cancel") } },
         )
     }
-    if (importing) ImportDialog(model, onDone = { importing = false; go("chat") }, onDismiss = { importing = false })
 }
 
 @Composable
@@ -190,9 +204,21 @@ private fun NavButton(label: String, selected: Boolean = false, onClick: () -> U
 }
 
 @Composable
-private fun ImportDialog(model: WorkspaceModel, onDone: () -> Unit, onDismiss: () -> Unit) {
-    var profileId by remember { mutableStateOf(model.currentConvo?.profile?.takeIf { p -> model.profiles.any { it.id == p } } ?: model.profiles.firstOrNull()?.id ?: "") }
-    var reference by remember { mutableStateOf("") }
+private fun ImportDialog(model: WorkspaceModel, initial: String, onDone: () -> Unit, onDismiss: () -> Unit) {
+    val wanted = when {
+        initial.contains("claude.ai/") || initial.startsWith("session_") || initial.startsWith("cse_") -> "claude"
+        initial.isNotBlank() -> "codex"
+        else -> null
+    }
+    var profileId by remember(initial) {
+        mutableStateOf(
+            (if (wanted != null) model.profiles.firstOrNull { it.provider == wanted && it.id == model.currentConvo?.profile }
+                ?: model.profiles.firstOrNull { it.provider == wanted } else null)?.id
+                ?: model.currentConvo?.profile?.takeIf { p -> model.profiles.any { it.id == p } }
+                ?: model.profiles.firstOrNull()?.id ?: "",
+        )
+    }
+    var reference by remember(initial) { mutableStateOf(initial) }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Import conversation") },
@@ -201,7 +227,7 @@ private fun ImportDialog(model: WorkspaceModel, onDone: () -> Unit, onDismiss: (
                 Text("Paste a Codex thread ID or chatgpt.com/codex link, or a Claude session ID or claude.ai/code link.", style = MaterialTheme.typography.bodySmall)
                 if (model.profiles.isEmpty()) Text("Connect to the relay and create a profile first.")
                 model.profiles.forEach { p ->
-                    FilterChip(selected = p.id == profileId, onClick = { profileId = p.id }, label = { Text("${p.name} · ${providerLabel(p.provider)}") })
+                    FilterChip(selected = p.id == profileId, onClick = { profileId = p.id }, label = { Text("${p.name} \u00b7 ${providerLabel(p.provider)}") })
                 }
                 OutlinedTextField(reference, { reference = it }, label = { Text("ID or link") }, minLines = 2, modifier = Modifier.fillMaxWidth())
                 if (model.notice.isNotBlank()) Text(model.notice, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
@@ -238,8 +264,10 @@ private fun ChatScreen(model: WorkspaceModel, openSettings: () -> Unit) {
     }
     val listState = rememberLazyListState()
     val last = convo.messages.lastOrNull()
-    LaunchedEffect(convo.id, convo.messages.size, last?.status) {
-        if (convo.messages.isNotEmpty()) listState.animateScrollToItem(convo.messages.size - 1)
+    val pending = convo.messages.lastOrNull { it.role == "user" && (it.status == "sending" || it.status == "processing") }
+    LaunchedEffect(convo.id, convo.messages.size, last?.status, pending != null) {
+        val count = convo.messages.size + if (pending != null) 1 else 0
+        if (count > 0) listState.animateScrollToItem(count - 1)
     }
     Column(Modifier.fillMaxSize()) {
         if (convo.messages.isEmpty()) {
@@ -260,6 +288,7 @@ private fun ChatScreen(model: WorkspaceModel, openSettings: () -> Unit) {
         } else {
             LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = listState, contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
                 items(convo.messages, key = { it.id }) { m -> MessageView(model, convo, m) }
+                if (pending != null) item(key = "working") { WorkingRow(convo.provider, pending) }
             }
         }
         Composer(model, convo)
@@ -278,13 +307,13 @@ private fun MessageView(model: WorkspaceModel, convo: Convo, m: Msg) {
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 2.dp)) {
                 val label = providerLabel(convo.provider)
                 when (m.status) {
-                    "sending" -> { Spinner(); Text(" Sending…", style = MaterialTheme.typography.labelSmall) }
-                    "processing" -> { Spinner(); Text(" Processing — waiting for $label…", style = MaterialTheme.typography.labelSmall) }
-                    "completed" -> Text("✓ Completed", style = MaterialTheme.typography.labelSmall)
-                    "queued" -> Text("✓ Queued in Claude session", style = MaterialTheme.typography.labelSmall)
+                    "sending" -> { Spinner(); Text(" Sending\u2026", style = MaterialTheme.typography.labelSmall) }
+                    "processing" -> Text("\u2713 Delivered to relay \u00b7 $label is working", style = MaterialTheme.typography.labelSmall)
+                    "completed" -> Text("\u2713 Completed", style = MaterialTheme.typography.labelSmall)
+                    "queued" -> Text("\u2713 Queued in Claude session", style = MaterialTheme.typography.labelSmall)
                     "failed", "unknown" -> {
                         Text(
-                            (if (m.status == "failed") "⚠ Failed" else "? Unconfirmed") + if (m.error.isNotBlank()) ": ${m.error}" else "",
+                            (if (m.status == "failed") "\u26a0 Failed" else "? Unconfirmed") + if (m.error.isNotBlank()) ": ${m.error}" else "",
                             color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelSmall,
                             modifier = Modifier.weight(1f, fill = false),
                         )
@@ -294,9 +323,6 @@ private fun MessageView(model: WorkspaceModel, convo: Convo, m: Msg) {
                     }
                 }
             }
-            if ((m.status == "processing" || m.status == "sending") && m.error.isNotBlank()) {
-                Text(m.error, style = MaterialTheme.typography.labelSmall)
-            }
         }
         "agent" -> Column(Modifier.fillMaxWidth()) {
             Text(providerLabel(convo.provider), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
@@ -305,7 +331,7 @@ private fun MessageView(model: WorkspaceModel, convo: Convo, m: Msg) {
         }
         else -> Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
             Text(m.text, style = MaterialTheme.typography.bodySmall)
-            if (m.url.startsWith("https://")) TextButton(onClick = { openWebLink(ctx, m.url) }) { Text("Open in Claude ↗") }
+            if (m.url.startsWith("https://")) TextButton(onClick = { openWebLink(ctx, m.url) }) { Text("Open in Claude \u2197") }
         }
     }
 }
@@ -317,6 +343,22 @@ private fun Spinner() = CircularProgressIndicator(Modifier.size(12.dp), strokeWi
 private fun Composer(model: WorkspaceModel, c: Convo) {
     val context = LocalContext.current
     var text by rememberSaveable(c.id) { mutableStateOf("") }
+    var customModel by remember { mutableStateOf(false) }
+    if (customModel) {
+        var value by remember { mutableStateOf(c.model ?: "") }
+        AlertDialog(
+            onDismissRequest = { customModel = false },
+            title = { Text("Model for this new chat") },
+            text = {
+                Column {
+                    OutlinedTextField(value, { value = it.trim() }, singleLine = true, label = { Text("Codex Cloud model ID") })
+                    Text("Used when the thread is created; the relay reports it if Codex Cloud rejects it.", style = MaterialTheme.typography.bodySmall)
+                }
+            },
+            confirmButton = { TextButton(onClick = { model.setModel(c.id, value); customModel = false }) { Text("Use") } },
+            dismissButton = { TextButton(onClick = { customModel = false }) { Text("Cancel") } },
+        )
+    }
     val p = model.profiles.find { it.id == c.profile }
     val locked = c.session != null || c.messages.any { it.status == "sending" || it.status == "processing" || it.status == "unknown" }
     val claudeNeedsSession = c.provider == "claude" && c.session == null
@@ -326,35 +368,44 @@ private fun Composer(model: WorkspaceModel, c: Convo) {
             var profileMenu by remember { mutableStateOf(false) }
             Box {
                 TextButton(onClick = { if (!locked) profileMenu = true }) {
-                    Text((p?.name ?: "No profile") + if (locked) "" else " ▾", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text((p?.name ?: "No profile") + if (locked) "" else " \u25be", maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
                 DropdownMenu(expanded = profileMenu, onDismissRequest = { profileMenu = false }) {
                     model.profiles.forEach { pr ->
                         DropdownMenuItem(
-                            text = { Text("${pr.name} · ${providerLabel(pr.provider)}") },
+                            text = { Text("${pr.name} \u00b7 ${providerLabel(pr.provider)}") },
                             onClick = { model.setProfile(c.id, pr); profileMenu = false },
                         )
                     }
                 }
             }
-            if (p != null && p.provider == "codex" && !locked && p.models.isNotEmpty()) {
+            if (p != null && p.provider == "codex" && !locked) {
                 var modelMenu by remember { mutableStateOf(false) }
                 Box {
                     TextButton(onClick = { modelMenu = true }) {
-                        Text((c.model ?: p.defaultModel.ifBlank { "Provider default" }) + " ▾", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text((c.model ?: p.defaultModel.ifBlank { "Provider default" }) + " \u25be", maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                     DropdownMenu(expanded = modelMenu, onDismissRequest = { modelMenu = false }) {
                         val defaultLabel = if (p.defaultModel.isBlank()) "Provider default" else "Profile default (${p.defaultModel})"
                         DropdownMenuItem(text = { Text(defaultLabel) }, onClick = { model.setModel(c.id, null); modelMenu = false })
-                        p.models.forEach { name ->
-                            DropdownMenuItem(text = { Text(name) }, onClick = { model.setModel(c.id, name); modelMenu = false })
+                        (p.models + listOfNotNull(c.model)).distinct().forEach { name ->
+                            DropdownMenuItem(
+                                text = { Text(if (name == c.model) "\u2713 $name" else name) },
+                                onClick = { model.setModel(c.id, name); modelMenu = false },
+                            )
                         }
+                        DropdownMenuItem(text = { Text("Other model ID\u2026") }, onClick = { modelMenu = false; customModel = true })
                     }
                 }
+            } else if (p?.provider == "codex" && c.model != null) {
+                Text("Model ${c.model}", style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(start = 8.dp))
+            } else if (p?.provider == "claude") {
+                Text("Model set in Claude", style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(start = 8.dp))
             }
             Spacer(Modifier.weight(1f))
-            if (c.session != null && c.provider == "claude") {
-                TextButton(onClick = { openWebLink(context, "https://claude.ai/code/${c.session}") }) { Text("Open in Claude") }
+            val link = model.nativeLink(c)
+            if (link != null) {
+                TextButton(onClick = { openWebLink(context, link) }) { Text("Open in ${providerLabel(c.provider)} \u2197") }
             } else if (c.session != null) {
                 Text("Thread ${c.session.take(8)}", style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(end = 8.dp))
             }
@@ -372,7 +423,7 @@ private fun Composer(model: WorkspaceModel, c: Convo) {
             Spacer(Modifier.width(8.dp))
             Button(onClick = { model.send(text.trim()); text = "" }, enabled = canSend) { Text("Send") }
         }
-        if (model.busy) Text("The relay runs one message at a time; Send unlocks when this one finishes.", style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(top = 2.dp))
+        if (model.busy && c.messages.none { it.status == "sending" || it.status == "processing" }) Text("Another conversation is running; the relay handles one message at a time.", style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(top = 2.dp))
     }
 }
 
@@ -400,7 +451,7 @@ private fun ProfilesScreen(model: WorkspaceModel) {
                     Text(p.name, style = MaterialTheme.typography.titleSmall)
                     Text(
                         listOf(p.id, providerLabel(p.provider), p.environment.takeIf { it.isNotBlank() }, if (p.models.isNotEmpty()) "${p.models.size} model(s)" else null, "${p.sessions.size} conversation(s)")
-                            .filterNotNull().joinToString(" · "),
+                            .filterNotNull().joinToString(" \u00b7 "),
                         style = MaterialTheme.typography.labelSmall,
                     )
                     Row {
@@ -560,5 +611,135 @@ private fun SettingsScreen(model: WorkspaceModel, openProfiles: () -> Unit, open
             confirmButton = { TextButton(onClick = { confirmClear = false; model.clearHistory() }) { Text("Clear") } },
             dismissButton = { TextButton(onClick = { confirmClear = false }) { Text("Cancel") } },
         )
+    }
+}
+
+private fun sharedReference(text: String): String =
+    Regex("https://(?:chatgpt\\.com/codex|claude\\.ai/code)/\\S+").find(text)?.value?.trimEnd('.', ',', ')') ?: text.trim().take(300)
+
+private fun sectionsOf(list: List<Convo>): List<Pair<String, List<Convo>>> {
+    val cal = java.util.Calendar.getInstance().apply {
+        set(java.util.Calendar.HOUR_OF_DAY, 0); set(java.util.Calendar.MINUTE, 0)
+        set(java.util.Calendar.SECOND, 0); set(java.util.Calendar.MILLISECOND, 0)
+    }
+    val today = cal.timeInMillis
+    val day = 24 * 60 * 60 * 1000L
+    val groups = linkedMapOf<String, MutableList<Convo>>()
+    for (c in list) {
+        val name = when {
+            c.archived -> "Archived"
+            c.pinned -> "Pinned"
+            c.updated <= 0L -> "From the relay"
+            c.updated >= today -> "Today"
+            c.updated >= today - day -> "Yesterday"
+            c.updated >= today - 7 * day -> "Previous 7 days"
+            c.updated >= today - 30 * day -> "Previous 30 days"
+            else -> "Older"
+        }
+        groups.getOrPut(name) { mutableListOf() }.add(c)
+    }
+    val order = listOf("Pinned", "Today", "Yesterday", "Previous 7 days", "Previous 30 days", "Older", "From the relay", "Archived")
+    return order.mapNotNull { n -> groups[n]?.let { n to it.toList() } }
+}
+
+private fun elapsed(seconds: Long): String =
+    if (seconds < 60) "${seconds}s" else "${seconds / 60}m ${(seconds % 60).toString().padStart(2, '0')}s"
+
+@Composable
+private fun WorkingRow(provider: String, m: Msg) {
+    val now by produceState(System.currentTimeMillis(), m.id) {
+        while (true) {
+            value = System.currentTimeMillis()
+            delay(1000)
+        }
+    }
+    val seconds = ((now - m.at) / 1000).coerceAtLeast(0)
+    Column(Modifier.fillMaxWidth()) {
+        Text(providerLabel(provider), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 6.dp)) {
+            CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+            Text(
+                "  " + when {
+                    m.error.isNotBlank() -> m.error
+                    m.status == "sending" -> "Sending to the relay"
+                    else -> "${providerLabel(provider)} is working"
+                } + " · " + elapsed(seconds),
+                style = MaterialTheme.typography.bodyMedium,
+            )
+        }
+        if (seconds > 90) {
+            Text(
+                "Cloud tasks can take several minutes. You can leave the app; it checks again when reopened.",
+                style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 4.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun ConvoRow(model: WorkspaceModel, c: Convo, selected: Boolean, onOpen: () -> Unit, onRename: () -> Unit, onRemove: () -> Unit) {
+    val running = c.messages.any { it.status == "sending" || it.status == "processing" }
+    val lastStatus = c.messages.lastOrNull { it.role == "user" }?.status
+    val failed = lastStatus == "failed" || lastStatus == "unknown"
+    Row(
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
+            .background(if (selected) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent)
+            .clickable(onClick = onOpen)
+            .padding(start = 12.dp, top = 8.dp, bottom = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(
+                c.title, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = if (c.unread) FontWeight.Bold else FontWeight.Normal,
+            )
+            val profile = model.profiles.find { it.id == c.profile }?.name
+            Text(
+                listOfNotNull(providerLabel(c.provider), profile, ago(c.updated).ifBlank { null }).joinToString(" · "),
+                style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis,
+            )
+        }
+        when {
+            running -> CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
+            c.unread -> Text("●", color = MaterialTheme.colorScheme.primary)
+            failed -> Text("!", color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.Bold)
+        }
+        ConvoMenu(model, c, onRename, onRemove)
+    }
+}
+
+@Composable
+private fun ConvoMenu(model: WorkspaceModel, c: Convo, onRename: (() -> Unit)? = null, onRemove: (() -> Unit)? = null) {
+    val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
+    var menu by remember { mutableStateOf(false) }
+    Box {
+        Text("⋮", fontSize = 18.sp, modifier = Modifier.clickable { menu = true }.padding(horizontal = 12.dp, vertical = 4.dp))
+        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+            DropdownMenuItem(text = { Text(if (c.pinned) "Unpin" else "Pin") }, onClick = { menu = false; model.togglePin(c.id) })
+            if (onRename != null) DropdownMenuItem(text = { Text("Rename") }, onClick = { menu = false; onRename() })
+            DropdownMenuItem(text = { Text(if (c.archived) "Unarchive" else "Archive") }, onClick = { menu = false; model.toggleArchive(c.id) })
+            val link = model.nativeLink(c)
+            if (link != null) {
+                DropdownMenuItem(text = { Text("Copy link") }, onClick = { menu = false; clipboard.setText(AnnotatedString(link)) })
+                DropdownMenuItem(text = { Text("Share link") }, onClick = {
+                    menu = false
+                    val send = android.content.Intent(android.content.Intent.ACTION_SEND).setType("text/plain")
+                        .putExtra(android.content.Intent.EXTRA_TEXT, link)
+                    runCatching {
+                        context.startActivity(android.content.Intent.createChooser(send, null).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
+                    }
+                })
+            }
+            val session = c.session
+            if (session != null) {
+                DropdownMenuItem(text = { Text("Copy ${if (c.provider == "claude") "session" else "thread"} ID") }, onClick = {
+                    menu = false
+                    clipboard.setText(AnnotatedString(session))
+                })
+            }
+            if (onRemove != null) DropdownMenuItem(text = { Text("Remove from list") }, onClick = { menu = false; onRemove() })
+        }
     }
 }

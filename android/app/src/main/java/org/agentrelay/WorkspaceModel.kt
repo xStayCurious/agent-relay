@@ -219,8 +219,25 @@ internal class WorkspaceModel(app: Context, private val scope: CoroutineScope) {
 
     fun select(id: String) {
         currentId = id
-        persist()
+        val c = convos.find { it.id == id }
+        if (c != null && c.unread) update(id) { it.copy(unread = false) } else persist()
     }
+
+    fun togglePin(cid: String) = update(cid) { it.copy(pinned = !it.pinned, archived = false) }
+    fun toggleArchive(cid: String) = update(cid) { it.copy(archived = !it.archived, pinned = false) }
+
+    /** Last model the owner picked for new chats of a profile (null = profile/provider default). */
+    fun lastModel(profile: String): String? = prefs.getString("model.$profile", null)
+
+    /** Shareable native link for a conversation, when one is known. */
+    fun nativeLink(c: Convo): String? = when {
+        c.link != null -> c.link
+        c.provider == "claude" && c.session != null -> "https://claude.ai/code/${c.session}"
+        else -> null
+    }
+
+    /** Text shared into the app (a Codex or Claude link), waiting for the import dialog. */
+    var pendingImport by mutableStateOf("")
 
     fun newChat() {
         val empty = convos.find { it.messages.isEmpty() && it.session == null }
@@ -229,17 +246,23 @@ internal class WorkspaceModel(app: Context, private val scope: CoroutineScope) {
             return
         }
         val p = profiles.find { it.id == currentConvo?.profile } ?: profiles.firstOrNull()
-        val c = Convo(UUID.randomUUID().toString(), "New chat", false, p?.id ?: "", p?.provider ?: "codex", null, null,
+        val c = Convo(UUID.randomUUID().toString(), "New chat", false, p?.id ?: "", p?.provider ?: "codex", null, p?.let { lastModel(it.id) },
             System.currentTimeMillis(), emptyList())
         currentId = c.id
         commit(listOf(c) + convos)
     }
 
     fun setProfile(cid: String, p: ProfileInfo) = update(cid) {
-        if (it.session == null) it.copy(profile = p.id, provider = p.provider, model = null) else it
+        if (it.session == null) it.copy(profile = p.id, provider = p.provider, model = lastModel(p.id)) else it
     }
 
-    fun setModel(cid: String, model: String?) = update(cid) { if (it.session == null) it.copy(model = model) else it }
+    fun setModel(cid: String, model: String?) {
+        val c = convos.find { it.id == cid } ?: return
+        if (c.session != null) return
+        val clean = model?.trim()?.ifBlank { null }
+        prefs.edit().putString("model.${c.profile}", clean).apply()
+        update(cid) { it.copy(model = clean) }
+    }
 
     fun rename(cid: String, title: String) {
         val t = title.trim()
@@ -285,10 +308,14 @@ internal class WorkspaceModel(app: Context, private val scope: CoroutineScope) {
         val p = profiles.find { it.id == profileId }
         val provider = p?.provider ?: "codex"
         val existing = convos.find { it.profile == profileId && it.session == s }
-        if (existing != null) select(existing.id) else {
+        val link = reference.trim().takeIf { it.startsWith("https://") }
+        if (existing != null) {
+            if (link != null && existing.link == null) update(existing.id) { it.copy(link = link) }
+            select(existing.id)
+        } else {
             val kind = if (provider == "claude") "Claude session" else "Codex thread"
             val c = Convo(UUID.randomUUID().toString(), "$kind ${s.removePrefix("session_").take(8)}", false, profileId, provider, s, null,
-                System.currentTimeMillis(), emptyList())
+                System.currentTimeMillis(), emptyList(), link = link)
             currentId = c.id
             commit(listOf(c) + convos)
         }
@@ -302,9 +329,10 @@ internal class WorkspaceModel(app: Context, private val scope: CoroutineScope) {
         val c = currentConvo ?: return
         val now = System.currentTimeMillis()
         val first = c.messages.none { it.role == "user" }
-        val m = Msg(UUID.randomUUID().toString(), "user", text, "sending", UUID.randomUUID().toString(), c.session, c.model, at = now)
+        val m = Msg(UUID.randomUUID().toString(), "user", text, "sending", UUID.randomUUID().toString(), c.session,
+            if (c.session == null) c.model else null, at = now)
         update(c.id) {
-            it.copy(messages = it.messages + m, updated = now, title = if (first && !it.customTitle) text.replace('\n', ' ').take(40) else it.title)
+            it.copy(messages = it.messages + m, updated = now, archived = false, title = if (first && !it.customTitle) text.replace('\n', ' ').take(40) else it.title)
         }
         drive(c.id, m.id)
     }
@@ -383,6 +411,9 @@ internal class WorkspaceModel(app: Context, private val scope: CoroutineScope) {
     private fun applyReply(cid: String, mid: String, m: Msg, r: JSONObject): Boolean {
         val now = System.currentTimeMillis()
         r.strOrNull("session")?.let { s -> update(cid) { if (it.session == null) it.copy(session = s) else it } }
+        r.strOrNull("url")?.takeIf { it.startsWith("https://") }?.let { u -> update(cid) { if (it.link == null) it.copy(link = u) else it } }
+        val st = r.str("status")
+        if ((st == "completed" || st == "queued") && cid != currentId) update(cid) { it.copy(unread = true) }
         val text = r.str("text")
         val url = r.str("url")
         val err = r.str("error")
