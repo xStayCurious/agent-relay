@@ -1,0 +1,21 @@
+name: Build prototype
+on:
+  push:
+    branches: ['agentrelay-*']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Check static web entry point
+        run: test -s site/index.html
+      - uses: actions/upload-artifact@v6
+        with:
+          name: agentrelay-build
+          path: site/
+          if-no-files-found: error

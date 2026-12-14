@@ -318,3 +318,29 @@ def test_project_pilot_approval_restart_and_artifact(tmp_path):
         pilot.initialize()
         advance()
         assert pilot.load(uid)["state"] == "unknown" and len(calls) == 2
+
+
+def test_pilot_requires_matching_commit_and_build(monkeypatch):
+    from project_pilot import PilotGitHub
+
+    sha, previous = "c" * 40, "a" * 40
+    data = {
+        "repos/example/demo": {"full_name": "example/demo", "private": True, "id": 1, "default_branch": "main"},
+        "repos/example/demo/git/ref/heads/work": {"object": {"sha": sha}},
+        f"repos/example/demo/commits/{sha}": {"commit": {"message": "Unrelated"}},
+        f"repos/example/demo/compare/{previous}...{sha}?per_page=100": {
+            "status": "ahead", "merge_base_commit": {"sha": previous}},
+        f"repos/example/demo/contents/.github/workflows/agentrelay.yml?ref={sha}": {"sha": "b" * 40},
+        f"repos/example/demo/actions/workflows/agentrelay.yml/runs?head_sha={sha}&event=push&per_page=100": {
+            "workflow_runs": [{"id": 44, "head_sha": sha, "head_branch": "work", "head_repository": {"id": 1},
+                               "status": "completed", "event": "push", "conclusion": "success"}]},
+        "repos/example/demo/actions/runs/44/artifacts?per_page=100": {
+            "artifacts": [{"id": 7, "name": "agentrelay-build", "expired": False, "size_in_bytes": 123}]},
+    }
+    monkeypatch.setattr("project_pilot.GitHubReader.get", lambda self, path: data[path])
+    github = PilotGitHub("example", "example/template", "test")
+    project = dict(repo="example/demo", repo_id=1, base="main", state="waiting", branch="work",
+                   previous=previous, workflow="b" * 40, results=[{"marker": "AgentRelay-Task: abc"}])
+    assert github.inspect(project) is None
+    data[f"repos/example/demo/commits/{sha}"]["commit"]["message"] = "Build\nAgentRelay-Task: abc"
+    assert github.inspect(project)["artifact"] == "https://github.com/example/demo/actions/runs/44/artifacts/7"

@@ -4,14 +4,15 @@ import json
 import time
 from urllib.error import HTTPError
 from urllib.request import Request as GitHubRequest, build_opener
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
 
-from direct import clean_text, environment_reference
+from direct import clean_text, environment_reference, problem_text
+from codex_cli import DirectProblem
 from dispatch import connect
-from dispatch_contract import safe_approved_text, is_sha, valid_branch
+from dispatch_contract import NotSubmitted, is_sha, safe_approved_text, valid_branch
 from github_evidence import GitHubReader, NoRedirect
 from projects import canonical_project
 
@@ -67,6 +68,10 @@ class PilotGitHub:
         branch = project["branch"]
         sha = reader.get(f"{root}/git/ref/heads/{branch}")["object"]["sha"]
         if not is_sha(sha) or sha == project["previous"]:
+            return None
+        commit = reader.get(f"{root}/commits/{sha}")
+        marker = project["results"][-1]["marker"]
+        if marker not in commit["commit"]["message"].splitlines():
             return None
         compare = reader.get(f"{root}/compare/{project['previous']}...{sha}?per_page=100")
         if compare["status"] != "ahead" or compare["merge_base_commit"]["sha"] != project["previous"]:
@@ -216,6 +221,8 @@ class ProjectPilot:
                     project.update(state="blocked", note="Check the build and agentrelay-build artifact on GitHub.")
                 elif count == len(project["tasks"]):
                     project["state"] = "complete"
+                elif not project["thread"]:
+                    project.update(state="blocked", note="Build verified. The original Codex thread is unavailable.")
                 elif count >= project["iterations"]:
                     project.update(state="stopped", note="Iteration limit reached")
                 else:
@@ -224,25 +231,41 @@ class ProjectPilot:
             return
 
         task = project["tasks"][len(project["results"])]
+        marker = f"AgentRelay-Task: {uuid4()}"
         prompt = (
             f"Work only in {project['repo']}. Verify the remote matches before writing. "
             f"Use branch {project['branch']} from {project['previous']}. "
             "Stop on mismatch. Implement only the current task, test, commit and push that branch. "
             "Do not change workflows, merge, deploy, release, spend money, delete data or force push. "
+            f"Include this exact line in your final commit message:\n{marker}\n"
             "Report what changed and any blockers.\n"
             f"Objective: {project['idea']}\nTarget: {project['target']}\n"
             f"Acceptance: {project['acceptance']}\nCurrent task: {task}"
         )
         project.update(state="sending", note="")
-        project["results"].append({"task": task})
+        project["results"].append({"task": task, "marker": marker})
         self.save(project)
 
         def remember(thread):
             current = self.load(uid)
+            if current["thread"] and current["thread"] != thread:
+                raise ValueError("Unexpected conversation")
             current["thread"] = thread
             self.save(current)
 
-        response = await self.codex.send(project["environment"], project["thread"], None, prompt, remember)
+        try:
+            response = await self.codex.send(project["environment"], project["thread"], None, prompt, remember)
+        except (DirectProblem, NotSubmitted) as exc:
+            project = self.load(uid)
+            if project["state"] != "sending":
+                return
+            if isinstance(exc, DirectProblem) and exc.uncertain:
+                project.update(state="waiting", note="Unconfirmed delivery. Checking GitHub for the task commit.")
+            else:
+                reason = exc.reason if isinstance(exc, DirectProblem) else "role"
+                project.update(state="blocked", note=problem_text("codex", reason))
+            self.save(project)
+            return
         project = self.load(uid)
         project["results"][-1]["reply"] = clean_text(response.get("text") or "")[:2000]
         if project["state"] == "sending":
