@@ -150,6 +150,30 @@ Once that run works, use **Approve milestones** or **Autonomous** for later proj
 - **Concurrency:** one Codex project turn runs at a time, across all projects.
 - **Migration:** projects from the earlier experimental #22 tables are not migrated.
 
+## Models, usage and budgets
+
+Configure these in **Settings → Project defaults** (all projects) or in a project's **Settings** tab. Each of the
+four agent roles has its own model: the manager, the developer (worker), the troubleshooter (CI fixes) and the
+optional reviewer. A role uses the project's setting first, then your default, then the provider default.
+
+What the installed Codex CLI (0.177.4) supports, checked against its source:
+
+| Setting | Behaviour |
+| --- | --- |
+| Model | Sent with `--model` when a Cloud thread starts. Resume keeps the thread's model. If you change a model, that agent starts a new thread, carrying a summary of the work so far. |
+| Reasoning effort | Not supported for Cloud: the CLI rejects the setting. Requested efforts are recorded and shown as "not applied". |
+| Confirmed model | Not reported, except when the provider reroutes to another model. In that case the activity view shows the new model as confirmed. |
+| Tokens | Codex reports thread totals when it has them. The relay turns these into per-turn values. Turns without a report show "—", never zero. |
+| Quota | Read from the Pi's Codex sign-in (`account/rateLimits/read`, read-only) and shown in Projects and in Resources. |
+
+Escalation switches the developer and troubleshooter to a stronger model after a set number of failures on a task.
+Budgets (agent turns, reported tokens, agent hours, and a quota percentage) pause the project when reached. The
+rapid preset sends fewer source files per turn and runs fewer manager reviews, and it has no reviewer. Each of these
+can be changed separately.
+
+Usage, reroute notices and quota reads need the role files from step 3 of this revision. With older role files the
+app shows usage and quota as unavailable.
+
 ## Roll back
 
 Check out `$(cat "$backup_dir/commit")`, reinstall that revision's role files with the step 3 command, and

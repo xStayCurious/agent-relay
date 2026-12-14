@@ -33,6 +33,10 @@ Step 1 is done on `55cfa4d`:
 
 Step 2 is done: deploy/projects-autopilot.md has been rewritten. Steps 3 and 4 follow.
 
+Later on the same branch (Claude): `add72ba` adds per-role model policies, usage accounting, budgets, escalation
+and context limits. `0ffdf48` adds the Android command-center redesign (tabs, agent tree, task board, timeline,
+resources). The live pilot runs on the earlier deployment; nothing on the Pi was changed.
+
 ### Next actions in order
 
 1. Finish approval/restart edge checks, validate long turns and negative provenance.
