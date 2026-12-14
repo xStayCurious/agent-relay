@@ -78,7 +78,7 @@ finish_work = dispatch.finish
 
 def create_app(path: str, key: str, provider: Provider = Mock(), *,
                planner=None, projects=None, adapters=None, github=None, owner_key=None, publisher=None,
-               runtime_mode="mock", simulator=None, probes=None, direct=None):
+               runtime_mode="mock", simulator=None, probes=None, direct=None, autopilot=None):
     registry = dict(projects or {})
     adapters = dict(adapters or {})
     revisions = {project: manager.policy_revision(policy) for project, policy in registry.items()}
@@ -186,6 +186,9 @@ def create_app(path: str, key: str, provider: Provider = Mock(), *,
             initialize(path)
             if direct is not None:
                 direct.initialize()
+            if autopilot is not None:
+                autopilot.initialize()
+                autopilot.start()
             with connect(path) as db:
                 db.execute("BEGIN IMMEDIATE")
                 dispatch.recover(db, 0, startup=True)
@@ -203,6 +206,8 @@ def create_app(path: str, key: str, provider: Provider = Mock(), *,
             try:
                 yield
             finally:
+                if autopilot is not None:
+                    await autopilot.close()
                 if direct is not None:
                     await direct.close()
                 app.state.worker.cancel()
@@ -643,6 +648,8 @@ def create_app(path: str, key: str, provider: Provider = Mock(), *,
     app.include_router(owner_routes)
     if direct is not None:
         app.include_router(direct.routes(authorize, require_owner, bounded_body))
+    if autopilot is not None:
+        app.include_router(autopilot.routes(authorize, require_owner, bounded_body))
     return app
 
 

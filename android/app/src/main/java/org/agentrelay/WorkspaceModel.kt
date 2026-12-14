@@ -113,6 +113,10 @@ internal class WorkspaceModel(app: Context, private val scope: CoroutineScope) {
     private suspend fun api(path: String, body: JSONObject? = null): JSONObject =
         request(URI("https://${conn.host}/direct/$path"), conn.relayKey, body?.toString(), conn.ownerKey)
 
+    /** Projects autopilot API on the same relay (owner-authorized). */
+    suspend fun projects(path: String = "", body: JSONObject? = null): JSONObject =
+        request(URI("https://${conn.host}/projects$path"), conn.relayKey, body?.toString(), conn.ownerKey)
+
     suspend fun load() {
         val r = api("profiles")
         providers = r.optJSONArray("providers").strings()

@@ -50,7 +50,8 @@ internal fun WorkspaceApp(shared: String = "", consumeShared: () -> Unit = {}) {
 
 @Composable
 private fun Shell(model: WorkspaceModel) {
-    var screen by rememberSaveable { mutableStateOf(if (model.connected) "chat" else "settings") }
+    var screen by rememberSaveable { mutableStateOf(if (model.connected) "projects" else "settings") }
+    var projectId by rememberSaveable { mutableStateOf("") }
     val drawer = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
     var importing by remember { mutableStateOf(false) }
@@ -58,8 +59,11 @@ private fun Shell(model: WorkspaceModel) {
         val close = { importing = false; model.pendingImport = "" }
         ImportDialog(model, model.pendingImport, onDone = { close(); screen = "chat"; scope.launch { drawer.close() } }, onDismiss = close)
     }
-    BackHandler(enabled = screen != "chat" || drawer.isOpen) {
-        if (drawer.isOpen) scope.launch { drawer.close() } else screen = if (screen == "history") "discover" else "chat"
+    BackHandler(enabled = screen != "projects" || drawer.isOpen) {
+        if (drawer.isOpen) scope.launch { drawer.close() } else screen = when (screen) {
+            "history" -> "discover"
+            else -> "projects"
+        }
     }
     BoxWithConstraints(Modifier.fillMaxSize().safeDrawingPadding()) {
         val wide = maxWidth >= 840.dp
@@ -70,6 +74,9 @@ private fun Shell(model: WorkspaceModel) {
             Column(Modifier.fillMaxSize()) {
                 val convo = model.currentConvo
                 val title = when (screen) {
+                    "projects" -> "Projects"
+                    "newproject" -> "New project"
+                    "project" -> "Project"
                     "profiles" -> "Agent profiles"
                     "discover" -> "Discover conversations"
                     "history" -> "Local history (read-only)"
@@ -102,6 +109,9 @@ private fun Shell(model: WorkspaceModel) {
                         "profiles" -> ProfilesScreen(model)
                         "settings" -> SettingsScreen(model, openProfiles = { screen = "profiles" }, openLegacy = { screen = "legacy" }, done = { screen = "chat" })
                         "legacy" -> Chat()
+                        "projects" -> ProjectsScreen(model, open = { projectId = it; screen = "project" }, create = { screen = "newproject" })
+                        "newproject" -> NewProjectScreen(model, created = { projectId = it; screen = "project" }, cancel = { screen = "projects" })
+                        "project" -> ProjectScreen(model, projectId, back = { screen = "projects" })
                         "discover" -> DiscoveryScreen(model, onImport = { importing = true }, openChat = { screen = "chat" }, openHistory = { screen = "history" })
                         "history" -> HistoryScreen(model, back = { screen = "discover" })
                         else -> ChatScreen(model, openSettings = { screen = "settings" })
@@ -137,7 +147,12 @@ private fun Sidebar(model: WorkspaceModel, screen: String, go: (String) -> Unit,
     val sections = remember(list) { sectionsOf(list) }
     Column(Modifier.fillMaxHeight().padding(12.dp)) {
         Text("AgentRelay", style = MaterialTheme.typography.titleLarge, modifier = Modifier.padding(horizontal = 4.dp, vertical = 8.dp))
-        Button(onClick = { model.newChat(); go("chat") }, modifier = Modifier.fillMaxWidth()) { Text("+  New chat") }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = { go("projects") }, modifier = Modifier.weight(1f)) {
+                Text("Projects", color = if (screen.startsWith("project") || screen == "newproject") MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface)
+            }
+            Button(onClick = { model.newChat(); go("chat") }, modifier = Modifier.weight(1f)) { Text("+ New chat") }
+        }
         OutlinedTextField(
             value = query, onValueChange = { query = it }, singleLine = true,
             placeholder = { Text("Search conversations") },
@@ -566,6 +581,21 @@ private fun SettingsScreen(model: WorkspaceModel, openProfiles: () -> Unit, open
             OutlinedButton(onClick = openProfiles) { Text("Agent profiles") }
             OutlinedButton(onClick = openLegacy) { Text("Orchestration (legacy)") }
         }
+
+        HorizontalDivider(Modifier.padding(vertical = 8.dp))
+        Text("GitHub", style = MaterialTheme.typography.titleMedium)
+        var github by remember { mutableStateOf("Checking\u2026") }
+        LaunchedEffect(model.connected) {
+            github = if (!model.connected) "Connect to the relay first." else try {
+                val r = model.projects("/github")
+                if (r.optBoolean("configured")) "Connected as ${r.str("login")} (fine-grained token on the Pi)."
+                else "Not configured. Put a fine-grained GitHub token on the Pi (see the Projects deploy notes)."
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                describe(e)
+            }
+        }
+        Text(github, style = MaterialTheme.typography.bodySmall)
 
         HorizontalDivider(Modifier.padding(vertical = 8.dp))
         Text("Appearance", style = MaterialTheme.typography.titleMedium)
