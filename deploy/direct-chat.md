@@ -8,8 +8,14 @@ return the reply or create a fresh non-interactive session in this mode.
 
 ## Update an existing Direct deployment
 
+For the profile validation update, rebuild the relay with the same Compose
+project, Direct overlays, and existing environment settings. Install the
+matching APK over the current app. This update needs only the relay container
+and APK. In **Agent profiles**, create a Claude profile with an ID and name,
+save it, then use **Check account**.
+
 Once the new revision is checked out, update the Pi’s host role code before
-rebuilding the relay with the same Direct Compose files and project name:
+rebuilding the relay if the revision also changes role code:
 
 ```bash
 sudo install -o root -g root -m 0644 server/{codex_cli,direct,role_ipc}.py /opt/agentrelay/server/

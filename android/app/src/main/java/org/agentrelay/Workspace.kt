@@ -441,7 +441,15 @@ private fun ProfileForm(model: WorkspaceModel, start: Draft, close: () -> Unit) 
             )
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 allowed.forEach { prov ->
-                    FilterChip(selected = d.provider == prov, onClick = { d = d.copy(provider = prov) }, label = { Text(providerLabel(prov)) })
+                    FilterChip(
+                        selected = d.provider == prov,
+                        onClick = {
+                            if (d.provider != prov) {
+                                d = d.copy(provider = prov, environment = "", models = "", defaultModel = "", sessions = emptyList())
+                            }
+                        },
+                        label = { Text(providerLabel(prov)) },
+                    )
                 }
             }
         }

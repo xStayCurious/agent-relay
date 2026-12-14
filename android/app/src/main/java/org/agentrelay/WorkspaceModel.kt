@@ -156,12 +156,13 @@ internal class WorkspaceModel(app: Context, private val scope: CoroutineScope) {
     // ---- profiles -----------------------------------------------------------------------
 
     suspend fun saveProfile(d: Draft): String {
+        val codex = d.provider == "codex"
         val body = JSONObject().put("id", d.id).put("name", d.name.trim()).put("provider", d.provider)
-            .put("environment", if (d.provider == "codex") d.environment.trim() else "")
-            .put("models", JSONArray(if (d.provider == "codex") splitList(d.models) else emptyList<String>()))
+            .put("environment", d.environment.trim().takeIf { codex && it.isNotEmpty() } ?: JSONObject.NULL)
+            .put("models", JSONArray(if (codex) splitList(d.models) else emptyList<String>()))
             .put("sessions", JSONArray(d.sessions))
             .put("instructions", d.instructions)
-            .put("default_model", if (d.provider == "codex") d.defaultModel.trim() else "")
+            .put("default_model", d.defaultModel.trim().takeIf { codex && it.isNotEmpty() } ?: JSONObject.NULL)
         api("profiles", body)
         load()
         return "Saved profile ${d.name.trim()}."

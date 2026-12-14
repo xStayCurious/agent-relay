@@ -150,7 +150,14 @@ internal fun DirectPanel(host: String, token: String, owner: String, ready: Bool
         if (profiles.none { it.getString("id") == editId }) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 providers.forEach { candidate ->
-                    FilterChip(selected = editProvider == candidate, onClick = { editProvider = candidate },
+                    FilterChip(selected = editProvider == candidate, onClick = {
+                        if (editProvider != candidate) {
+                            editProvider = candidate
+                            editEnvironment = ""
+                            editModels = ""
+                            editDefault = ""
+                        }
+                    },
                         label = { Text(if (candidate == "codex") "Codex Cloud" else "Claude Cloud") })
                 }
             }

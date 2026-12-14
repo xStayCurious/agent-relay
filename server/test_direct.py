@@ -136,6 +136,28 @@ def test_direct_requires_owner_scope_and_keeps_replay_single_send(tmp_path, envi
         assert agent.calls == 2
 
 
+@pytest.mark.parametrize("provider", ["claude", "codex"])
+def test_profile_with_provider_defaults_accepts_null_and_legacy_blanks(tmp_path, provider):
+    path = tmp_path / "relay.db"
+    direct = Direct(path, {}, {"codex": object(), "claude": object()})
+    with TestClient(create_app(path, KEY, owner_key=OWNER, direct=direct)) as client:
+        data = {"id": "personal", "name": "Personal", "provider": provider, "models": []}
+        for unset in (None, ""):
+            response = client.post("/direct/profiles", headers=OWNER_AUTH, json=data | {
+                "environment": unset, "default_model": unset,
+            })
+            assert response.status_code == 200, response.text
+            profile, = client.get("/direct/profiles", headers=OWNER_AUTH).json()["profiles"]
+            assert profile["models"] == []
+            assert profile["environment"] is None
+            assert profile["default_model"] is None
+
+        response = client.post("/direct/profiles", headers=OWNER_AUTH, json=data | {"default_model": "gpt-test"})
+        assert response.status_code == 422
+        expected = "existing session" if provider == "claude" else "choose a default"
+        assert expected in response.json()["detail"]
+
+
 def test_owner_can_edit_profiles_import_links_and_keep_settings_after_restart(tmp_path):
     class Agent:
         async def check(self):

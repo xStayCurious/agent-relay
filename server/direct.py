@@ -74,17 +74,21 @@ class Profile(BaseModel):
         name, instructions = self.name.strip(), self.instructions.strip()
         if not name or not all(safe_approved_text(value) for value in (self.name, self.instructions)):
             raise ValueError("Enter a valid profile name and instructions")
-        environment = environment_reference(self.environment)
-        models = list(dict.fromkeys(model.strip() for model in self.models))
-        if any(not OPTION.fullmatch(model) for model in models) or self.default_model not in [None, *models]:
-            raise ValueError("Enter model IDs and choose a default from that list")
-        if self.provider == "claude" and (environment or models):
-            raise ValueError("Claude continues with the existing session's configuration")
+        default_model = (self.default_model or "").strip() or None
+        if self.provider == "codex":
+            environment = environment_reference(self.environment)
+            models = list(dict.fromkeys(model.strip() for model in self.models))
+            if any(not OPTION.fullmatch(model) for model in models) or default_model not in [None, *models]:
+                raise ValueError("Enter model IDs and choose a default from that list")
+        else:
+            if (self.environment or "").strip() or self.models or default_model:
+                raise ValueError("Claude uses the existing session's model and environment")
+            environment, models = None, []
         sessions = list(dict.fromkeys(session_reference(self.provider, item.strip()) for item in self.sessions))
         if not all(sessions):
             raise ValueError("Enter valid conversation identifiers")
         return self.model_copy(update={"name": name, "instructions": instructions, "environment": environment,
-                                       "models": models, "sessions": sessions})
+                                       "models": models, "default_model": default_model, "sessions": sessions})
 
 
 class ProfileEdit(Profile):
