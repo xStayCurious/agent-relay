@@ -2,13 +2,15 @@
 
 import asyncio
 import hashlib
-import stat
 import json
+import logging
 import os
 import re
 import signal
+import stat
 from dataclasses import dataclass
 from pathlib import Path
+from time import monotonic
 from uuid import UUID
 
 from dispatch_contract import (ExternalRef, NotSubmitted, Reconciliation, ReconciliationStatus,
@@ -16,11 +18,59 @@ from dispatch_contract import (ExternalRef, NotSubmitted, Reconciliation, Reconc
 
 MAX_OUTPUT = 512 * 1024
 MAX_LINE = 64 * 1024
+MAX_STDERR = 16 * 1024
 VERSION = "codex-cli 0.177.4"
+LOG = logging.getLogger(__name__)
+
+# Child output can quote prompts, tokens and URLs. Emit only fixed labels.
+CLI_HINTS = {
+    "stdin-read-failed": (b"failed to read prompt from stdin", b"no prompt provided"),
+    "reading-stdin": (b"reading prompt from stdin",),
+    "dns": (b"dns error", b"failed to lookup address", b"name resolution", b"no address associated", b"no such host"),
+    "tls": (b"certificate", b"tls handshake", b"ssl error"),
+    "connect": (b"error sending request", b"failed to connect", b"error trying to connect", b"network is unreachable", b"connection refused"),
+    "permission": (b"permission denied", b"operation not permitted"),
+    "read-only-filesystem": (b"read-only file system",),
+    "missing-path": (b"no such file or directory", b"error finding codex home"),
+    "thread-limit": (b"failed to spawn thread", b"resource temporarily unavailable"),
+    "sign-in": (b"sign in with chatgpt", b"401 unauthorized", b"token refresh"),
+    "arguments": (b"unexpected argument", b"invalid value", b"does not support config override"),
+    "cloud-submit": (b"before retrying submission",),
+}
+
+
+def diagnostic_hints(output):
+    sample = output.lower()
+    hints = [label for label, phrases in CLI_HINTS.items() if any(p in sample for p in phrases)]
+    return ",".join(hints) or ("unclassified" if output else "none")
 
 
 class CLIError(RuntimeError):
     pass
+
+
+class DirectProblem(Exception):
+    def __init__(self, reason, *, uncertain=False):
+        self.reason = reason
+        self.uncertain = uncertain
+        super().__init__(reason)
+
+
+def direct_reason(message):
+    value = message.lower()
+    if any(hint in value for hint in ("not logged", "sign in", "unauthorized", "authentication", "token expired", "401")):
+        return "sign_in"
+    if any(hint in value for hint in ("rate limit", "quota", "too many requests", "429")):
+        return "limits"
+    if any(hint in value for hint in ("session not found", "thread not found", "archived", "session is missing")):
+        return "session"
+    if "model" in value and any(hint in value for hint in ("not found", "unavailable", "unsupported", "invalid")):
+        return "model"
+    if "environment" in value and any(hint in value for hint in ("not found", "unavailable", "inaccessible", "invalid")):
+        return "environment"
+    if any(hint in value for hint in ("permission", "denied", "policy", "403")):
+        return "access"
+    return "delivery"
 
 
 @dataclass(frozen=True)
@@ -69,7 +119,7 @@ class CodexCLI:
         if mode != "chatgpt":
             raise CLIError("Only official local ChatGPT sign-in is supported")
 
-    async def run(self, args, *, prompt=None, on_event=None, include_stderr=False, preflight=False):
+    async def run(self, args, *, prompt=None, on_event=None, include_stderr=False, preflight=False, allow_failure=False):
         if not self.enabled:
             raise CLIError("Codex is disabled")
         self.validate_boundary()
@@ -79,23 +129,45 @@ class CodexCLI:
             raise CLIError("Invalid CLI timeout")
         # A dedicated CLI home and fixed environment exclude the relay key, other
         # provider homes, GitHub access and inference API credentials.
-        process = await asyncio.create_subprocess_exec(
-            self.executable, *args, cwd=self.cwd, start_new_session=True,
-            env={"HOME": str(self.home), "CODEX_HOME": str(self.home / ".codex"),
-                 "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
-            stdin=asyncio.subprocess.PIPE if prompt is not None else asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT if include_stderr else asyncio.subprocess.DEVNULL,
-            limit=MAX_LINE,
-        )
+        started = monotonic()
+        process = stderr_task = None
+        stderr_tail = bytearray()
         lines = []
-        size = 0
+        size = stderr_size = 0
+        stage = "spawn"
+
+        async def read_stderr():
+            nonlocal stderr_size
+            while chunk := await process.stderr.read(4096):
+                stderr_size += len(chunk)
+                stderr_tail.extend(chunk)
+                del stderr_tail[:-MAX_STDERR]
+
         try:
             async with asyncio.timeout(min(self.timeout, 10) if preflight else self.timeout):
+                process = await asyncio.create_subprocess_exec(
+                    self.executable, *args, cwd=self.cwd, start_new_session=True,
+                    env={"HOME": str(self.home), "CODEX_HOME": str(self.home / ".codex"),
+                         "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
+                    stdin=asyncio.subprocess.PIPE if prompt is not None else asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.STDOUT if include_stderr else asyncio.subprocess.PIPE,
+                    limit=MAX_LINE,
+                )
+                if not include_stderr:
+                    stderr_task = asyncio.create_task(read_stderr())
+                stdin_error = None
                 if prompt is not None:
-                    process.stdin.write(prompt.encode())
-                    await process.stdin.drain()
-                    process.stdin.close()
+                    stage = "stdin"
+                    try:
+                        process.stdin.write(prompt.encode())
+                        await process.stdin.drain()
+                    except (BrokenPipeError, ConnectionResetError) as exc:
+                        # An early CLI exit can close stdin before printing its error.
+                        stdin_error = exc
+                    finally:
+                        process.stdin.close()
+                stage = "stdout"
                 async for line in process.stdout:
                     size += len(line)
                     if size > MAX_OUTPUT:
@@ -106,14 +178,36 @@ class CodexCLI:
                         except (ValueError, UnicodeError):
                             continue
                         if isinstance(event, dict):
+                            stage = "event"
                             on_event(event)
+                            stage = "stdout"
                     lines.append(line)
-                if await process.wait():
+                stage = "exit"
+                await process.wait()
+                if stderr_task is not None:
+                    await stderr_task
+                if stdin_error is not None:
+                    stage = "stdin"
+                    raise stdin_error
+                if process.returncode and not allow_failure:
                     raise CLIError("Codex CLI failed")
-        except (OSError, ValueError, TimeoutError) as exc:
+        except (CLIError, OSError, ValueError, TimeoutError) as exc:
+            LOG.warning(
+                "CLI failure stage=%s exception=%s errno=%s exit=%s elapsed=%.2fs stdin=%s "
+                "cwd=%s stdout_bytes=%d stderr_bytes=%d stderr_hints=%s",
+                stage, type(exc).__name__, getattr(exc, "errno", None),
+                process.returncode if process is not None else None, monotonic() - started,
+                "pipe" if prompt is not None else "closed", "role-home" if self.cwd == self.home else "configured",
+                size, stderr_size, diagnostic_hints(stderr_tail),
+            )
+            if isinstance(exc, CLIError):
+                raise
             raise CLIError("Codex CLI output or execution interrupted") from exc
         finally:
-            if process.returncode is None:
+            if stderr_task is not None and not stderr_task.done():
+                stderr_task.cancel()
+                await asyncio.gather(stderr_task, return_exceptions=True)
+            if process is not None and process.returncode is None:
                 try:
                     os.killpg(process.pid, signal.SIGKILL)
                 except ProcessLookupError:
@@ -185,7 +279,7 @@ class CodexCloud:
 
     async def direct(self, environment, session, model, prompt, remember):
         try:
-            if not session and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", environment or ""):
+            if not session and environment and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", environment):
                 raise CLIError("Invalid saved environment")
             if model and (session or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", model)):
                 raise CLIError("Invalid model")
@@ -193,37 +287,62 @@ class CodexCloud:
                 thread_id(session)
             await self.cli.verify_account()
         except (CLIError, OSError) as exc:
-            raise NotSubmitted("Codex account or arguments failed preflight") from exc
+            raise DirectProblem("sign_in") from exc
 
         args = ["exec", "--cloud", "--skip-git-repo-check", "--json",
                 "-c", 'cli_auth_credentials_store="file"']
         if session:
             args += ["resume", session]
         else:
-            args += ["--env", environment]
+            if environment:
+                args += ["--env", environment]
             if model:
                 args += ["--model", model]
-        reference, reply, completed = None, None, False
+        reference, reply, completed, problem = None, None, False, None
+        event_stage = "no-events"
+        event_hints = "none"
 
         def receive(event):
-            nonlocal reference, reply, completed
+            nonlocal reference, reply, completed, problem, event_stage, event_hints
             kind = event.get("type")
             if kind == "thread.started":
+                event_stage = "thread-started"
                 identified = thread_id(event.get("thread_id"))
                 if (session or reference) and identified != (session or reference):
                     raise CLIError("Cloud reported a different conversation")
                 reference = identified
                 remember(ExternalRef("codex_thread", identified))
+            if kind == "turn.started":
+                event_stage = "turn-started"
             if kind == "item.completed":
                 item = event.get("item")
                 if isinstance(item, dict) and item.get("type") == "agent_message" and isinstance(item.get("text"), str):
                     reply = item["text"][:16000]
             if kind == "turn.completed":
+                event_stage = "turn-completed"
                 completed = True
+            if kind in {"error", "turn.failed"}:
+                event_stage = "turn-failed" if kind == "turn.failed" else "provider-error"
+                error = event.get("error", event)
+                message = error.get("message", "") if isinstance(error, dict) else str(error)
+                message = str(message)
+                problem = direct_reason(message)
+                event_hints = diagnostic_hints(message.encode("utf-8", errors="replace"))
 
-        await self.cli.run((*args, "-"), prompt=prompt, on_event=receive)
-        if not reference or not completed:
-            raise CLIError("Cloud did not confirm the turn")
+        cli_failed = False
+        try:
+            await self.cli.run((*args, "-"), prompt=prompt, on_event=receive)
+        except (CLIError, OSError):
+            cli_failed = True
+        if cli_failed or problem or not reference or not completed:
+            LOG.warning(
+                "Codex Direct uncertain event_stage=%s thread_seen=%s completed=%s reply_seen=%s "
+                "cli_failed=%s reason=%s event_hints=%s resume=%s explicit_env=%s explicit_model=%s",
+                event_stage, reference is not None, completed, reply is not None,
+                cli_failed, problem or "delivery", event_hints,
+                bool(session), bool(environment and not session), bool(model),
+            )
+            raise DirectProblem(problem or "delivery", uncertain=True)
         return {"session": reference, "text": reply}
 
     async def reconcile(self, spec, reference):

@@ -11,7 +11,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from codex_cli import CLIError, thread_id
+from codex_cli import CLIError, DirectProblem, thread_id
 from dispatch import connect
 from dispatch_contract import NotSubmitted, SubmissionUncertain, safe_approved_text
 
@@ -24,6 +24,11 @@ def session_reference(provider, value):
     if not value:
         return None
     if provider == "codex":
+        if "://" in value:
+            parsed = urlsplit(value)
+            if parsed.scheme != "https" or parsed.netloc != "chatgpt.com" or not parsed.path.startswith("/codex/"):
+                raise ValueError("Enter a Codex Cloud thread UUID or ChatGPT Codex link")
+            value = parsed.path.rstrip("/").rsplit("/", 1)[-1]
         try:
             return thread_id(value)
         except CLIError as exc:
@@ -38,13 +43,55 @@ def session_reference(provider, value):
     return value
 
 
+def environment_reference(value):
+    if value is None or not value.strip():
+        return None
+    value = value.strip()
+    if "://" in value:
+        parsed = urlsplit(value)
+        if (parsed.scheme != "https" or parsed.netloc != "chatgpt.com"
+                or not re.fullmatch(r"/codex/(?:settings/)?environments/[^/]+/?", parsed.path)):
+            raise ValueError("Paste a saved Codex environment ID or its ChatGPT link")
+        value = parsed.path.rstrip("/").rsplit("/", 1)[-1]
+    if not OPTION.fullmatch(value):
+        raise ValueError("Invalid saved Codex environment ID")
+    return value
+
+
 class Profile(BaseModel):
     model_config = ConfigDict(extra="forbid")
     name: str = Field(min_length=1, max_length=80)
     provider: Literal["codex", "claude"]
-    environment: str | None = None
+    environment: str | None = Field(None, max_length=400)
     models: list[str] = Field(default_factory=list, max_length=20)
     sessions: list[str] = Field(default_factory=list, max_length=50)
+    instructions: str = Field("", max_length=2000)
+    default_model: str | None = Field(None, max_length=128)
+
+    def normalized(self):
+        name, instructions = self.name.strip(), self.instructions.strip()
+        if not name or not all(safe_approved_text(value) for value in (self.name, self.instructions)):
+            raise ValueError("Enter a valid profile name and instructions")
+        environment = environment_reference(self.environment)
+        models = list(dict.fromkeys(model.strip() for model in self.models))
+        if any(not OPTION.fullmatch(model) for model in models) or self.default_model not in [None, *models]:
+            raise ValueError("Enter model IDs and choose a default from that list")
+        if self.provider == "claude" and (environment or models):
+            raise ValueError("Claude continues with the existing session's configuration")
+        sessions = list(dict.fromkeys(session_reference(self.provider, item.strip()) for item in self.sessions))
+        if not all(sessions):
+            raise ValueError("Enter valid conversation identifiers")
+        return self.model_copy(update={"name": name, "instructions": instructions, "environment": environment,
+                                       "models": models, "sessions": sessions})
+
+
+class ProfileEdit(Profile):
+    id: str = Field(max_length=40)
+
+
+class ImportSession(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    reference: str = Field(min_length=1, max_length=400)
 
 
 def load_profiles(path):
@@ -53,20 +100,13 @@ def load_profiles(path):
     if len(data) > 64 * 1024:
         raise ValueError("Direct profile file exceeds the size limit")
     values = json.loads(data)
-    if not isinstance(values, dict) or not 1 <= len(values) <= 25:
-        raise ValueError("Direct requires owner-configured profiles")
+    if not isinstance(values, dict) or len(values) > 25:
+        raise ValueError("Invalid direct profile file")
     profiles = {}
     for name, raw in values.items():
-        profile = Profile.model_validate(raw)
-        if (not SLUG.fullmatch(name) or not safe_approved_text(profile.name)
-                or any(not OPTION.fullmatch(model) for model in profile.models)
-                or (profile.provider == "codex" and (not profile.environment or not OPTION.fullmatch(profile.environment)))
-                or (profile.provider == "claude" and (profile.environment or profile.models or not profile.sessions))):
-            raise ValueError("Invalid direct profile")
-        profile.sessions = [session_reference(profile.provider, item) for item in profile.sessions]
-        if not all(profile.sessions) or len(profile.sessions) != len(set(profile.sessions)):
-            raise ValueError("Invalid direct profile session list")
-        profiles[name] = profile
+        if not SLUG.fullmatch(name):
+            raise ValueError("Invalid direct profile ID")
+        profiles[name] = Profile.model_validate(raw).normalized()
     return profiles
 
 
@@ -83,9 +123,23 @@ def clean_text(value):
     return "".join(c for c in value[:16000] if c in "\n\t" or category(c) not in {"Cc", "Cf", "Cs"})
 
 
+def problem_text(provider, reason):
+    if reason == "sign_in":
+        command = "codex login --device-auth" if provider == "codex" else "claude auth login"
+        return f"Sign in on the Pi under agentrelay-{provider}: {command}"
+    return {
+        "limits": "The provider reported a usage or rate limit. Check the account before sending again.",
+        "session": "The provider could not open this conversation. Confirm the ID and access in the provider app.",
+        "model": "The model is unavailable. Edit the profile or use the provider default.",
+        "environment": "The saved environment is unavailable. Check access and the ID in Codex Cloud.",
+        "access": "The provider denied access. Check the signed-in account and workspace permissions.",
+        "role": "The provider role is unavailable or busy. Check its service on the Pi.",
+    }.get(reason, "The provider did not confirm delivery. Check the existing conversation before sending again.")
+
+
 class Direct:
     def __init__(self, path, profiles, clients):
-        self.path, self.profiles, self.clients = path, profiles, clients
+        self.path, self.seed, self.clients = path, profiles, clients
         self.worker = None
 
     def initialize(self):
@@ -94,7 +148,23 @@ class Direct:
                 id TEXT PRIMARY KEY, request TEXT NOT NULL, status TEXT NOT NULL,
                 session TEXT, text TEXT
             )""")
+            if "error" not in {row[1] for row in db.execute("PRAGMA table_info(direct_turns)")}:
+                db.execute("ALTER TABLE direct_turns ADD COLUMN error TEXT")
             db.execute("UPDATE direct_turns SET status='unknown' WHERE status='sending'")
+            db.execute("CREATE TABLE IF NOT EXISTS direct_profiles(id TEXT PRIMARY KEY, profile TEXT NOT NULL)")
+            db.executemany("INSERT OR IGNORE INTO direct_profiles VALUES (?,?)",
+                           ((name, profile.model_dump_json()) for name, profile in self.seed.items()))
+
+    def profiles(self, db):
+        return {name: Profile.model_validate_json(profile) for name, profile in
+                db.execute("SELECT id,profile FROM direct_profiles ORDER BY id")
+                if json.loads(profile)["provider"] in self.clients}
+
+    def profile(self, db, name):
+        profile = self.profiles(db).get(name)
+        if profile is None:
+            raise HTTPException(404, "Unknown or unavailable profile")
+        return profile
 
     async def close(self):
         if self.worker is not None:
@@ -103,14 +173,14 @@ class Direct:
                 await self.worker
 
     def snapshot(self, db, uid):
-        row = db.execute("SELECT request,status,session,text FROM direct_turns WHERE id=?", (uid,)).fetchone()
+        row = db.execute("SELECT request,status,session,text,error FROM direct_turns WHERE id=?", (uid,)).fetchone()
         if row is None:
             raise HTTPException(404, "No message with that request ID")
-        encoded, status, session, text = row
+        encoded, status, session, text, error = row
         data = json.loads(encoded)
         provider = data["provider"]
         return {"id": uid, "profile": data["profile"], "provider": provider, "status": status,
-                "session": session, "text": text,
+                "session": session, "text": text, "error": error,
                 "url": f"https://claude.ai/code/{session}" if provider == "claude" and session else None}
 
     def profile_sessions(self, db, name, profile):
@@ -120,7 +190,7 @@ class Direct:
                 SELECT DISTINCT session FROM direct_turns
                 WHERE session IS NOT NULL AND json_extract(request,'$.profile')=?
                 AND json_extract(request,'$.provider')='codex'
-                AND json_extract(request,'$.environment')=?
+                AND json_extract(request,'$.environment') IS ?
                 ORDER BY rowid DESC LIMIT 50
             """, (name, profile.environment)))
         return list(dict.fromkeys(sessions))
@@ -132,19 +202,22 @@ class Direct:
             with connect(self.path) as db:
                 db.execute("UPDATE direct_turns SET session=? WHERE id=?", (reference, uid))
 
-        text = None
+        text = error = None
         try:
             outcome = await self.clients[profile.provider].send(profile.environment, session, model, prompt, remember)
             status = "queued" if profile.provider == "claude" else "completed"
             text = clean_text(outcome.get("text") or "") or None
             if outcome.get("session"):
                 remember(session_reference(profile.provider, outcome["session"]))
+        except DirectProblem as exc:
+            status = "unknown" if exc.uncertain else "rejected"
+            error = problem_text(profile.provider, exc.reason)
         except NotSubmitted:
-            status = "rejected"
+            status, error = "rejected", problem_text(profile.provider, "role")
         except Exception:
-            status = "unknown"
+            status, error = "unknown", problem_text(profile.provider, "delivery")
         with connect(self.path) as db:
-            db.execute("UPDATE direct_turns SET status=?,text=? WHERE id=?", (status, text, uid))
+            db.execute("UPDATE direct_turns SET status=?,text=?,error=? WHERE id=?", (status, text, error, uid))
 
     def routes(self, authorize, require_owner, bounded_body):
         router = APIRouter(prefix="/direct", dependencies=[Depends(authorize), Depends(require_owner)])
@@ -152,21 +225,68 @@ class Direct:
         @router.get("/profiles")
         def profiles():
             with connect(self.path) as db:
-                return {"profiles": [
-                    {"id": name, "name": p.name, "provider": p.provider, "environment": p.environment,
-                     "models": p.models, "sessions": self.profile_sessions(db, name, p)}
-                    for name, p in self.profiles.items()
+                return {"providers": list(self.clients), "profiles": [
+                    {"id": name, **p.model_dump(), "sessions": self.profile_sessions(db, name, p)}
+                    for name, p in self.profiles(db).items()
                 ]}
+
+        @router.post("/profiles")
+        async def save(http: Request):
+            try:
+                edit = ProfileEdit.model_validate_json(await bounded_body(http))
+                if not SLUG.fullmatch(edit.id):
+                    raise ValueError("Invalid profile identifier")
+                profile = Profile.model_validate(edit.model_dump(exclude={"id"})).normalized()
+            except ValueError as exc:
+                raise HTTPException(422, str(exc) if type(exc) is ValueError else "Invalid profile") from None
+            if profile.provider not in self.clients:
+                raise HTTPException(422, "This provider role is not enabled on the Pi")
+            with connect(self.path) as db:
+                db.execute("BEGIN IMMEDIATE")
+                existing = db.execute("SELECT profile FROM direct_profiles WHERE id=?", (edit.id,)).fetchone()
+                if existing:
+                    old = Profile.model_validate_json(existing[0])
+                    if old.provider != profile.provider:
+                        raise HTTPException(409, "Create a separate profile for a different provider")
+                    profile.sessions = old.sessions
+                elif db.execute("SELECT count(*) FROM direct_profiles").fetchone()[0] >= 25:
+                    raise HTTPException(409, "Profile limit reached")
+                db.execute("""
+                    INSERT INTO direct_profiles VALUES (?,?)
+                    ON CONFLICT(id) DO UPDATE SET profile=excluded.profile
+                """, (edit.id, profile.model_dump_json()))
+            return {"id": edit.id}
+
+        @router.post("/profiles/{name}/sessions")
+        async def import_session(name: str, http: Request):
+            try:
+                imported = ImportSession.model_validate_json(await bounded_body(http))
+                with connect(self.path) as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    profile = self.profile(db, name)
+                    session = session_reference(profile.provider, imported.reference.strip())
+                    if not session:
+                        raise ValueError("Enter a conversation ID or link")
+                    if session not in profile.sessions:
+                        if len(profile.sessions) == 50:
+                            raise ValueError("Imported conversation limit reached")
+                        profile.sessions.append(session)
+                        db.execute("UPDATE direct_profiles SET profile=? WHERE id=?",
+                                   (profile.model_dump_json(), name))
+            except ValueError as exc:
+                raise HTTPException(422, str(exc) if type(exc) is ValueError else "Invalid conversation") from None
+            return {"session": session}
 
         @router.post("/profiles/{name}/check")
         async def check(name: str):
-            profile = self.profiles.get(name)
-            if profile is None:
-                raise HTTPException(404, "Unknown profile")
+            with connect(self.path) as db:
+                profile = self.profile(db, name)
             try:
                 await self.clients[profile.provider].check()
+            except DirectProblem as exc:
+                raise HTTPException(503, problem_text(profile.provider, exc.reason)) from None
             except (RuntimeError, OSError, TimeoutError, NotSubmitted, SubmissionUncertain):
-                raise HTTPException(503, "Role unavailable or official account login needs attention") from None
+                raise HTTPException(503, problem_text(profile.provider, "role")) from None
             return {"status": "signed_in"}
 
         @router.get("/messages/{identifier}")
@@ -182,19 +302,24 @@ class Direct:
                     raise ValueError("Invalid message")
             except (ValidationError, ValueError):
                 raise HTTPException(422, "Enter a valid message") from None
-            profile = self.profiles.get(body.profile)
-            if profile is None:
-                raise HTTPException(404, "Unknown profile")
+            with connect(self.path) as db:
+                profile = self.profile(db, body.profile)
             try:
                 session = session_reference(profile.provider, body.session)
             except ValueError as exc:
                 raise HTTPException(422, str(exc)) from None
-            if (profile.provider == "claude" and not session) or (body.model and (session or body.model not in profile.models)):
-                raise HTTPException(422, "This profile cannot send with those session or model settings")
+            if not session and profile.provider == "claude":
+                raise HTTPException(422, "Import an existing Claude conversation")
+            if body.model and (session or body.model not in profile.models):
+                raise HTTPException(422, "Choose a configured model for a new Codex conversation")
+            model = None if session else body.model or profile.default_model
+            prompt = f"{profile.instructions}\n\nUser message:\n{body.prompt}" if profile.instructions else body.prompt
+            if len(prompt) > 4000:
+                raise HTTPException(422, "Shorten the message or profile instructions")
             uid = str(body.id)
             payload = json.dumps({"profile": body.profile, "provider": profile.provider,
                                   "environment": profile.environment, "session": session,
-                                  "model": body.model, "prompt": body.prompt}, sort_keys=True)
+                                  "model": model, "prompt": prompt}, sort_keys=True)
             with connect(self.path) as db:
                 db.execute("BEGIN IMMEDIATE")
                 row = db.execute("SELECT request FROM direct_turns WHERE id=?", (uid,)).fetchone()
@@ -206,9 +331,9 @@ class Direct:
                     raise HTTPException(403, "This conversation must be added to the profile on the Pi")
                 if self.worker is not None and not self.worker.done():
                     raise HTTPException(409, "A provider message is already in flight")
-                db.execute("INSERT INTO direct_turns VALUES (?,?,'sending',?,NULL)", (uid, payload, session))
+                db.execute("INSERT INTO direct_turns(id,request,status,session) VALUES (?,?,'sending',?)", (uid, payload, session))
                 result = self.snapshot(db, uid)
-            self.worker = asyncio.create_task(self.deliver(uid, profile, body.prompt, session, body.model))
+            self.worker = asyncio.create_task(self.deliver(uid, profile, prompt, session, model))
             return result
 
         return router

@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 import os
 import socket
 import struct
@@ -9,7 +10,7 @@ import sys
 from dataclasses import asdict
 from pathlib import Path
 
-from codex_cli import CLIError, CodexCLI, CodexCloud
+from codex_cli import CLIError, CodexCLI, CodexCloud, DirectProblem, direct_reason
 from direct import session_reference
 from dispatch_contract import (safe_approved_text, ExternalRef, NotSubmitted, Reconciliation, ReconciliationStatus,
                                SubmissionUncertain, validate_reference)
@@ -17,6 +18,7 @@ from manager import CodexManager, Plan
 from owner_actions import decode_spec
 
 MAX_FRAME = 512 * 1024
+LOG = logging.getLogger(__name__)
 
 
 def frame(data):
@@ -40,6 +42,8 @@ async def exchange(path, request, on_reference=lambda ref: None):
                     on_reference(reference)
                 elif "value" in response:
                     return response["value"]
+                elif response.get("error") == "direct_problem":
+                    raise DirectProblem(response.get("reason"), uncertain=response.get("uncertain") is True)
                 elif response.get("error") == "not_submitted":
                     raise NotSubmitted("Isolated role rejected the operation before submission")
                 else:
@@ -122,16 +126,21 @@ async def check_direct_account(role, cli):
             if status.get("authMethod") != "claude.ai":
                 raise CLIError("Official Claude account sign-in is required")
     except (CLIError, OSError, ValueError, AttributeError) as exc:
-        raise NotSubmitted("Official account login is unavailable") from exc
+        raise DirectProblem("sign_in") from exc
 
 
 async def send_claude(cli, session, prompt):
     if not session:
         raise NotSubmitted("Select an existing Claude Cloud session")
     await check_direct_account("claude", cli)
-    response = json.loads(await cli.run(("-p", "--cloud", session, "--output-format", "json"), prompt=prompt))
-    if response.get("ok") is not True or response.get("session_id") != session:
-        raise SubmissionUncertain("Claude did not confirm delivery to the selected session")
+    try:
+        response = json.loads(await cli.run(("-p", "--cloud", session, "--output-format", "json"),
+                                            prompt=prompt, allow_failure=True))
+    except (CLIError, OSError, ValueError) as exc:
+        raise DirectProblem("delivery", uncertain=True) from exc
+    if not isinstance(response, dict) or response.get("ok") is not True or response.get("session_id") != session:
+        detail = response.get("error", "") if isinstance(response, dict) else ""
+        raise DirectProblem(direct_reason(str(detail)), uncertain=True)
     return {"session": session}
 
 
@@ -173,6 +182,7 @@ def service(role, config):
     async def handle(reader, writer):
         client = writer.get_extra_info("socket")
         _, uid, _ = struct.unpack("3i", client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+        method = None
         try:
             if uid != relay_uid:
                 raise NotSubmitted("Role peer is unauthorized")
@@ -235,9 +245,13 @@ def service(role, config):
                 else:
                     raise NotSubmitted("Role operation is unauthorized")
                 writer.write(frame({"value": value}))
+        except DirectProblem as exc:
+            writer.write(frame({"error": "direct_problem", "reason": exc.reason, "uncertain": exc.uncertain}))
         except NotSubmitted:
             writer.write(frame({"error": "not_submitted"}))
-        except Exception:
+        except Exception as exc:
+            if role == "codex" and method == "direct_send":
+                LOG.warning("Codex Direct role IPC failure exception=%s", type(exc).__name__)
             writer.write(frame({"error": "uncertain"}))
         finally:
             try:

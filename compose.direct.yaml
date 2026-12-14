@@ -6,6 +6,7 @@ services:
       RELAY_KEY_FILE: /run/secrets/relay-key
       RELAY_OWNER_KEY_FILE: /run/secrets/owner-key
       RELAY_ENABLE_LIVE: ${AGENTRELAY_ENABLE_LIVE:?set owner-approved to enable the direct profile}
+      RELAY_DIRECT_PROVIDERS: ${AGENTRELAY_DIRECT_PROVIDERS:-}
       RELAY_DIRECT_PROFILES_FILE: /run/agentrelay/direct.json
     secrets:
       - source: relay_key
@@ -14,7 +15,7 @@ services:
         target: owner-key
     volumes:
       - type: bind
-        source: ${AGENTRELAY_DIRECT_PROFILES_FILE:?set the protected direct-profile JSON path}
+        source: ${AGENTRELAY_DIRECT_PROFILES_FILE:-./deploy/direct-profiles.empty.json}
         target: /run/agentrelay/direct.json
         read_only: true
         bind:

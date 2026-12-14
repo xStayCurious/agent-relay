@@ -1,11 +1,46 @@
 # Direct Cloud on the Pi
 
-Use the Android **Direct** tab. The Codex profile starts in one owner-selected
-saved Cloud environment and shows replies. You can continue its threads or
+Use the Android **Direct** tab. A new Codex conversation uses the Cloud default or a saved environment you select, and shows replies. You can continue its threads or
 add an existing Cloud UUID to the profile. The Claude profile queues
 messages into existing sessions and opens the official Claude session for
 replies. Start a Claude session on Claude's site first. The CLI does not
 return the reply or create a fresh non-interactive session in this mode.
+
+## Update an existing Direct deployment
+
+Once the new revision is checked out, update the Pi’s host role code before
+rebuilding the relay with the same Direct Compose files and project name:
+
+```bash
+sudo install -o root -g root -m 0644 server/{codex_cli,direct,role_ipc}.py /opt/agentrelay/server/
+sudo systemctl restart agentrelay-role@codex.service
+# If you also enabled Claude:
+# sudo systemctl restart agentrelay-role@claude.service
+```
+
+Then run the Compose build command below and install the matching APK. Your
+existing sign-in, profiles, keys, and Tailscale configuration stay in place.
+
+If Codex signs in but Direct reports **Delivery uncertain**, check
+`sudo journalctl -u agentrelay-role@codex.service -n 40 --no-pager`. CLI
+failures report the exit status, failing stage and allowlisted stderr hints.
+For Ubuntu hosts using systemd-resolved's `127.0.0.53` or `127.0.0.54` stub,
+point the pinned musl CLI at the upstream nameservers inside the Codex unit.
+This keeps the localhost and Tailscale restrictions in effect.
+
+```bash
+if awk '$1 == "nameserver" && $2 ~ /^127\.0\.0\.(53|54)$/ {found=1} END {exit !found}' /etc/resolv.conf &&
+   test -s /run/systemd/resolve/resolv.conf; then
+  sudo install -D -m 0644 deploy/systemd/codex-upstream-dns.conf \
+    /etc/systemd/system/agentrelay-role@codex.service.d/20-upstream-dns.conf
+  sudo systemctl daemon-reload
+  sudo systemctl restart agentrelay-role@codex.service
+fi
+```
+
+Restart the role when upstream DNS changes so the bind mount picks up the
+updated resolver file. Check the provider for any previous uncertain send
+before manually submitting another request.
 
 ## Set up once
 
@@ -18,6 +53,7 @@ return the reply or create a fresh non-interactive session in this mode.
    Only sign in as `agentrelay-codex` for Direct. A planner login, GitHub reader
    token and Phase 3 setup are unnecessary. In Codex Cloud, choose a saved
    environment limited to a disposable or explicitly authorized repository.
+   If you use the Cloud default, confirm that its repository access is appropriate.
 3. For Claude, confirm your account and intended private use are authorized
    under [Anthropic's credential rules](https://code.claude.com/docs/en/legal-and-compliance#authentication-and-credential-use).
    Use the [official native CLI](https://code.claude.com/docs/en/setup) and
@@ -56,32 +92,31 @@ PY
 done
 ```
 
-Create `/etc/agentrelay/direct.json` with `sudoedit`. Example for both
-providers. Remove the Claude entry until its role and session are ready.
-Models are optional owner choices for **new Codex threads**. Continuing a
-thread uses its existing model and environment. Cloud effort overrides are
-not supported by this CLI path.
-
-```json
-{
-  "codex-dev": {"name":"Codex development","provider":"codex","environment":"REPLACE_WITH_SAVED_ID","models":[],"sessions":[]},
-  "claude-dev": {"name":"Claude development","provider":"claude","sessions":["REPLACE_WITH_SESSION_ID_OR_URL"]}
-}
-```
+Save or edit the relay hostname and the two existing keys in Android under
+**Connection settings**. Profiles now live in SQLite and can be created or
+edited from **Direct → New profile** without editing JSON. Legacy profile
+files are imported if you keep exporting their existing path during upgrade.
+After that, Android edits take precedence.
 
 ```bash
-sudo chown root:10001 /etc/agentrelay/direct.json
-sudo chmod 0440 /etc/agentrelay/direct.json
 read -rp 'Existing Compose project name: ' relay_project
 export AGENTRELAY_RELAY_KEY_FILE=/etc/agentrelay/relay.key
 export AGENTRELAY_OWNER_KEY_FILE=/etc/agentrelay/owner.key
-export AGENTRELAY_DIRECT_PROFILES_FILE=/etc/agentrelay/direct.json
 export AGENTRELAY_ENABLE_LIVE=owner-approved
+export AGENTRELAY_DIRECT_PROVIDERS=codex
 overlays=(-f compose.yaml -f compose.direct.yaml)
-# Once Claude is configured: overlays+=(-f compose.direct.claude.yaml)
+# To enable both configured roles instead:
+# export AGENTRELAY_DIRECT_PROVIDERS=codex,claude
+# overlays+=(-f compose.direct.claude.yaml)
 docker compose -p "$relay_project" "${overlays[@]}" up -d --build --wait relay
 curl -f -o /dev/null http://127.0.0.1:8765/live
 ```
+
+Leave the Codex environment blank to use the account’s Cloud default. To select a saved environment, paste its ID or dedicated ChatGPT environment link. Add optional model IDs,
+a default model and reusable agent instructions. To import a conversation,
+paste the provider's session ID or link into **Conversation ID or link** and
+tap **Import conversation**. Only import sessions you authorize this relay to
+access. A continuation keeps the provider's existing model and environment.
 
 In Android, select a Direct profile and **Check account**. Send a short owner
 message to Codex with the thread field blank. Continue using the returned

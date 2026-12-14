@@ -5,12 +5,12 @@ from uuid import uuid4
 import pytest
 from fastapi.testclient import TestClient
 
-from codex_cli import CodexCloud
+from codex_cli import CodexCloud, DirectProblem
 from direct import Direct, Profile
 from main import create_app
 from role_ipc import send_claude
 from test_main import AUTH, KEY, wait_for
-from test_phase2 import OWNER, OWNER_AUTH, THREAD
+from test_phase2 import OWNER, OWNER_AUTH, THREAD, fake_cli
 
 
 def test_codex_direct_start_and_continue_preserve_provider_output():
@@ -30,13 +30,41 @@ def test_codex_direct_start_and_continue_preserve_provider_output():
 
     cloud = CodexCloud(CLI(), {})
     calls, references = [], []
-    for session, model in ((None, "gpt-test"), (THREAD, None)):
-        assert asyncio.run(cloud.direct("saved-env", session, model, "hello", references.append)) == {
+    for environment, session, model in (("saved-env", None, "gpt-test"), (None, None, "gpt-test"), ("saved-env", THREAD, None)):
+        assert asyncio.run(cloud.direct(environment, session, model, "hello", references.append)) == {
             "session": THREAD, "text": "Hello",
         }
     assert calls[0][-5:] == ("--env", "saved-env", "--model", "gpt-test", "-")
-    assert calls[1][-3:] == ("resume", THREAD, "-")
+    assert calls[1][-3:] == ("--model", "gpt-test", "-")
+    assert calls[2][-3:] == ("resume", THREAD, "-")
+    assert all("--env" not in args for args in calls[1:])
     assert all(reference.identifier == THREAD for reference in references)
+
+
+def test_codex_direct_logs_sanitized_failure_without_redispatch(tmp_path, caplog):
+    cli = fake_cli(
+        tmp_path,
+        "assert sys.stdin.read() == 'private-prompt'\n"
+        "with open('sends', 'a') as calls: calls.write('sent\\n')\n"
+        f"print(json.dumps({{'type': 'thread.started', 'thread_id': {THREAD!r}}}), flush=True)\n"
+        "print(json.dumps({'type': 'turn.failed', 'error': {'message': 'connection refused: private-url'}}))\n"
+        "sys.stderr.write('private-output ' * 16000)\n"
+        "sys.stderr.write('dns error: private-prompt; token=private-key\\n')\n"
+        "raise SystemExit(7)\n",
+    )
+    refs = []
+    with pytest.raises(DirectProblem) as failure:
+        asyncio.run(CodexCloud(cli, {}).direct(None, None, None, "private-prompt", refs.append))
+    assert failure.value.uncertain
+    assert (tmp_path / "sends").read_text() == "sent\n"
+    assert [ref.identifier for ref in refs] == [THREAD]
+    assert "exit=7" in caplog.text
+    assert "stderr_hints=dns" in caplog.text
+    assert "event_stage=turn-failed" in caplog.text
+    assert "event_hints=connect" in caplog.text
+    assert "thread_seen=True completed=False" in caplog.text
+    assert "private-" not in caplog.text
+    assert THREAD not in caplog.text
 
 
 def test_claude_uses_official_account_and_confirmed_existing_session():
@@ -51,18 +79,21 @@ def test_claude_uses_official_account_and_confirmed_existing_session():
     assert value == {"session": "session_example"}
 
 
-def test_direct_requires_owner_scope_and_keeps_replay_single_send(tmp_path):
+@pytest.mark.parametrize("environment", ["saved-env", None])
+def test_direct_requires_owner_scope_and_keeps_replay_single_send(tmp_path, environment):
+    expected_environment = environment
     class Agent:
         calls = 0
 
         async def send(self, environment, session, model, prompt, remember):
+            assert environment == expected_environment
             self.calls += 1
             remember(THREAD)
             return {"session": THREAD, "text": "Codex reply"}
 
     agent = Agent()
     path = tmp_path / "db"
-    direct = Direct(path, {"dev": Profile(name="Codex", provider="codex", environment="saved-env")},
+    direct = Direct(path, {"dev": Profile(name="Codex", provider="codex", environment=environment)},
                     {"codex": agent})
     with TestClient(create_app(path, KEY, owner_key=OWNER, direct=direct)) as client:
         request = {"id": str(uuid4()), "prompt": "Hello", "profile": "dev"}
@@ -76,3 +107,49 @@ def test_direct_requires_owner_scope_and_keeps_replay_single_send(tmp_path):
         assert client.get(url, headers=OWNER_AUTH).json()["text"] == "Codex reply"
         assert agent.calls == 1
         assert client.get("/direct/profiles", headers=OWNER_AUTH).json()["profiles"][0]["sessions"] == [THREAD]
+        next_id = str(uuid4())
+        continuation = request | {"id": next_id, "session": THREAD}
+        assert client.post("/direct/messages", json=continuation, headers=OWNER_AUTH).status_code == 202
+        wait_for(lambda: client.get(f"/direct/messages/{next_id}", headers=OWNER_AUTH).json()["status"] == "completed")
+        assert agent.calls == 2
+
+
+def test_owner_can_edit_profiles_import_links_and_keep_settings_after_restart(tmp_path):
+    class Agent:
+        async def check(self):
+            from codex_cli import DirectProblem
+            raise DirectProblem("sign_in")
+
+        async def send(self, environment, session, model, prompt, remember):
+            assert (environment, session, model) == ("environment_1", None, "gpt-test")
+            assert prompt == "Write concise replies\n\nUser message:\nHello"
+            return {"session": THREAD, "text": "Reply"}
+
+    path = tmp_path / "relay.db"
+    agent = Agent()
+    def app():
+        return create_app(path, KEY, owner_key=OWNER, direct=Direct(path, {}, {"codex": agent}))
+
+    data = {
+        "id": "personal", "name": "Personal Codex", "provider": "codex",
+        "environment": "https://chatgpt.com/codex/settings/environments/environment_1",
+        "models": ["gpt-test"], "default_model": "gpt-test", "instructions": "Write concise replies",
+    }
+    with TestClient(app()) as client:
+        assert client.post("/direct/profiles", json=data, headers=AUTH).status_code == 403
+        assert client.post("/direct/profiles", json=data, headers=OWNER_AUTH).status_code == 200
+        response = client.post("/direct/profiles/personal/sessions", headers=OWNER_AUTH,
+                               json={"reference": f"https://chatgpt.com/codex/tasks/{THREAD}?x=1"})
+        assert response.json() == {"session": THREAD}
+        assert client.post("/direct/profiles", json=data | {"name": "Renamed"}, headers=OWNER_AUTH).status_code == 200
+    with TestClient(app()) as client:
+        profile = client.get("/direct/profiles", headers=OWNER_AUTH).json()["profiles"][0]
+        assert profile["name"] == "Renamed" and profile["sessions"] == [THREAD]
+        assert profile["environment"] == "environment_1" and profile["default_model"] == "gpt-test"
+        check = client.post("/direct/profiles/personal/check", headers=OWNER_AUTH)
+        assert check.status_code == 503 and "codex login --device-auth" in check.json()["detail"]
+        uid = str(uuid4())
+        assert client.post("/direct/messages", headers=OWNER_AUTH, json={
+            "id": uid, "profile": "personal", "prompt": "Hello",
+        }).status_code == 202
+        wait_for(lambda: client.get(f"/direct/messages/{uid}", headers=OWNER_AUTH).json()["status"] == "completed")

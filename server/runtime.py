@@ -138,9 +138,14 @@ def options(env=None):
         return env.get("RELAY_DB", "relay.db"), key, kwargs
     if mode == "direct":
         path = env.get("RELAY_DB", "relay.db")
-        profiles = load_profiles(env["RELAY_DIRECT_PROFILES_FILE"])
-        providers = {p.provider for p in profiles.values()}
+        profiles_file = env.get("RELAY_DIRECT_PROFILES_FILE")
+        profiles = load_profiles(profiles_file) if profiles_file else {}
+        configured = env.get("RELAY_DIRECT_PROVIDERS", "").strip()
+        providers = ({name.strip() for name in configured.split(",")} if configured
+                     else {p.provider for p in profiles.values()} or {"codex"})
         uids = {"codex": 10003, "claude": 10005}
+        if not providers <= uids.keys():
+            raise ValueError("Choose codex and/or claude as Direct provider roles")
         paths, probes = role_wiring(providers, {provider: uids[provider] for provider in providers})
         kwargs.update(direct=Direct(path, profiles, {name: DirectClient(sock) for name, sock in paths.items()}),
                       probes=probes)
