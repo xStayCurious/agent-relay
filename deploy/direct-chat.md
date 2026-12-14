@@ -1,7 +1,6 @@
 # Direct Cloud on the Pi
 
-Use the Android **Direct** tab. The Codex profile starts in one owner-selected
-saved Cloud environment and shows replies. You can continue its threads or
+Use the Android **Direct** tab. A new Codex conversation uses the Cloud default or a saved environment you select, and shows replies. You can continue its threads or
 add an existing Cloud UUID to the profile. The Claude profile queues
 messages into existing sessions and opens the official Claude session for
 replies. Start a Claude session on Claude's site first. The CLI does not
@@ -18,6 +17,7 @@ return the reply or create a fresh non-interactive session in this mode.
    Only sign in as `agentrelay-codex` for Direct. A planner login, GitHub reader
    token and Phase 3 setup are unnecessary. In Codex Cloud, choose a saved
    environment limited to a disposable or explicitly authorized repository.
+   If you use the Cloud default, confirm that its repository access is appropriate.
 3. For Claude, confirm your account and intended private use are authorized
    under [Anthropic's credential rules](https://code.claude.com/docs/en/legal-and-compliance#authentication-and-credential-use).
    Use the [official native CLI](https://code.claude.com/docs/en/setup) and
@@ -76,8 +76,7 @@ docker compose -p "$relay_project" "${overlays[@]}" up -d --build --wait relay
 curl -f -o /dev/null http://127.0.0.1:8765/live
 ```
 
-In the profile editor, paste a saved Codex environment ID (or its dedicated
-ChatGPT environment link) to start new conversations. Add optional model IDs,
+Leave the Codex environment blank to use the account’s Cloud default. To select a saved environment, paste its ID or dedicated ChatGPT environment link. Add optional model IDs,
 a default model and reusable agent instructions. To import a conversation,
 paste the provider's session ID or link into **Conversation ID or link** and
 tap **Import conversation**. Only import sessions you authorize this relay to

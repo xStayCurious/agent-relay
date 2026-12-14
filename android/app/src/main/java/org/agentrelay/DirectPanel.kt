@@ -157,8 +157,8 @@ internal fun DirectPanel(host: String, token: String, owner: String, ready: Bool
         }
         if (editProvider == "codex") {
             OutlinedTextField(editEnvironment, { editEnvironment = it }, singleLine = true,
-                label = { Text("Saved environment ID or link") },
-                supportingText = { Text("Needed to start a new conversation.") })
+                label = { Text("Environment ID or link (optional)") },
+                supportingText = { Text("Leave blank to use Codex Cloud’s default.") })
             OutlinedTextField(editModels, { editModels = it }, label = { Text("Model IDs, separated by commas") })
             OutlinedTextField(editDefault, { editDefault = it }, singleLine = true,
                 label = { Text("Default model ID (optional)") })
@@ -208,7 +208,10 @@ internal fun DirectPanel(host: String, token: String, owner: String, ready: Bool
         }, label = { Text(candidate.getString("name")) })
     }
     if (profile != null) {
-        if (!profile.isNull("environment")) Text("Environment · " + profile.getString("environment"))
+        if (provider == "codex" && session.isBlank()) {
+            val environment = if (profile.isNull("environment")) "Cloud default" else profile.getString("environment")
+            Text("Environment · $environment")
+        }
         TextButton(enabled = ready && !busy, onClick = {
             val id = selected
             scope.launch {
@@ -251,7 +254,7 @@ internal fun DirectPanel(host: String, token: String, owner: String, ready: Bool
                     }
                 }
             }) { Text("Import conversation") }
-            if (provider == "codex" && !profile.isNull("environment")) {
+            if (provider == "codex") {
                 TextButton(enabled = !busy && !pending, onClick = { session = ""; model = "" }) {
                     Text("New conversation")
                 }
@@ -261,7 +264,7 @@ internal fun DirectPanel(host: String, token: String, owner: String, ready: Bool
             FilterChip(selected = session == existing, enabled = !busy && !pending,
                 onClick = { session = existing; model = "" }, label = { Text(existing) })
         }
-        if (provider == "codex" && session.isBlank() && !profile.isNull("environment")) {
+        if (provider == "codex" && session.isBlank()) {
             val defaultModel = profile.takeUnless { it.isNull("default_model") }?.optString("default_model")
             Text("New conversation model · " + (model.ifBlank { defaultModel ?: "Provider default" }))
             profile.getJSONArray("models").strings().forEach { available ->
@@ -272,7 +275,7 @@ internal fun DirectPanel(host: String, token: String, owner: String, ready: Bool
         OutlinedTextField(prompt, { prompt = it }, modifier = Modifier.fillMaxWidth(), enabled = !busy && !pending,
             label = { Text("Message") })
         Button(enabled = ready && !busy && !pending && prompt.isNotBlank() &&
-            (session.trim() in sessions || (session.isBlank() && provider == "codex" && !profile.isNull("environment"))),
+            (session.trim() in sessions || (session.isBlank() && provider == "codex")),
             onClick = {
             val id = UUID.randomUUID().toString()
             sentBody = JSONObject().put("id", id).put("profile", selected).put("prompt", prompt)

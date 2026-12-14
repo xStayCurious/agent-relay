@@ -190,7 +190,7 @@ class Direct:
                 SELECT DISTINCT session FROM direct_turns
                 WHERE session IS NOT NULL AND json_extract(request,'$.profile')=?
                 AND json_extract(request,'$.provider')='codex'
-                AND json_extract(request,'$.environment')=?
+                AND json_extract(request,'$.environment') IS ?
                 ORDER BY rowid DESC LIMIT 50
             """, (name, profile.environment)))
         return list(dict.fromkeys(sessions))
@@ -308,8 +308,8 @@ class Direct:
                 session = session_reference(profile.provider, body.session)
             except ValueError as exc:
                 raise HTTPException(422, str(exc)) from None
-            if not session and (profile.provider == "claude" or not profile.environment):
-                raise HTTPException(422, "Import a conversation or choose a saved Codex environment")
+            if not session and profile.provider == "claude":
+                raise HTTPException(422, "Import an existing Claude conversation")
             if body.model and (session or body.model not in profile.models):
                 raise HTTPException(422, "Choose a configured model for a new Codex conversation")
             model = None if session else body.model or profile.default_model

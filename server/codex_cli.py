@@ -209,7 +209,7 @@ class CodexCloud:
 
     async def direct(self, environment, session, model, prompt, remember):
         try:
-            if not session and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", environment or ""):
+            if not session and environment and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", environment):
                 raise CLIError("Invalid saved environment")
             if model and (session or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", model)):
                 raise CLIError("Invalid model")
@@ -224,7 +224,8 @@ class CodexCloud:
         if session:
             args += ["resume", session]
         else:
-            args += ["--env", environment]
+            if environment:
+                args += ["--env", environment]
             if model:
                 args += ["--model", model]
         reference, reply, completed, problem = None, None, False, None

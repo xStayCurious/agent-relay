@@ -30,12 +30,14 @@ def test_codex_direct_start_and_continue_preserve_provider_output():
 
     cloud = CodexCloud(CLI(), {})
     calls, references = [], []
-    for session, model in ((None, "gpt-test"), (THREAD, None)):
-        assert asyncio.run(cloud.direct("saved-env", session, model, "hello", references.append)) == {
+    for environment, session, model in (("saved-env", None, "gpt-test"), (None, None, "gpt-test"), ("saved-env", THREAD, None)):
+        assert asyncio.run(cloud.direct(environment, session, model, "hello", references.append)) == {
             "session": THREAD, "text": "Hello",
         }
     assert calls[0][-5:] == ("--env", "saved-env", "--model", "gpt-test", "-")
-    assert calls[1][-3:] == ("resume", THREAD, "-")
+    assert calls[1][-3:] == ("--model", "gpt-test", "-")
+    assert calls[2][-3:] == ("resume", THREAD, "-")
+    assert all("--env" not in args for args in calls[1:])
     assert all(reference.identifier == THREAD for reference in references)
 
 
@@ -51,18 +53,21 @@ def test_claude_uses_official_account_and_confirmed_existing_session():
     assert value == {"session": "session_example"}
 
 
-def test_direct_requires_owner_scope_and_keeps_replay_single_send(tmp_path):
+@pytest.mark.parametrize("environment", ["saved-env", None])
+def test_direct_requires_owner_scope_and_keeps_replay_single_send(tmp_path, environment):
+    expected_environment = environment
     class Agent:
         calls = 0
 
         async def send(self, environment, session, model, prompt, remember):
+            assert environment == expected_environment
             self.calls += 1
             remember(THREAD)
             return {"session": THREAD, "text": "Codex reply"}
 
     agent = Agent()
     path = tmp_path / "db"
-    direct = Direct(path, {"dev": Profile(name="Codex", provider="codex", environment="saved-env")},
+    direct = Direct(path, {"dev": Profile(name="Codex", provider="codex", environment=environment)},
                     {"codex": agent})
     with TestClient(create_app(path, KEY, owner_key=OWNER, direct=direct)) as client:
         request = {"id": str(uuid4()), "prompt": "Hello", "profile": "dev"}
@@ -76,6 +81,11 @@ def test_direct_requires_owner_scope_and_keeps_replay_single_send(tmp_path):
         assert client.get(url, headers=OWNER_AUTH).json()["text"] == "Codex reply"
         assert agent.calls == 1
         assert client.get("/direct/profiles", headers=OWNER_AUTH).json()["profiles"][0]["sessions"] == [THREAD]
+        next_id = str(uuid4())
+        continuation = request | {"id": next_id, "session": THREAD}
+        assert client.post("/direct/messages", json=continuation, headers=OWNER_AUTH).status_code == 202
+        wait_for(lambda: client.get(f"/direct/messages/{next_id}", headers=OWNER_AUTH).json()["status"] == "completed")
+        assert agent.calls == 2
 
 
 def test_owner_can_edit_profiles_import_links_and_keep_settings_after_restart(tmp_path):
