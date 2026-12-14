@@ -21,9 +21,24 @@ import java.net.URI
 import javax.net.ssl.HttpsURLConnection
 
 class MainActivity : ComponentActivity() {
+    private val shared = mutableStateOf("")
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContent { WorkspaceApp() }
+        if (savedInstanceState == null) take(intent)
+        setContent { WorkspaceApp(shared.value) { shared.value = "" } }
+    }
+
+    override fun onNewIntent(intent: android.content.Intent) {
+        super.onNewIntent(intent)
+        take(intent)
+    }
+
+    // A Codex or Claude conversation link shared from another app opens the import dialog.
+    private fun take(intent: android.content.Intent?) {
+        if (intent?.action == android.content.Intent.ACTION_SEND) {
+            shared.value = intent.getStringExtra(android.content.Intent.EXTRA_TEXT).orEmpty()
+        }
     }
 }
 
