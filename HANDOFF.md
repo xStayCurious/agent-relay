@@ -1,5 +1,13 @@
 # Resume here
 
+## Owner-confirmed live Codex Direct
+
+On December 14, 2026, the owner confirmed live Codex Cloud creation and
+continuation from the Android app through the Pi relay. After closing and
+reopening AgentRelay, the owner switched between two existing conversations.
+Each returned its own historical context and retained its original UUID.
+The next physical check is the Claude Cloud account and follow-up flow.
+
 The Phase 1 relay merged at `6c7a27a`. The reviewed Phase 2A stack contains
 the shared contract and approved-text validation in [#3](https://github.com/xStayCurious/agent-relay/pull/3),
 the Claude adapter in [#6](https://github.com/xStayCurious/agent-relay/pull/6),

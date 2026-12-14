@@ -1,0 +1,564 @@
+package org.agentrelay
+
+import android.text.format.DateUtils
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.*
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.launch
+
+@Composable
+internal fun WorkspaceApp() {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val model = remember { WorkspaceModel(context.applicationContext, scope) }
+    val dark = when (model.theme) {
+        "light" -> false
+        "dark" -> true
+        else -> isSystemInDarkTheme()
+    }
+    MaterialTheme(colorScheme = if (dark) darkColorScheme() else lightColorScheme()) {
+        Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) { Shell(model) }
+    }
+}
+
+@Composable
+private fun Shell(model: WorkspaceModel) {
+    var screen by rememberSaveable { mutableStateOf(if (model.connected) "chat" else "settings") }
+    val drawer = rememberDrawerState(DrawerValue.Closed)
+    val scope = rememberCoroutineScope()
+    BackHandler(enabled = screen != "chat" || drawer.isOpen) {
+        if (drawer.isOpen) scope.launch { drawer.close() } else screen = "chat"
+    }
+    BoxWithConstraints(Modifier.fillMaxSize().safeDrawingPadding()) {
+        val wide = maxWidth >= 840.dp
+        val sidebar: @Composable () -> Unit = {
+            Sidebar(model, screen, go = { screen = it; scope.launch { drawer.close() } })
+        }
+        val content: @Composable () -> Unit = {
+            Column(Modifier.fillMaxSize()) {
+                val convo = model.currentConvo
+                val title = when (screen) {
+                    "profiles" -> "Agent profiles"
+                    "settings" -> "Settings"
+                    "legacy" -> "Orchestration (legacy)"
+                    else -> convo?.title ?: "AgentRelay"
+                }
+                Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                    if (!wide) TextButton(onClick = { scope.launch { drawer.open() } }) { Text("☰", fontSize = 20.sp) }
+                    Text(
+                        title,
+                        style = MaterialTheme.typography.titleMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f).padding(start = if (wide) 16.dp else 0.dp),
+                    )
+                    if (screen == "chat" && convo != null) {
+                        Text(providerLabel(convo.provider), style = MaterialTheme.typography.labelMedium, modifier = Modifier.padding(end = 4.dp))
+                        if (convo.provider == "claude" && convo.session != null) {
+                            val ctx = LocalContext.current
+                            TextButton(onClick = { openWebLink(ctx, "https://claude.ai/code/${convo.session}") }) { Text("Open ↗") }
+                        }
+                    }
+                }
+                if (model.busy) LinearProgressIndicator(Modifier.fillMaxWidth()) else HorizontalDivider()
+                Box(Modifier.weight(1f).fillMaxWidth()) {
+                    when (screen) {
+                        "profiles" -> ProfilesScreen(model)
+                        "settings" -> SettingsScreen(model, openProfiles = { screen = "profiles" }, openLegacy = { screen = "legacy" }, done = { screen = "chat" })
+                        "legacy" -> Chat()
+                        else -> ChatScreen(model, openSettings = { screen = "settings" })
+                    }
+                }
+            }
+        }
+        if (wide) {
+            PermanentNavigationDrawer(drawerContent = { PermanentDrawerSheet(Modifier.width(320.dp)) { sidebar() } }, content = content)
+        } else {
+            ModalNavigationDrawer(drawerState = drawer, drawerContent = { ModalDrawerSheet { sidebar() } }, content = content)
+        }
+    }
+}
+
+private fun ago(ms: Long): String =
+    if (ms <= 0L) "" else DateUtils.getRelativeTimeSpanString(ms, System.currentTimeMillis(), DateUtils.MINUTE_IN_MILLIS).toString()
+
+@Composable
+private fun Sidebar(model: WorkspaceModel, screen: String, go: (String) -> Unit) {
+    var query by rememberSaveable { mutableStateOf("") }
+    var renaming by remember { mutableStateOf<Convo?>(null) }
+    var removing by remember { mutableStateOf<Convo?>(null) }
+    var importing by remember { mutableStateOf(false) }
+    val q = query.trim()
+    val list = remember(model.convos, q) {
+        model.convos.filter { c -> q.isEmpty() || c.title.contains(q, true) || c.messages.any { it.text.contains(q, true) } }
+            .sortedByDescending { it.updated }
+    }
+    Column(Modifier.fillMaxHeight().padding(12.dp)) {
+        Text("AgentRelay", style = MaterialTheme.typography.titleLarge, modifier = Modifier.padding(horizontal = 4.dp, vertical = 8.dp))
+        Button(onClick = { model.newChat(); go("chat") }, modifier = Modifier.fillMaxWidth()) { Text("+  New chat") }
+        OutlinedTextField(
+            value = query, onValueChange = { query = it }, singleLine = true,
+            placeholder = { Text("Search conversations") },
+            modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+        )
+        LazyColumn(Modifier.weight(1f).padding(top = 8.dp)) {
+            if (list.isEmpty()) item { Text("No conversations", Modifier.padding(8.dp), style = MaterialTheme.typography.bodySmall) }
+            items(list, key = { it.id }) { c ->
+                val selected = c.id == model.currentId && screen == "chat"
+                var menu by remember { mutableStateOf(false) }
+                Row(
+                    Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
+                        .background(if (selected) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent)
+                        .clickable { model.select(c.id); go("chat") }
+                        .padding(start = 12.dp, top = 8.dp, bottom = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(c.title, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium)
+                        val running = c.messages.any { it.status == "sending" || it.status == "processing" }
+                        Text(
+                            listOf(providerLabel(c.provider), if (running) "● running" else ago(c.updated)).filter { it.isNotBlank() }.joinToString(" · "),
+                            style = MaterialTheme.typography.labelSmall,
+                        )
+                    }
+                    Box {
+                        Text("⋮", fontSize = 18.sp, modifier = Modifier.clickable { menu = true }.padding(horizontal = 12.dp, vertical = 4.dp))
+                        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                            DropdownMenuItem(text = { Text("Rename") }, onClick = { menu = false; renaming = c })
+                            DropdownMenuItem(text = { Text("Remove from list") }, onClick = { menu = false; removing = c })
+                        }
+                    }
+                }
+            }
+        }
+        HorizontalDivider(Modifier.padding(vertical = 4.dp))
+        NavButton("Import conversation") { importing = true }
+        NavButton("Agent profiles", screen == "profiles") { go("profiles") }
+        NavButton("Settings", screen == "settings") { go("settings") }
+        NavButton("Orchestration (legacy)", screen == "legacy") { go("legacy") }
+    }
+    renaming?.let { c ->
+        var title by remember(c.id) { mutableStateOf(c.title) }
+        AlertDialog(
+            onDismissRequest = { renaming = null },
+            title = { Text("Rename conversation") },
+            text = { OutlinedTextField(title, { title = it }, singleLine = true) },
+            confirmButton = { TextButton(onClick = { model.rename(c.id, title); renaming = null }) { Text("Save") } },
+            dismissButton = { TextButton(onClick = { renaming = null }) { Text("Cancel") } },
+        )
+    }
+    removing?.let { c ->
+        AlertDialog(
+            onDismissRequest = { removing = null },
+            title = { Text("Remove from list?") },
+            text = { Text("Deletes the local copy of \"${c.title}\" on this phone. The provider conversation itself is not touched; import it again any time.") },
+            confirmButton = { TextButton(onClick = { model.remove(c.id); removing = null }) { Text("Remove") } },
+            dismissButton = { TextButton(onClick = { removing = null }) { Text("Cancel") } },
+        )
+    }
+    if (importing) ImportDialog(model, onDone = { importing = false; go("chat") }, onDismiss = { importing = false })
+}
+
+@Composable
+private fun NavButton(label: String, selected: Boolean = false, onClick: () -> Unit) {
+    TextButton(onClick = onClick, modifier = Modifier.fillMaxWidth()) {
+        Text(
+            label,
+            modifier = Modifier.fillMaxWidth(),
+            color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+        )
+    }
+}
+
+@Composable
+private fun ImportDialog(model: WorkspaceModel, onDone: () -> Unit, onDismiss: () -> Unit) {
+    var profileId by remember { mutableStateOf(model.currentConvo?.profile?.takeIf { p -> model.profiles.any { it.id == p } } ?: model.profiles.firstOrNull()?.id ?: "") }
+    var reference by remember { mutableStateOf("") }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Import conversation") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Paste a Codex thread ID or chatgpt.com/codex link, or a Claude session ID or claude.ai/code link.", style = MaterialTheme.typography.bodySmall)
+                if (model.profiles.isEmpty()) Text("Connect to the relay and create a profile first.")
+                model.profiles.forEach { p ->
+                    FilterChip(selected = p.id == profileId, onClick = { profileId = p.id }, label = { Text("${p.name} · ${providerLabel(p.provider)}") })
+                }
+                OutlinedTextField(reference, { reference = it }, label = { Text("ID or link") }, minLines = 2, modifier = Modifier.fillMaxWidth())
+                if (model.notice.isNotBlank()) Text(model.notice, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = profileId.isNotBlank() && reference.isNotBlank() && !model.working,
+                onClick = {
+                    model.op {
+                        val msg = model.importSession(profileId, reference)
+                        onDone()
+                        msg
+                    }
+                },
+            ) { Text("Import") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
+}
+
+// ---- chat ----------------------------------------------------------------------------------
+
+@Composable
+private fun ChatScreen(model: WorkspaceModel, openSettings: () -> Unit) {
+    val convo = model.currentConvo
+    if (!model.connected || convo == null) {
+        Column(Modifier.fillMaxSize().padding(24.dp), verticalArrangement = Arrangement.Center) {
+            Text("Connect to your relay", style = MaterialTheme.typography.titleMedium)
+            Text("Enter your Tailscale host and keys in Settings. Provider sign-in stays on the Pi.", Modifier.padding(vertical = 8.dp))
+            Button(onClick = openSettings) { Text("Open settings") }
+        }
+        return
+    }
+    val listState = rememberLazyListState()
+    val last = convo.messages.lastOrNull()
+    LaunchedEffect(convo.id, convo.messages.size, last?.status) {
+        if (convo.messages.isNotEmpty()) listState.animateScrollToItem(convo.messages.size - 1)
+    }
+    Column(Modifier.fillMaxSize()) {
+        if (convo.messages.isEmpty()) {
+            Column(Modifier.weight(1f).fillMaxWidth().padding(24.dp), verticalArrangement = Arrangement.Center) {
+                val p = model.profiles.find { it.id == convo.profile }
+                Text("What are we building?", style = MaterialTheme.typography.headlineSmall)
+                Text(
+                    when {
+                        p == null -> "No profile selected. Create one under Agent profiles."
+                        convo.provider == "claude" && convo.session == null ->
+                            "Claude Cloud can only continue an existing session. Use Import conversation in the sidebar."
+                        convo.session != null -> "Continuing ${providerLabel(convo.provider)} conversation ${convo.session.removePrefix("session_").take(8)}."
+                        else -> "Messages go to ${p.name} on ${providerLabel(p.provider)} Cloud."
+                    },
+                    Modifier.padding(top = 8.dp), style = MaterialTheme.typography.bodyMedium,
+                )
+            }
+        } else {
+            LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = listState, contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                items(convo.messages, key = { it.id }) { m -> MessageView(model, convo, m) }
+            }
+        }
+        Composer(model, convo)
+    }
+}
+
+@Composable
+private fun MessageView(model: WorkspaceModel, convo: Convo, m: Msg) {
+    val ctx = LocalContext.current
+    val clipboard = LocalClipboardManager.current
+    when (m.role) {
+        "user" -> Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End) {
+            Surface(color = MaterialTheme.colorScheme.primaryContainer, shape = RoundedCornerShape(16.dp), modifier = Modifier.widthIn(max = 520.dp)) {
+                SelectionContainer { Text(m.text, Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 2.dp)) {
+                val label = providerLabel(convo.provider)
+                when (m.status) {
+                    "sending" -> { Spinner(); Text(" Sending…", style = MaterialTheme.typography.labelSmall) }
+                    "processing" -> { Spinner(); Text(" Processing — waiting for $label…", style = MaterialTheme.typography.labelSmall) }
+                    "completed" -> Text("✓ Completed", style = MaterialTheme.typography.labelSmall)
+                    "queued" -> Text("✓ Queued in Claude session", style = MaterialTheme.typography.labelSmall)
+                    "failed", "unknown" -> {
+                        Text(
+                            (if (m.status == "failed") "⚠ Failed" else "? Unconfirmed") + if (m.error.isNotBlank()) ": ${m.error}" else "",
+                            color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelSmall,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                        TextButton(onClick = { model.retry(convo.id, m.id) }, enabled = !model.busy) {
+                            Text(if (m.status == "unknown") "Check delivery" else "Retry")
+                        }
+                    }
+                }
+            }
+            if ((m.status == "processing" || m.status == "sending") && m.error.isNotBlank()) {
+                Text(m.error, style = MaterialTheme.typography.labelSmall)
+            }
+        }
+        "agent" -> Column(Modifier.fillMaxWidth()) {
+            Text(providerLabel(convo.provider), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+            SelectionContainer { Markdown(m.text, Modifier.padding(top = 4.dp)) }
+            TextButton(onClick = { clipboard.setText(AnnotatedString(m.text)) }) { Text("Copy reply") }
+        }
+        else -> Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+            Text(m.text, style = MaterialTheme.typography.bodySmall)
+            if (m.url.startsWith("https://")) TextButton(onClick = { openWebLink(ctx, m.url) }) { Text("Open in Claude ↗") }
+        }
+    }
+}
+
+@Composable
+private fun Spinner() = CircularProgressIndicator(Modifier.size(12.dp), strokeWidth = 2.dp)
+
+@Composable
+private fun Composer(model: WorkspaceModel, c: Convo) {
+    val context = LocalContext.current
+    var text by rememberSaveable(c.id) { mutableStateOf("") }
+    val p = model.profiles.find { it.id == c.profile }
+    val locked = c.session != null || c.messages.any { it.status == "sending" || it.status == "processing" || it.status == "unknown" }
+    val claudeNeedsSession = c.provider == "claude" && c.session == null
+    val canSend = model.connected && p != null && !claudeNeedsSession && !model.busy && text.isNotBlank()
+    Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            var profileMenu by remember { mutableStateOf(false) }
+            Box {
+                TextButton(onClick = { if (!locked) profileMenu = true }) {
+                    Text((p?.name ?: "No profile") + if (locked) "" else " ▾", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                DropdownMenu(expanded = profileMenu, onDismissRequest = { profileMenu = false }) {
+                    model.profiles.forEach { pr ->
+                        DropdownMenuItem(
+                            text = { Text("${pr.name} · ${providerLabel(pr.provider)}") },
+                            onClick = { model.setProfile(c.id, pr); profileMenu = false },
+                        )
+                    }
+                }
+            }
+            if (p != null && p.provider == "codex" && !locked && p.models.isNotEmpty()) {
+                var modelMenu by remember { mutableStateOf(false) }
+                Box {
+                    TextButton(onClick = { modelMenu = true }) {
+                        Text((c.model ?: p.defaultModel.ifBlank { "Provider default" }) + " ▾", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    DropdownMenu(expanded = modelMenu, onDismissRequest = { modelMenu = false }) {
+                        val defaultLabel = if (p.defaultModel.isBlank()) "Provider default" else "Profile default (${p.defaultModel})"
+                        DropdownMenuItem(text = { Text(defaultLabel) }, onClick = { model.setModel(c.id, null); modelMenu = false })
+                        p.models.forEach { name ->
+                            DropdownMenuItem(text = { Text(name) }, onClick = { model.setModel(c.id, name); modelMenu = false })
+                        }
+                    }
+                }
+            }
+            Spacer(Modifier.weight(1f))
+            if (c.session != null && c.provider == "claude") {
+                TextButton(onClick = { openWebLink(context, "https://claude.ai/code/${c.session}") }) { Text("Open in Claude") }
+            } else if (c.session != null) {
+                Text("Thread ${c.session.take(8)}", style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(end = 8.dp))
+            }
+        }
+        if (claudeNeedsSession) {
+            TextButton(onClick = { openWebLink(context, "https://claude.ai/code") }) { Text("Start a session in Claude") }
+            Text("Choose a model in Claude, then import the session link here.", style = MaterialTheme.typography.bodySmall)
+        }
+        Row(verticalAlignment = Alignment.Bottom) {
+            OutlinedTextField(
+                value = text, onValueChange = { text = it }, maxLines = 6,
+                placeholder = { Text(if (claudeNeedsSession) "Import a Claude session to continue it" else "Message ${p?.name ?: providerLabel(c.provider)}") },
+                modifier = Modifier.weight(1f),
+            )
+            Spacer(Modifier.width(8.dp))
+            Button(onClick = { model.send(text.trim()); text = "" }, enabled = canSend) { Text("Send") }
+        }
+        if (model.busy) Text("The relay runs one message at a time; Send unlocks when this one finishes.", style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(top = 2.dp))
+    }
+}
+
+// ---- profiles ------------------------------------------------------------------------------
+
+@Composable
+private fun ProfilesScreen(model: WorkspaceModel) {
+    var draft by remember { mutableStateOf<Draft?>(null) }
+    var deleting by remember { mutableStateOf<ProfileInfo?>(null) }
+    val editing = draft
+    if (editing != null) {
+        ProfileForm(model, editing, close = { draft = null })
+        return
+    }
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(onClick = { draft = Draft() }, enabled = model.connected) { Text("+ New profile") }
+            OutlinedButton(onClick = { model.refresh() }, enabled = model.connected) { Text("Refresh") }
+        }
+        if (model.notice.isNotBlank()) Text(model.notice, style = MaterialTheme.typography.bodySmall)
+        if (!model.connected) Text("Connect to the relay in Settings first.")
+        model.profiles.forEach { p ->
+            OutlinedCard(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(12.dp)) {
+                    Text(p.name, style = MaterialTheme.typography.titleSmall)
+                    Text(
+                        listOf(p.id, providerLabel(p.provider), p.environment.takeIf { it.isNotBlank() }, if (p.models.isNotEmpty()) "${p.models.size} model(s)" else null, "${p.sessions.size} conversation(s)")
+                            .filterNotNull().joinToString(" · "),
+                        style = MaterialTheme.typography.labelSmall,
+                    )
+                    Row {
+                        TextButton(onClick = {
+                            draft = Draft(p.id, p.name, p.provider, p.environment, p.models.joinToString(", "), p.defaultModel, p.instructions, p.sessions, isNew = false)
+                        }) { Text("Edit") }
+                        TextButton(onClick = { model.op { model.duplicateProfile(p) } }, enabled = !model.working) { Text("Duplicate") }
+                        TextButton(onClick = { model.op { model.checkProfile(p) } }, enabled = !model.working) { Text("Check account") }
+                    }
+                    TextButton(onClick = { deleting = p }) { Text("Delete", color = MaterialTheme.colorScheme.error) }
+                }
+            }
+        }
+        if (model.connected && model.profiles.isEmpty()) Text("No profiles yet.")
+    }
+    deleting?.let { p ->
+        AlertDialog(
+            onDismissRequest = { deleting = null },
+            title = { Text("Delete profile?") },
+            text = { Text("Removes \"${p.name}\" from the relay. Provider conversations are not deleted.") },
+            confirmButton = { TextButton(onClick = { deleting = null; model.op { model.deleteProfile(p) } }) { Text("Delete") } },
+            dismissButton = { TextButton(onClick = { deleting = null }) { Text("Cancel") } },
+        )
+    }
+}
+
+@Composable
+private fun ProfileForm(model: WorkspaceModel, start: Draft, close: () -> Unit) {
+    var d by remember { mutableStateOf(start) }
+    val allowed = model.providers.ifEmpty { listOf("codex", "claude") }
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(if (d.isNew) "New profile" else "Edit ${d.id}", style = MaterialTheme.typography.titleMedium)
+        OutlinedTextField(d.name, { d = d.copy(name = it) }, label = { Text("Name") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+        if (d.isNew) {
+            OutlinedTextField(
+                d.id, { v -> d = d.copy(id = v.lowercase().filter { it.isLetterOrDigit() || it == '-' || it == '_' }.take(40)) },
+                label = { Text("ID (letters, digits, - _)") }, singleLine = true, modifier = Modifier.fillMaxWidth(),
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                allowed.forEach { prov ->
+                    FilterChip(
+                        selected = d.provider == prov,
+                        onClick = {
+                            if (d.provider != prov) {
+                                d = d.copy(provider = prov, environment = "", models = "", defaultModel = "", sessions = emptyList())
+                            }
+                        },
+                        label = { Text(providerLabel(prov)) },
+                    )
+                }
+            }
+        }
+        if (d.provider == "codex") {
+            OutlinedTextField(
+                d.environment, { d = d.copy(environment = it) }, singleLine = true, modifier = Modifier.fillMaxWidth(),
+                label = { Text("Codex environment (blank = default)") },
+                supportingText = { Text("ID or a chatgpt.com/codex settings link") },
+            )
+            val models = d.models.split(",", "\n").map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+            var chooseDefault by remember { mutableStateOf(false) }
+            OutlinedTextField(
+                d.models,
+                { value ->
+                    val savedDefault = d.defaultModel.takeIf { id -> value.split(",", "\n").any { it.trim() == id } }.orEmpty()
+                    d = d.copy(models = value, defaultModel = savedDefault)
+                },
+                label = { Text("Codex Cloud model IDs, comma separated") },
+                supportingText = { Text("These choices apply to new conversations.") },
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Box {
+                OutlinedButton(onClick = { chooseDefault = true }) {
+                    Text(d.defaultModel.ifBlank { "Provider default" })
+                }
+                DropdownMenu(expanded = chooseDefault, onDismissRequest = { chooseDefault = false }) {
+                    (listOf("") + models).forEach { id ->
+                        DropdownMenuItem(text = { Text(id.ifBlank { "Provider default" }) }, onClick = {
+                            d = d.copy(defaultModel = id)
+                            chooseDefault = false
+                        })
+                    }
+                }
+            }
+        } else {
+            Text("Claude uses the model selected for the session in Claude Code.", style = MaterialTheme.typography.bodySmall)
+        }
+        OutlinedTextField(d.instructions, { d = d.copy(instructions = it) }, label = { Text("Instructions for every message") }, minLines = 3, modifier = Modifier.fillMaxWidth())
+        if (model.notice.isNotBlank()) Text(model.notice, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(
+                enabled = d.id.isNotBlank() && d.name.isNotBlank() && !model.working,
+                onClick = { model.op { val r = model.saveProfile(d); close(); r } },
+            ) { Text("Save") }
+            OutlinedButton(onClick = close) { Text("Cancel") }
+        }
+    }
+}
+
+// ---- settings ------------------------------------------------------------------------------
+
+@Composable
+private fun SettingsScreen(model: WorkspaceModel, openProfiles: () -> Unit, openLegacy: () -> Unit, done: () -> Unit) {
+    var host by rememberSaveable { mutableStateOf(model.conn.host) }
+    var relayKey by remember { mutableStateOf(model.conn.relayKey) }
+    var ownerKey by remember { mutableStateOf(model.conn.ownerKey) }
+    var problem by remember { mutableStateOf("") }
+    var confirmClear by remember { mutableStateOf(false) }
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text("Relay connection", style = MaterialTheme.typography.titleMedium)
+        OutlinedTextField(host, { host = it.trim() }, label = { Text("Tailscale host (name.tailnet.ts.net)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+        OutlinedTextField(relayKey, { relayKey = it.trim() }, label = { Text("Relay key") }, singleLine = true, visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth())
+        OutlinedTextField(ownerKey, { ownerKey = it.trim() }, label = { Text("Owner key") }, singleLine = true, visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth())
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Button(onClick = {
+                problem = model.saveConnection(Connection(host, relayKey, ownerKey)) ?: ""
+            }) { Text("Save & test") }
+            if (model.connected) OutlinedButton(onClick = done) { Text("Back to chat") }
+        }
+        if (problem.isNotBlank()) Text(problem, color = MaterialTheme.colorScheme.error)
+        Text(model.status, style = MaterialTheme.typography.bodySmall)
+        Text("Keys are stored encrypted with the Android Keystore. Provider sign-in never goes through this app.", style = MaterialTheme.typography.labelSmall)
+
+        HorizontalDivider(Modifier.padding(vertical = 8.dp))
+        Text("Providers", style = MaterialTheme.typography.titleMedium)
+        Text(
+            if (model.providers.isEmpty()) "No provider information yet."
+            else "Enabled on this relay: " + model.providers.joinToString(", ") { providerLabel(it) },
+            style = MaterialTheme.typography.bodySmall,
+        )
+        Text(
+            "Sign in on the Pi: Codex with `codex login --device-auth` as agentrelay-codex; Claude with `claude auth login` as agentrelay-claude.",
+            style = MaterialTheme.typography.labelSmall,
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = openProfiles) { Text("Agent profiles") }
+            OutlinedButton(onClick = openLegacy) { Text("Orchestration (legacy)") }
+        }
+
+        HorizontalDivider(Modifier.padding(vertical = 8.dp))
+        Text("Appearance", style = MaterialTheme.typography.titleMedium)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            listOf("system" to "System", "light" to "Light", "dark" to "Dark").forEach { (key, label) ->
+                FilterChip(selected = model.theme == key, onClick = { model.chooseTheme(key) }, label = { Text(label) })
+            }
+        }
+
+        HorizontalDivider(Modifier.padding(vertical = 8.dp))
+        Text("Local data", style = MaterialTheme.typography.titleMedium)
+        Text("Chats are stored on this phone and survive restarts.", style = MaterialTheme.typography.bodySmall)
+        OutlinedButton(onClick = { confirmClear = true }) { Text("Clear local chat history") }
+    }
+    if (confirmClear) {
+        AlertDialog(
+            onDismissRequest = { confirmClear = false },
+            title = { Text("Clear local history?") },
+            text = { Text("Removes all conversations and messages stored on this phone. Provider conversations are unaffected.") },
+            confirmButton = { TextButton(onClick = { confirmClear = false; model.clearHistory() }) { Text("Clear") } },
+            dismissButton = { TextButton(onClick = { confirmClear = false }) { Text("Cancel") } },
+        )
+    }
+}

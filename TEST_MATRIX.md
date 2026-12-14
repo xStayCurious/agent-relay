@@ -26,6 +26,8 @@ Android installation remain manual gates.
 | Phase 1 private HTTPS via Tailscale Serve | Owner verified |
 | Earlier Phase 2A APK to Phase 1 relay | Owner verified authentication and mock queued, running and completed |
 | Phase 2A simulation on Pi 5 and Android | Owner confirmed at `a9f6405` |
+| Live Codex Direct on Pi and Android | Owner verified creation, continuation, and switching between two conversations after restarting the app. Both retained their UUIDs and their own historical context. |
+| Live Claude Direct on Pi and Android | Pending owner account sign-in and confirmation of a queued follow-up in Claude. |
 | Provider login, effective deployed isolation and live two-provider execution | Pending, disabled |
 
 ### Deployable orchestration profile
