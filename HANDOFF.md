@@ -21,6 +21,18 @@ back project_pilot.py. No merge without owner approval.
 - server/test_autopilot.py exercises the default lifecycle, CI repair and limits.
   Local targeted Projects + Direct tests passed (15). No live autonomous run.
 
+### Ownership (December 14, 2026)
+
+Claude holds integration ownership by owner direction. Codex is out of quota.
+Step 1 is done on `55cfa4d`:
+- Uncertain projects can now be resolved by the owner (Retry, Skip task or Stop).
+- Unusable relay-edit replies retry instead of freezing the project.
+- Repository creation and merge retries are idempotent.
+- Unknown manager dependencies are dropped instead of halting the loop.
+- Negative provenance is tested.
+
+Step 2 is done: deploy/projects-autopilot.md has been rewritten. Steps 3 and 4 follow.
+
 ### Next actions in order
 
 1. Finish approval/restart edge checks, validate long turns and negative provenance.
