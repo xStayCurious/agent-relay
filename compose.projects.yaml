@@ -1,0 +1,12 @@
+# Projects autopilot: GitHub token for repository creation, commits, PRs, CI and merges.
+# Use with the Direct overlays: docker compose -f compose.yaml -f compose.direct.yaml -f compose.projects.yaml up -d
+services:
+  relay:
+    environment:
+      RELAY_PROJECTS_GITHUB_TOKEN_FILE: /run/secrets/projects-github-token
+    secrets:
+      - source: projects_github_token
+        target: projects-github-token
+secrets:
+  projects_github_token:
+    file: ${AGENTRELAY_PROJECTS_GITHUB_TOKEN_FILE:?set the fine-grained GitHub token file path}
