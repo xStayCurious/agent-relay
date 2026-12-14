@@ -288,7 +288,9 @@ private fun MessageView(model: WorkspaceModel, convo: Convo, m: Msg) {
                             color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelSmall,
                             modifier = Modifier.weight(1f, fill = false),
                         )
-                        TextButton(onClick = { model.retry(convo.id, m.id) }, enabled = !model.busy) { Text("Retry") }
+                        TextButton(onClick = { model.retry(convo.id, m.id) }, enabled = !model.busy) {
+                            Text(if (m.status == "unknown") "Check delivery" else "Retry")
+                        }
                     }
                 }
             }
@@ -313,9 +315,10 @@ private fun Spinner() = CircularProgressIndicator(Modifier.size(12.dp), strokeWi
 
 @Composable
 private fun Composer(model: WorkspaceModel, c: Convo) {
+    val context = LocalContext.current
     var text by rememberSaveable(c.id) { mutableStateOf("") }
     val p = model.profiles.find { it.id == c.profile }
-    val locked = c.session != null
+    val locked = c.session != null || c.messages.any { it.status == "sending" || it.status == "processing" || it.status == "unknown" }
     val claudeNeedsSession = c.provider == "claude" && c.session == null
     val canSend = model.connected && p != null && !claudeNeedsSession && !model.busy && text.isNotBlank()
     Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp)) {
@@ -338,10 +341,11 @@ private fun Composer(model: WorkspaceModel, c: Convo) {
                 var modelMenu by remember { mutableStateOf(false) }
                 Box {
                     TextButton(onClick = { modelMenu = true }) {
-                        Text((c.model ?: p.defaultModel.ifBlank { "Default model" }) + " ▾", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text((c.model ?: p.defaultModel.ifBlank { "Provider default" }) + " ▾", maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                     DropdownMenu(expanded = modelMenu, onDismissRequest = { modelMenu = false }) {
-                        DropdownMenuItem(text = { Text("Default model") }, onClick = { model.setModel(c.id, null); modelMenu = false })
+                        val defaultLabel = if (p.defaultModel.isBlank()) "Provider default" else "Profile default (${p.defaultModel})"
+                        DropdownMenuItem(text = { Text(defaultLabel) }, onClick = { model.setModel(c.id, null); modelMenu = false })
                         p.models.forEach { name ->
                             DropdownMenuItem(text = { Text(name) }, onClick = { model.setModel(c.id, name); modelMenu = false })
                         }
@@ -349,7 +353,15 @@ private fun Composer(model: WorkspaceModel, c: Convo) {
                 }
             }
             Spacer(Modifier.weight(1f))
-            if (locked) Text("Thread ${c.session?.removePrefix("session_")?.take(8)}", style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(end = 8.dp))
+            if (c.session != null && c.provider == "claude") {
+                TextButton(onClick = { openWebLink(context, "https://claude.ai/code/${c.session}") }) { Text("Open in Claude") }
+            } else if (c.session != null) {
+                Text("Thread ${c.session.take(8)}", style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(end = 8.dp))
+            }
+        }
+        if (claudeNeedsSession) {
+            TextButton(onClick = { openWebLink(context, "https://claude.ai/code") }) { Text("Start a session in Claude") }
+            Text("Choose a model in Claude, then import the session link here.", style = MaterialTheme.typography.bodySmall)
         }
         Row(verticalAlignment = Alignment.Bottom) {
             OutlinedTextField(
@@ -439,8 +451,33 @@ private fun ProfileForm(model: WorkspaceModel, start: Draft, close: () -> Unit) 
                 label = { Text("Codex environment (blank = default)") },
                 supportingText = { Text("ID or a chatgpt.com/codex settings link") },
             )
-            OutlinedTextField(d.models, { d = d.copy(models = it) }, label = { Text("Models, comma separated") }, modifier = Modifier.fillMaxWidth())
-            OutlinedTextField(d.defaultModel, { d = d.copy(defaultModel = it) }, label = { Text("Default model") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+            val models = d.models.split(",", "\n").map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+            var chooseDefault by remember { mutableStateOf(false) }
+            OutlinedTextField(
+                d.models,
+                { value ->
+                    val savedDefault = d.defaultModel.takeIf { id -> value.split(",", "\n").any { it.trim() == id } }.orEmpty()
+                    d = d.copy(models = value, defaultModel = savedDefault)
+                },
+                label = { Text("Codex Cloud model IDs, comma separated") },
+                supportingText = { Text("These choices apply to new conversations.") },
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Box {
+                OutlinedButton(onClick = { chooseDefault = true }) {
+                    Text(d.defaultModel.ifBlank { "Provider default" })
+                }
+                DropdownMenu(expanded = chooseDefault, onDismissRequest = { chooseDefault = false }) {
+                    (listOf("") + models).forEach { id ->
+                        DropdownMenuItem(text = { Text(id.ifBlank { "Provider default" }) }, onClick = {
+                            d = d.copy(defaultModel = id)
+                            chooseDefault = false
+                        })
+                    }
+                }
+            }
+        } else {
+            Text("Claude uses the model selected for the session in Claude Code.", style = MaterialTheme.typography.bodySmall)
         }
         OutlinedTextField(d.instructions, { d = d.copy(instructions = it) }, label = { Text("Instructions for every message") }, minLines = 3, modifier = Modifier.fillMaxWidth())
         if (model.notice.isNotBlank()) Text(model.notice, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)

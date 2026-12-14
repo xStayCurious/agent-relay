@@ -57,12 +57,21 @@ before manually submitting another request.
 3. For Claude, confirm your account and intended private use are authorized
    under [Anthropic's credential rules](https://code.claude.com/docs/en/legal-and-compliance#authentication-and-credential-use).
    Use the [official native CLI](https://code.claude.com/docs/en/setup) and
-   `claude auth login` as `agentrelay-claude`, with its own HOME
-   `/var/lib/agentrelay-claude`. Install the verified executable as
-   `/opt/agentrelay/bin/claude`, root-owned and mode 0755. Use your own
-   claude.ai login in the unmodified CLI. Leave Claude off if the intended use
-   is not authorized. No login codes, tokens, or API keys go into the relay
-   or app. Verify `claude auth status` locally as that role.
+   install the verified executable as `/opt/agentrelay/bin/claude`, root-owned
+   and mode 0755. Sign in to your own claude.ai account in the unmodified CLI.
+   Leave Claude off if the intended use is not authorized. Run these commands
+   on the Pi after installing the role and binary:
+
+   ```bash
+   sudo install -d -o agentrelay-claude -g agentrelay-claude -m 0700 /var/lib/agentrelay-claude
+   sudo -u agentrelay-claude env HOME=/var/lib/agentrelay-claude \
+     /opt/agentrelay/bin/claude auth login --claudeai
+   sudo -u agentrelay-claude env HOME=/var/lib/agentrelay-claude \
+     /opt/agentrelay/bin/claude auth status --json
+   ```
+
+   Complete the provider login in the browser opened or linked by the CLI.
+   Keep login codes, tokens, and API keys out of the relay and app.
 4. In each intended Cloud environment or existing conversation, check the
    repository and collaborators. Protect the default branch with provider/GitHub
    rules. Grant only the access needed for that conversation.
@@ -118,12 +127,18 @@ paste the provider's session ID or link into **Conversation ID or link** and
 tap **Import conversation**. Only import sessions you authorize this relay to
 access. A continuation keeps the provider's existing model and environment.
 
-In Android, select a Direct profile and **Check account**. Send a short owner
-message to Codex with the thread field blank. Continue using the returned
-thread ID. For Claude, choose the approved existing session and send a
-message. A queued acknowledgement is expected. Open **Read reply in Claude**
-for the provider's conversation. If delivery is uncertain, check that existing
-conversation before sending new instructions.
+In the Android workspace, open **Agent profiles**, create a profile for the
+enabled provider, and tap **Check account**. For Codex, add your Cloud model IDs,
+optionally choose a profile default, and select a model when starting a new
+chat. An existing thread keeps its model.
+
+For the Claude smoke test, start a Cloud session in [Claude](https://claude.ai/code)
+using a disposable or explicitly authorized repository. Copy its link, then use
+**Import conversation** with your Claude profile. Send a short follow-up and
+look for **Queued in Claude session**. Tap **Open in Claude** to confirm the
+message and read the reply there. Select the model in Claude for that session.
+If delivery is uncertain, open the same session before sending again. Check the
+role journal with `sudo journalctl -u agentrelay-role@claude.service -n 40 --no-pager`.
 
 To restore simulation, restart the same Compose project with
 `-f compose.yaml -f compose.simulation.yaml` and its original simulation

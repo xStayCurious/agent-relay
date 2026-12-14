@@ -6,7 +6,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from codex_cli import CodexCloud, DirectProblem
-from direct import Direct, Profile
+from direct import Direct, Profile, session_reference
 from main import create_app
 from role_ipc import send_claude
 from test_main import AUTH, KEY, wait_for
@@ -69,14 +69,36 @@ def test_codex_direct_logs_sanitized_failure_without_redispatch(tmp_path, caplog
 
 def test_claude_uses_official_account_and_confirmed_existing_session():
     async def run(args, **kwargs):
-        if args == ("auth", "status"):
-            return b'{"authMethod":"claude.ai"}'
+        if args == ("auth", "status", "--json"):
+            return b'{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty"}'
         assert args == ("-p", "--cloud", "session_example", "--output-format", "json")
         assert kwargs["prompt"] == "--not-an-option"
         return b'{"ok":true,"session_id":"session_example"}'
 
     value = asyncio.run(send_claude(SimpleNamespace(run=run), "session_example", "--not-an-option"))
     assert value == {"session": "session_example"}
+    assert session_reference("claude", "claude.ai/code/session_example?from=cli") == "session_example"
+
+
+@pytest.mark.parametrize("status, error, reason, uncertain", [
+    ('{"loggedIn":false,"authMethod":"none","apiProvider":"firstParty"}', "", "sign_in", False),
+    ('{"loggedIn":true,"authMethod":"apiKey","apiProvider":"firstParty"}', "", "sign_in", False),
+    ('{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty"}',
+     "Cloud sessions are disabled by your organization's policy.", "policy", True),
+])
+def test_claude_reports_account_and_policy_errors(tmp_path, status, error, reason, uncertain):
+    cli = fake_cli(tmp_path, (
+        "if sys.argv[1:] == ['auth', 'status', '--json']:\n"
+        f"    print({status!r})\n"
+        "    raise SystemExit(0 if json.loads(" + repr(status) + ")['loggedIn'] else 1)\n"
+        "Path('submitted').touch()\n"
+        f"print({error!r}, file=sys.stderr)\n"
+        "raise SystemExit(1)\n"
+    ))
+    with pytest.raises(DirectProblem) as failure:
+        asyncio.run(send_claude(cli, "session_example", "Hello"))
+    assert (failure.value.reason, failure.value.uncertain) == (reason, uncertain)
+    assert (tmp_path / "submitted").exists() == uncertain
 
 
 @pytest.mark.parametrize("environment", ["saved-env", None])

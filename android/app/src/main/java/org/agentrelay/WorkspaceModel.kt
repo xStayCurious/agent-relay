@@ -311,13 +311,20 @@ internal class WorkspaceModel(app: Context, private val scope: CoroutineScope) {
     fun retry(cid: String, mid: String) {
         val c = convos.find { it.id == cid } ?: return
         val m = c.messages.find { it.id == mid } ?: return
-        val requestId = if (m.status == "failed") UUID.randomUUID().toString() else m.requestId
-        setMsg(cid, mid) { it.copy(status = "sending", error = "", requestId = requestId, sess = c.session, at = System.currentTimeMillis()) }
-        drive(cid, mid)
+        val newAttempt = m.status == "failed"
+        setMsg(cid, mid) {
+            it.copy(
+                status = "sending", error = "", at = System.currentTimeMillis(),
+                requestId = if (newAttempt) UUID.randomUUID().toString() else m.requestId,
+                sess = if (newAttempt) c.session else m.sess,
+                model = if (newAttempt && c.session != null) null else m.model,
+            )
+        }
+        drive(cid, mid, checkFirst = !newAttempt, statusOnly = !newAttempt)
     }
 
     private fun resumePending() {
-        for (c in convos) for (m in c.messages) if (m.status == "sending" || m.status == "processing") drive(c.id, m.id)
+        for (c in convos) for (m in c.messages) if (m.status == "sending" || m.status == "processing") drive(c.id, m.id, checkFirst = true)
     }
 
     private fun payload(c: Convo, m: Msg) = JSONObject().put("id", m.requestId).put("profile", c.profile).put("prompt", m.text)
@@ -326,17 +333,17 @@ internal class WorkspaceModel(app: Context, private val scope: CoroutineScope) {
     private fun fail(cid: String, mid: String, status: String, error: String) =
         setMsg(cid, mid) { it.copy(status = status, error = error) }
 
-    private fun drive(cid: String, mid: String) {
+    private fun drive(cid: String, mid: String, checkFirst: Boolean = false, statusOnly: Boolean = false) {
         if (!connected || !tracking.add(mid)) return
         scope.launch {
             try {
-                var post = true
+                var post = !checkFirst
                 while (true) {
                     val c = convos.find { it.id == cid } ?: return@launch
                     val m = c.messages.find { it.id == mid } ?: return@launch
                     if (m.status != "sending" && m.status != "processing") return@launch
                     if (System.currentTimeMillis() - m.at > 45 * 60_000L) {
-                        fail(cid, mid, "unknown", "Timed out waiting for a reply. Retry resends the same request.")
+                        fail(cid, mid, "unknown", "Timed out waiting for a reply. Check delivery.")
                         return@launch
                     }
                     try {
@@ -345,9 +352,13 @@ internal class WorkspaceModel(app: Context, private val scope: CoroutineScope) {
                         if (applyReply(cid, mid, m, r)) return@launch
                     } catch (e: RelayHttpError) {
                         when {
+                            e.status == 404 && statusOnly -> {
+                                fail(cid, mid, "unknown", "The relay has no record of this request. Check the provider conversation before sending again.")
+                                return@launch
+                            }
                             e.status == 404 && !post -> post = true
                             e.status == 409 -> {
-                                fail(cid, mid, "failed", "The relay is still handling another message. Retry when it finishes.")
+                                fail(cid, mid, "unknown", e.message ?: "The relay reported a conflict. Check delivery before sending again.")
                                 return@launch
                             }
                             e.status in 400..499 -> {
@@ -390,7 +401,7 @@ internal class WorkspaceModel(app: Context, private val scope: CoroutineScope) {
                 true
             }
             "unknown" -> {
-                fail(cid, mid, "unknown", err.ifBlank { "Delivery could not be confirmed. Retry resends the same request." })
+                fail(cid, mid, "unknown", err.ifBlank { "Delivery could not be confirmed. Check the provider conversation before sending again." })
                 true
             }
             else -> {

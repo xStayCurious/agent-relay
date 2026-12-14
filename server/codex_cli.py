@@ -34,6 +34,9 @@ CLI_HINTS = {
     "missing-path": (b"no such file or directory", b"error finding codex home"),
     "thread-limit": (b"failed to spawn thread", b"resource temporarily unavailable"),
     "sign-in": (b"sign in with chatgpt", b"401 unauthorized", b"token refresh"),
+    "claude-sign-in": (b"cloud sessions need a claude.ai sign-in",),
+    "claude-policy": (b"disabled by your organization's policy", b"cloud sessions aren't available with"),
+    "claude-policy-unverified": (b"couldn't verify your organization's policy",),
     "arguments": (b"unexpected argument", b"invalid value", b"does not support config override"),
     "cloud-submit": (b"before retrying submission",),
 }
@@ -46,7 +49,9 @@ def diagnostic_hints(output):
 
 
 class CLIError(RuntimeError):
-    pass
+    def __init__(self, message, *, hints="none"):
+        super().__init__(message)
+        self.hints = hints
 
 
 class DirectProblem(Exception):
@@ -189,8 +194,8 @@ class CodexCLI:
                 if stdin_error is not None:
                     stage = "stdin"
                     raise stdin_error
-                if process.returncode and not allow_failure:
-                    raise CLIError("Codex CLI failed")
+                if process.returncode and (not allow_failure or not lines):
+                    raise CLIError("Provider CLI failed", hints=diagnostic_hints(stderr_tail))
         except (CLIError, OSError, ValueError, TimeoutError) as exc:
             LOG.warning(
                 "CLI failure stage=%s exception=%s errno=%s exit=%s elapsed=%.2fs stdin=%s "

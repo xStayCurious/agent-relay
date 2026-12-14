@@ -10,7 +10,7 @@ import sys
 from dataclasses import asdict
 from pathlib import Path
 
-from codex_cli import CLIError, CodexCLI, CodexCloud, DirectProblem, direct_reason
+from codex_cli import CLIError, CodexCLI, CodexCloud, DirectProblem, diagnostic_hints, direct_reason
 from direct import session_reference
 from dispatch_contract import (safe_approved_text, ExternalRef, NotSubmitted, Reconciliation, ReconciliationStatus,
                                SubmissionUncertain, validate_reference)
@@ -118,15 +118,32 @@ class DirectClient:
 
 
 async def check_direct_account(role, cli):
-    try:
-        if role == "codex":
+    if role == "codex":
+        try:
             await cli.verify_account()
-        else:
-            status = json.loads(await cli.run(("auth", "status"), preflight=True))
-            if status.get("authMethod") != "claude.ai":
-                raise CLIError("Official Claude account sign-in is required")
-    except (CLIError, OSError, ValueError, AttributeError) as exc:
-        raise DirectProblem("sign_in") from exc
+        except (CLIError, OSError, ValueError, AttributeError) as exc:
+            raise DirectProblem("sign_in") from exc
+        return
+
+    try:
+        status = json.loads(await cli.run(("auth", "status", "--json"), preflight=True, allow_failure=True))
+    except (CLIError, OSError, ValueError) as exc:
+        LOG.warning("Claude account status unavailable exception=%s", type(exc).__name__)
+        raise DirectProblem("role") from exc
+    if (not isinstance(status, dict) or status.get("loggedIn") is not True
+            or status.get("authMethod") != "claude.ai" or status.get("apiProvider") != "firstParty"):
+        raise DirectProblem("sign_in")
+
+
+def claude_problem(hints, reason="delivery"):
+    hints = hints.split(",")
+    for hint, rejection in (("claude-sign-in", "sign_in"), ("claude-policy", "policy"),
+                            ("claude-policy-unverified", "network")):
+        if hint in hints:
+            return DirectProblem(rejection, uncertain=True)
+    if any(hint in hints for hint in ("dns", "tls", "connect")):
+        reason = "network"
+    return DirectProblem(reason, uncertain=True)
 
 
 async def send_claude(cli, session, prompt):
@@ -136,12 +153,20 @@ async def send_claude(cli, session, prompt):
     try:
         response = json.loads(await cli.run(("-p", "--cloud", session, "--output-format", "json"),
                                             prompt=prompt, allow_failure=True))
-    except (CLIError, OSError, ValueError) as exc:
+    except CLIError as exc:
+        raise claude_problem(exc.hints) from exc
+    except (OSError, ValueError) as exc:
         raise DirectProblem("delivery", uncertain=True) from exc
-    if not isinstance(response, dict) or response.get("ok") is not True or response.get("session_id") != session:
-        detail = response.get("error", "") if isinstance(response, dict) else ""
-        raise DirectProblem(direct_reason(str(detail)), uncertain=True)
-    return {"session": session}
+    if isinstance(response, dict) and response.get("session_id") == session:
+        if response.get("ok") is True:
+            return {"session": session}
+        if response.get("ok") is False and isinstance(response.get("error"), str):
+            detail = response["error"]
+            hints = diagnostic_hints(detail.encode("utf-8", errors="replace"))
+            problem = claude_problem(hints, direct_reason(detail))
+            LOG.warning("Claude Cloud send unconfirmed reason=%s hints=%s", problem.reason, hints)
+            raise problem
+    raise DirectProblem("delivery", uncertain=True)
 
 
 

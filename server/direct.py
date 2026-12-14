@@ -33,6 +33,8 @@ def session_reference(provider, value):
             return thread_id(value)
         except CLIError as exc:
             raise ValueError("Enter a Codex Cloud thread UUID") from exc
+    if value.startswith("claude.ai/code/"):
+        value = "https://" + value
     if "://" in value:
         parsed = urlsplit(value)
         if parsed.scheme != "https" or parsed.netloc != "claude.ai" or not parsed.path.startswith("/code/"):
@@ -133,6 +135,8 @@ def problem_text(provider, reason):
         "model": "The model is unavailable. Edit the profile or use the provider default.",
         "environment": "The saved environment is unavailable. Check access and the ID in Codex Cloud.",
         "access": "The provider denied access. Check the signed-in account and workspace permissions.",
+        "policy": "Claude Cloud sessions are disabled for this account or organization. Check the account and workspace policy.",
+        "network": "The Claude role could not verify access to Cloud. Check its network connection and journal on the Pi.",
         "role": "The provider role is unavailable or busy. Check its service on the Pi.",
     }.get(reason, "The provider did not confirm delivery. Check the existing conversation before sending again.")
 
