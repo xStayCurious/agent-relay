@@ -165,11 +165,16 @@ async def discover_codex(cli, data):
         result = await cli.read_app_server("model/list", {"limit": 20, "cursor": cursor, "includeHidden": False})
         rows = [
             {"id": entry["model"], "title": discovery_text(entry.get("displayName"), 160),
-             "description": discovery_text(entry.get("description"), 240), "is_default": entry.get("isDefault") is True}
+             "description": discovery_text(entry.get("description"), 240), "is_default": entry.get("isDefault") is True,
+             "efforts": [e["reasoningEffort"] for e in entry.get("supportedReasoningEfforts") or []
+                         if isinstance(e, dict) and e.get("reasoningEffort") in EFFORTS],
+             "default_effort": entry.get("defaultReasoningEffort") if entry.get("defaultReasoningEffort") in EFFORTS else None}
             for entry in result["data"]
             if isinstance(entry.get("model"), str) and OPTION.fullmatch(entry["model"]) and not entry.get("hidden")
         ]
         key = "models"
+    elif operation == "limits":
+        return {"limits": rate_limits(await cli.read_app_server("account/rateLimits/read", None)), "next_cursor": None}
     elif operation == "history":
         identifier = thread_id(data.get("thread"))
         result = await cli.read_app_server("thread/items/list", {
@@ -195,6 +200,36 @@ async def discover_codex(cli, data):
     if next_cursor is not None and (not safe_approved_text(next_cursor) or not 1 <= len(next_cursor) <= 2048):
         raise CLIError("App-server returned an invalid discovery cursor")
     return {key: rows, "next_cursor": next_cursor}
+
+
+EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh")
+
+
+def rate_limits(result):
+    """Reduce account/rateLimits/read to the usage windows the owner can act on."""
+    def snapshot(value):
+        if not isinstance(value, dict):
+            return None
+        windows = []
+        for name in ("primary", "secondary"):
+            w = value.get(name)
+            if isinstance(w, dict) and isinstance(w.get("usedPercent"), int):
+                windows.append({"window": name, "used_percent": max(0, min(w["usedPercent"], 1000)),
+                                "window_minutes": w.get("windowDurationMins") if isinstance(w.get("windowDurationMins"), int) else None,
+                                "resets_at": w.get("resetsAt") if isinstance(w.get("resetsAt"), int) else None})
+        credits = value.get("credits") if isinstance(value.get("credits"), dict) else {}
+        return {"name": discovery_text(value.get("limitName") or value.get("limitId"), 80),
+                "plan": discovery_text(value.get("planType"), 40),
+                "reached": discovery_text(value.get("rateLimitReachedType"), 60),
+                "windows": windows,
+                "credits": {"has_credits": credits.get("hasCredits") is True, "unlimited": credits.get("unlimited") is True,
+                            "balance": discovery_text(credits.get("balance"), 32)} if credits else None}
+    if not isinstance(result, dict):
+        raise CLIError("App-server returned no rate limits")
+    others = result.get("rateLimitsByLimitId") if isinstance(result.get("rateLimitsByLimitId"), dict) else {}
+    return {"primary": snapshot(result.get("rateLimits")),
+            "by_limit": [s for s in (snapshot(v) for _, v in sorted(others.items())[:8]) if s],
+            "usage_allowed": result.get("ordinaryUsageAllowed") if isinstance(result.get("ordinaryUsageAllowed"), bool) else None}
 
 
 async def check_direct_account(role, cli):

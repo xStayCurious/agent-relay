@@ -229,7 +229,7 @@ class CodexCLI:
     async def read_app_server(self, method, params, *, local_thread=None):
         # The installed stdio app server has the local store and model catalog.
         # Its native Cloud client is available through interactive CLI modes only.
-        if method not in {"thread/list", "thread/items/list", "model/list"}:
+        if method not in {"thread/list", "thread/items/list", "model/list", "account/rateLimits/read"}:
             raise CLIError("Unsupported app-server read")
         if method == "thread/items/list" and (not local_thread or params.get("threadId") != local_thread):
             raise CLIError("Local history requires an account-scoped thread check")
@@ -365,11 +365,12 @@ class CodexCloud:
             if model:
                 args += ["--model", model]
         reference, reply, completed, problem = None, None, False, None
+        usage, rerouted = None, None
         event_stage = "no-events"
         event_hints = "none"
 
         def receive(event):
-            nonlocal reference, reply, completed, problem, event_stage, event_hints
+            nonlocal reference, reply, completed, problem, event_stage, event_hints, usage, rerouted
             kind = event.get("type")
             if kind == "thread.started":
                 event_stage = "thread-started"
@@ -382,6 +383,11 @@ class CodexCloud:
                 event_stage = "turn-started"
             if kind == "item.completed":
                 item = event.get("item")
+                if project and isinstance(item, dict) and item.get("type") == "error":
+                    # The pinned CLI reports a provider model substitution only as this notice.
+                    found = REROUTE.match(str(item.get("message", "")))
+                    if found:
+                        rerouted = {"from": found[1], "to": found[2]}
                 if isinstance(item, dict) and item.get("type") == "agent_message" and isinstance(item.get("text"), str):
                     if project and len(item["text"].encode()) > 128 * 1024:
                         raise CLIError("Project response exceeds 128 KiB")
@@ -389,6 +395,8 @@ class CodexCloud:
             if kind == "turn.completed":
                 event_stage = "turn-completed"
                 completed = True
+                if project:
+                    usage = thread_usage(event.get("usage"))
             if kind in {"error", "turn.failed"}:
                 event_stage = "turn-failed" if kind == "turn.failed" else "provider-error"
                 error = event.get("error", event)
@@ -411,6 +419,8 @@ class CodexCloud:
                 bool(session), bool(environment and not session), bool(model),
             )
             raise DirectProblem(problem or "delivery", uncertain=True)
+        if project:
+            return {"session": reference, "text": reply, "usage": usage, "rerouted": rerouted}
         return {"session": reference, "text": reply}
 
     async def reconcile(self, spec, reference):
@@ -425,6 +435,19 @@ class CodexCloud:
         await self.cli.verify_account()
         await self.cli.run(("exec", "--cloud", "--skip-git-repo-check", "--json", "-c", 'cli_auth_credentials_store="file"', "resume", session, "-"),
                            prompt=prompt, on_event=observe)
+
+
+REROUTE = re.compile(r"model rerouted: ([A-Za-z0-9][A-Za-z0-9_.:-]{0,127}) -> ([A-Za-z0-9][A-Za-z0-9_.:-]{0,127})")
+USAGE_FIELDS = ("input_tokens", "cached_input_tokens", "cache_write_input_tokens", "output_tokens", "reasoning_output_tokens")
+
+
+def thread_usage(value):
+    """turn.completed usage: the thread's cumulative totals, or None when the provider reported none."""
+    if not isinstance(value, dict):
+        return None
+    totals = {k: value[k] for k in USAGE_FIELDS
+              if isinstance(value.get(k), int) and not isinstance(value.get(k), bool) and 0 <= value[k] < 10**12}
+    return totals if any(totals.values()) else None
 
 
 def thread_id(value):

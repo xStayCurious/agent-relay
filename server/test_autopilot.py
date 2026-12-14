@@ -259,3 +259,90 @@ def test_verify_commit_rejects_foreign_provenance():
         asyncio.run(Repo(good, workflow="e" * 40).verify_commit(project, task, sha))
     with pytest.raises(ValueError):
         asyncio.run(Repo(good).verify_commit(project, task, "f" * 40))
+
+
+class MeteredCodex(FakeCodex):
+    """Reports thread-cumulative usage like the pinned CLI and records which model each turn requested."""
+    def __init__(self):
+        super().__init__()
+        self.busy_once, self.calls, self.totals = False, [], {}
+
+    async def project_send(self, environment, session, model, prompt, remember):
+        self.calls.append({"session": session, "model": model, "prompt": prompt})
+        outcome = await super().project_send(environment, session, model, prompt, remember)
+        thread = outcome.get("session") or session or f"3333333{len(self.calls) % 10}-3333-4333-8333-333333333333"
+        before = self.totals.get(thread, 0)
+        self.totals[thread] = before + 1000
+        usage = {"input_tokens": self.totals[thread], "cached_input_tokens": 0, "output_tokens": self.totals[thread] // 10}
+        rerouted = {"from": model, "to": "gpt-fallback"} if model == "gpt-busy" else None
+        return outcome | {"session": thread, "usage": usage, "rerouted": rerouted}
+
+    async def discover(self, operation, **_):
+        assert operation == "limits"
+        return {"limits": {"primary": {"windows": [{"window": "primary", "used_percent": 95}]}, "by_limit": []}}
+
+
+def test_role_models_usage_escalation_and_budgets(tmp_path):
+    path = str(tmp_path / "relay.db")
+    codex, github = MeteredCodex(), FakeGitHub()
+    pilot = Autopilot(path, codex, github, poll=0.01, backoff=0)
+    with TestClient(create_app(path, KEY, owner_key=OWNER, autopilot=pilot)) as client:
+        settings = client.post("/projects/settings", headers=OWNER_AUTH, json={
+            "models": {"manager": "gpt-plan", "worker": "gpt-small", "troubleshooter": "gpt-fix", "reviewer": None},
+            "efforts": {"worker": "high"}, "escalation": {"after": 1, "model": "gpt-large"}}).json()
+        assert settings["capabilities"]["reasoning_effort"] is False
+        pid = client.post("/projects", headers=OWNER_AUTH, json={
+            "idea": "Tip", "planning": "immediate", "autonomy": "autonomous", "max_iterations": 10,
+            "config": {"models": {"manager": "gpt-busy", "worker": None, "troubleshooter": None, "reviewer": None}}}).json()["id"]
+
+        def project():
+            return client.get(f"/projects/{pid}", headers=OWNER_AUTH).json()
+
+        wait_for(lambda: project()["status"] == "awaiting_approval")
+        assert codex.calls[0]["model"] == "gpt-busy"  # project setting beats the global manager default
+        client.post(f"/projects/{pid}/approvals/{project()['approvals'][0]['id']}", headers=OWNER_AUTH,
+                    json={"decision": "approve"})
+        wait_for(lambda: project()["status"] == "done")
+        work = [c for c in codex.calls if "developer agent" in c["prompt"]]
+        assert work[0]["model"] == "gpt-small" and work[0]["session"] is None
+        # the CI fix escalates (one failure) and cannot resume the gpt-small thread, so it starts a new one
+        assert work[1]["model"] == "gpt-large" and work[1]["session"] is None and "Earlier attempt" in work[1]["prompt"]
+        activity = client.get(f"/projects/{pid}/activity", headers=OWNER_AUTH).json()
+        turns = activity["turns"]
+        assert {t["model_source"] for t in turns} >= {"project", "global", "escalation"}
+        worker = next(t for t in turns if t["role"] == "worker")
+        assert worker["requested_effort"] == "high" and worker["effort_applied"] is False
+        assert worker["usage"]["input_tokens"] == 1000 and worker["confirmed_model"] is None
+        manager = [t for t in turns if t["role"] == "manager"]
+        assert manager[-1]["confirmed_model"] == "gpt-fallback"
+        resumed = [t for t in manager if not t["new_thread"]]
+        assert all(t["usage"]["input_tokens"] == 1000 for t in resumed)  # differences of thread totals
+        assert activity["usage"]["turns"] == len(turns) and activity["usage"]["reported_turns"] == len(turns)
+        assert project()["tasks"][0]["agent"]["role"] in {"worker", "troubleshooter"}
+        threads = activity["threads"]
+        workers = [t for t in threads.values() if t["role"] != "manager"]
+        assert workers and all(t["parent"] for t in workers) and all(t["turns"] >= 1 for t in threads.values())
+        events = project()["events"]
+        assert any(e["task"] == "t1" and e["severity"] == "success" for e in events)
+        assert any(e["severity"] == "error" and e["task"] == "t1" for e in events)  # the failed first CI run
+
+        # Changing the manager model on an existing project starts a new manager thread with a summary.
+        assert client.post(f"/projects/{pid}/policy", headers=OWNER_AUTH, json={
+            "models": {"manager": "gpt-new"}, "budgets": {"max_turns": len(turns) + 1, "quota_pause_percent": 90}}).status_code == 202
+        client.post(f"/projects/{pid}/feedback", headers=OWNER_AUTH, json={"text": "Add a dark theme"})
+        wait_for(lambda: project()["status"] == "paused")
+        assert "subscription usage is at 95%" in project()["reason"]
+        assert client.get("/projects/usage", headers=OWNER_AUTH).json()["limits"]["available"] is True
+
+
+def test_cli_usage_and_reroute_parsing():
+    from codex_cli import REROUTE, thread_usage
+    from role_ipc import rate_limits
+    assert thread_usage({"input_tokens": 5, "output_tokens": 2, "x": 9}) == {"input_tokens": 5, "output_tokens": 2}
+    assert thread_usage({"input_tokens": 0, "output_tokens": 0}) is None  # zeros mean not reported
+    assert REROUTE.match("model rerouted: gpt-a -> gpt-b (Overloaded)").groups() == ("gpt-a", "gpt-b")
+    view = rate_limits({"rateLimits": {"planType": "plus", "primary": {"usedPercent": 40, "windowDurationMins": 300,
+                                                                     "resetsAt": 1}, "credits": {"hasCredits": False}},
+                        "rateLimitsByLimitId": {"codex": {"secondary": {"usedPercent": 70}}}})
+    assert view["primary"]["windows"][0] == {"window": "primary", "used_percent": 40, "window_minutes": 300, "resets_at": 1}
+    assert view["by_limit"][0]["windows"][0]["used_percent"] == 70 and view["primary"]["plan"] == "plus"
