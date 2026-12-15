@@ -14,7 +14,7 @@ from pathlib import Path
 from codex_cli import (CLIError, LOCAL_SOURCES, CodexCLI, CodexCloud, DirectProblem,
                        diagnostic_hints, direct_reason, thread_id)
 from direct import OPTION, clean_text, session_reference
-from claude_local import project_turn
+from claude_local import discover_models, project_turn
 from dispatch_contract import (safe_approved_text, ExternalRef, NotSubmitted, Reconciliation, ReconciliationStatus,
                                SubmissionUncertain, validate_reference)
 from manager import CodexManager, Plan
@@ -345,6 +345,13 @@ def service(role, config):
             if method == "probe":
                 writer.write(frame({"value": {"role": role, "uid": os.geteuid(), "relay_uid": relay_uid,
                                               "enabled": enabled}}))
+                return
+            if method == "direct_discover" and role == "claude" and data.get("operation") == "models":
+                if not enabled or config.get("enable_direct") is not True or discovery_lock.locked():
+                    raise NotSubmitted("Discovery role is unavailable")
+                async with discovery_lock, asyncio.timeout(24):
+                    await check_direct_account("claude", cli)
+                    writer.write(frame({"value": await discover_models(replace(cli, timeout=20))}))
                 return
             if method == "direct_discover" and role == "codex":
                 if not enabled or config.get("enable_direct") is not True or lock.locked() or discovery_lock.locked():

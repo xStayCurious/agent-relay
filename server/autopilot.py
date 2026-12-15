@@ -93,10 +93,16 @@ PROVIDER_INFO = {
                          "server disabled. The relay applies and verifies its edits like Codex relay delivery.",
                          CLAUDE_CAPABILITIES["quota"]]},
 }
-# The CLI has no model listing; these aliases are named in `claude --help` and the model docs.
-CLAUDE_MODELS = [{"id": alias, "title": f"{alias.capitalize()} (latest)", "kind": "alias", "description": None,
-                  "is_default": False, "efforts": list(CLAUDE_EFFORTS), "default_effort": None}
-                 for alias in ("fable", "opus", "sonnet", "haiku")]
+# Used only when the Claude role cannot be asked (its initialize reply lists the models): the aliases named in
+# `claude --help` and the model docs. Effort support is then unknown, so none is offered as operational.
+CLAUDE_ALIASES = ("fable", "opus", "sonnet", "haiku")
+CLAUDE_MODELS = [{"id": alias, "title": alias.capitalize(), "description": None, "resolved": None,
+                  "is_default": False, "efforts": [], "default_effort": None, "source": "documented_alias"}
+                 for alias in CLAUDE_ALIASES]
+TIERS = ("economical", "standard", "capable")
+CATALOG_TTL = 600
+# Name prefixes that can only belong to the other provider ("known incompatible").
+FOREIGN = {"claude": re.compile(r"(?:gpt|o\d|codex|chatgpt)(?:[-_.]|$)", re.I), "codex": re.compile(r"claude(?:[-_.]|$)", re.I)}
 
 
 def team(tid, name, status, manager, worker, troubleshooter, reviewer):
@@ -420,6 +426,11 @@ class Teams(Strict):
     default: str | None = Field(None, pattern=TEAM_ID)
 
 
+class ModelTag(Strict):
+    model: str = Field(pattern=MODEL_ID)
+    tier: Literal["economical", "standard", "capable"] | None = None
+
+
 class Rename(Strict):
     name: str = Field(min_length=1, max_length=60)
 
@@ -501,7 +512,7 @@ class Autopilot:
     def __init__(self, path, codex, github=None, *, claude=None, poll=5.0, clock=time.time, backoff=1.0):
         self.path, self.codex, self.github, self.poll, self.clock = path, codex, github, poll, clock
         self.clients = {"codex": codex, "claude": claude}
-        self.health, self.observed = {}, {}
+        self.health, self.observed, self.catalogs = {}, {}, {}
         self.backoff = backoff
         self.worker = None
         self.steps, self.lanes = {}, {}
@@ -683,7 +694,12 @@ class Autopilot:
         if (task is not None and role in {"worker", "troubleshooter"} and (escalation.get("model") or escalation.get("provider"))
                 and task.get("failures", 0) >= escalation["after"]):
             provider = escalation.get("provider") or seat["provider"]
-            seat.update(provider=provider, model=escalation.get("model"), source="escalation", reason="escalation")
+            problem = self.model_problem(provider, escalation.get("model"), "escalation")
+            if problem:  # never escalate onto another provider's model; keep the seat as configured
+                seat["warning"] = "Escalation skipped: " + problem
+            else:
+                seat.update(provider=provider, model=escalation.get("model"), source="escalation", reason="escalation",
+                            effort=seat["effort"] if provider == seat["provider"] else None)
         override = (project.get("overrides") or {}).get(role)
         if override:
             seat.update(provider=override["provider"], model=override.get("model"), source="failover", reason="failover",
@@ -699,6 +715,14 @@ class Autopilot:
         """One agent turn with the role's provider, model policy, budgets and usage accounting; returns (text, session)."""
         seat = self.agent_for(project, role, task)
         provider, model, effort = seat["provider"], seat["model"], seat["effort"]
+        problem = (self.model_problem(provider, model, f"the {role}") or
+                   self.effort_problem(provider, model, effort if seat["effort_applied"] else None, f"the {role}"))
+        if problem:  # never dispatch a mismatched setting and never substitute another model
+            self.pause(project, problem + " Correct it in the project's Settings tab, then resume.", "blocked")
+            return None
+        if seat.get("warning") and task is not None and task.get("warned") != seat["warning"]:
+            task["warned"] = seat["warning"]
+            self.event(project, "model", f"{task['id']}: {seat['warning']}", task=task["id"], role=role, severity="warning")
         threads = project.setdefault("threads", {})
         previous = session
         if session:
@@ -791,6 +815,12 @@ class Autopilot:
         provider, label = seat["provider"], PROVIDER_INFO[seat["provider"]]["label"]
         health = self.health.setdefault(provider, {"state": "ok", "failures": 0})
         health["failures"] = health.get("failures", 0) + 1
+        if reason == "model_unavailable":
+            health["failures"] -= 1  # the provider answered; the configured model is the problem
+            self.pause(project, f"{label} rejected the model {seat['model'] or '(provider default)'} for the {role}. No other "
+                                "model was substituted. Choose another model in the project's Settings tab, then resume.",
+                       "blocked")
+            return
         if reason == "quota":
             health.update(state="exhausted", since=self.clock(), reason=f"{label} usage limit reached",
                           resets_at=self.resets(provider) or self.clock() + 900)
@@ -847,6 +877,18 @@ class Autopilot:
                                         f"{PROVIDER_INFO[value['provider']]['label']} ({value['why']}). Context is transferred "
                                         "to a new session.", task=task["id"] if task else None, role=value["role"], severity="warning")
 
+    def verify_model(self, provider, model, confirmed, now):
+        """Remember that a turn completed with this requested model (Codex confirms the model only on reroute)."""
+        if not model:
+            return
+        verified = self.stored("verified_models", {}) or {}
+        mine = verified.setdefault(provider, {})
+        if model not in mine or now - mine[model].get("at", 0) > 3600 or (confirmed and mine[model].get("confirmed") != confirmed):
+            mine[model] = {"at": now, "confirmed": confirmed or mine.get(model, {}).get("confirmed")}
+            while len(mine) > 40:
+                mine.pop(min(mine, key=lambda k: mine[k]["at"]))
+            self.store("verified_models", verified)
+
     def resets(self, provider):
         observed = (self.observed.get(provider) or {}).get("windows") or []
         times = [w["resets_at"] for w in observed if w.get("status") == "rejected" and w.get("resets_at")]
@@ -874,6 +916,9 @@ class Autopilot:
                 record[key] = outcome[key]
         if outcome.get("rate_limits"):
             self.observed[provider] = {"windows": outcome["rate_limits"][:6], "observed_at": now}
+        if record["outcome"] == "completed":
+            self.verify_model(provider, record["requested_model"] or "default" if provider == "claude" else record["requested_model"],
+                              record["confirmed_model"], now)
         threads = project.setdefault("threads", {})
         if thread and record["outcome"] == "completed":
             fresh = thread not in threads
@@ -1014,6 +1059,143 @@ class Autopilot:
             row = db.execute("SELECT data FROM autopilot_settings WHERE key='defaults'").fetchone()
         return json.loads(row[0]) if row else {}
 
+    def stored(self, key, default=None):
+        with connect(self.path) as db:
+            row = db.execute("SELECT data FROM autopilot_settings WHERE key=?", (key,)).fetchone()
+        return json.loads(row[0]) if row else default
+
+    def store(self, key, value):
+        with connect(self.path) as db:
+            db.execute("INSERT OR REPLACE INTO autopilot_settings VALUES (?, ?)", (key, json.dumps(value)))
+
+    async def catalog(self, provider, refresh=False):
+        """The provider's own model list: discovered by its role when possible, else the last discovered list,
+        else (Claude only) the documented aliases. Rows carry their source, owner tier tag and verification."""
+        now = self.clock()
+        cached = self.catalogs.get(provider)
+        if cached and not refresh and cached.get("fetched_at") and now - cached["fetched_at"] < CATALOG_TTL:
+            return self.decorate(provider, cached)
+        result, error = None, None
+        discover = getattr(self.client(provider), "discover", None)
+        if discover is not None:
+            try:
+                rows, cursor, account = [], None, None
+                for _ in range(5):
+                    page = await discover("models", cursor=cursor)
+                    rows += [dict(r, source="discovered") for r in page.get("models") or []]
+                    account = page.get("account") or account
+                    cursor = page.get("next_cursor")
+                    if not cursor:
+                        break
+                result = {"models": rows, "source": "discovered", "fetched_at": now, "stale": False, "account": account}
+                self.store(f"catalog:{provider}", {"models": rows, "fetched_at": now})
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                error = f"The {PROVIDER_INFO[provider]['label']} role did not return its model list (busy, signed out or not updated)."
+        else:
+            error = f"The {PROVIDER_INFO[provider]['label']} role is not enabled on this relay."
+        if result is None and cached and cached.get("source") == "discovered":
+            result = dict(cached, stale=True)
+        if result is None:
+            saved = self.stored(f"catalog:{provider}")
+            if saved:
+                result = {"models": saved["models"], "source": "discovered", "fetched_at": saved["fetched_at"], "stale": True}
+            elif provider == "claude":
+                result = {"models": [dict(r) for r in CLAUDE_MODELS], "source": "documented_alias", "fetched_at": None, "stale": False}
+            else:
+                result = {"models": [], "source": "none", "fetched_at": None, "stale": False}
+        result["error"] = error
+        self.catalogs[provider] = result
+        return self.decorate(provider, result)
+
+    def decorate(self, provider, result):
+        tags = (self.stored("model_tags", {}) or {}).get(provider, {})
+        verified = (self.stored("verified_models", {}) or {}).get(provider, {})
+        rows, seen = [], set()
+        for r in result["models"]:
+            family = re.match(r"claude-([a-z]+)-", r.get("resolved") or "") if provider == "claude" else None
+            rows.append(dict(r, provider=provider, family=family[1].capitalize() if family else None,
+                             tier=tags.get(r["id"]), verified=verified.get(r["id"])))
+            seen.add(r["id"])
+        for mid, info in verified.items():  # used successfully but not in the current list
+            if mid not in seen:
+                rows.append({"id": mid, "title": mid, "description": None, "resolved": None, "efforts": [],
+                             "default_effort": None, "is_default": False, "source": "verified", "provider": provider,
+                             "family": None, "tier": tags.get(mid), "verified": info})
+        return {"provider": provider, "models": rows, "source": result["source"], "fetched_at": result.get("fetched_at"),
+                "stale": result.get("stale", False), "error": result.get("error"), "account": result.get("account"),
+                "next_cursor": None, "effort_supported": PROVIDER_INFO[provider]["capabilities"]["effort"],
+                "manual_entry": True,
+                "default_note": "Model left unset: the provider's own default is used and named after the first turn."}
+
+    def known_models(self, provider):
+        """Model IDs known to belong to a provider, from cached or stored catalogs, aliases and verified turns."""
+        ids = set((self.stored("verified_models", {}) or {}).get(provider, {}))
+        cached = self.catalogs.get(provider) or self.stored(f"catalog:{provider}") or {}
+        for r in cached.get("models") or []:
+            ids.add(r["id"])
+            if r.get("resolved"):
+                ids.add(r["resolved"])
+        if provider == "claude":
+            ids |= set(CLAUDE_ALIASES) | {"default"}
+        return ids
+
+    def model_problem(self, provider, model, what):
+        """A message when a model ID belongs to the other provider; unknown manual IDs are allowed."""
+        if not model:
+            return None
+        other = "claude" if provider == "codex" else "codex"
+        if model in self.known_models(provider):
+            return None
+        if FOREIGN[provider].match(model) or model in self.known_models(other):
+            return (f"{model} is a {PROVIDER_INFO[other]['label']} model, but {what} uses {PROVIDER_INFO[provider]['label']}. "
+                    f"Choose a {PROVIDER_INFO[provider]['label']} model, or switch the provider.")
+        return None
+
+    def effort_problem(self, provider, model, effort, what):
+        if provider != "claude" or not effort:
+            return None
+        if effort not in CLAUDE_EFFORTS:
+            return f"{effort} is not a Claude effort level for {what}. Choose low, medium, high, xhigh or max."
+        row = next((r for r in (self.catalogs.get("claude") or self.stored("catalog:claude") or {}).get("models") or []
+                    if r["id"] == (model or "default")), None)
+        if row and row.get("efforts") and effort not in row["efforts"]:
+            return f"{model or 'The default Claude model'} does not list {effort} effort for {what}."
+        return None
+
+    def issues(self, project, defaults=None):
+        """Provider/model mismatches in the resolved policy. Dispatch refuses them; the owner corrects them."""
+        policy, found = self.effective(project, check=False, defaults=defaults), []
+        for role in ROLES:
+            seat, what = policy["agents"][role], f"the {role}"
+            for field, provider, model in (("model", seat["provider"], seat["model"]),
+                                           ("fallback", (seat.get("fallback") or {}).get("provider"),
+                                            (seat.get("fallback") or {}).get("model"))):
+                message = provider and self.model_problem(provider, model, what if field == "model" else f"{what}'s fallback")
+                if message:
+                    found.append({"role": role, "field": field, "provider": provider, "model": model, "message": message})
+            message = self.effort_problem(seat["provider"], seat["model"], seat["effort"], what)
+            if message:
+                found.append({"role": role, "field": "effort", "provider": seat["provider"], "model": seat["model"], "message": message})
+        escalation = policy["escalation"]
+        if escalation.get("model"):
+            targets = {escalation["provider"]} if escalation.get("provider") else {
+                policy["agents"][r]["provider"] for r in ("worker", "troubleshooter")}
+            for provider in sorted(targets):
+                message = self.model_problem(provider, escalation["model"], "escalation")
+                if message:
+                    found.append({"role": None, "field": "escalation", "provider": provider, "model": escalation["model"],
+                                  "message": message})
+        return found
+
+    def guard(self, before, after):
+        """Refuse a save that introduces a new mismatch; earlier ones can still be corrected step by step."""
+        old = {(i["role"], i["field"], i["model"]) for i in before}
+        new = [i for i in after if (i["role"], i["field"], i["model"]) not in old]
+        if new:
+            raise HTTPException(422, new[0]["message"])
+
     def teams(self):
         with connect(self.path) as db:
             row = db.execute("SELECT data FROM autopilot_settings WHERE key='teams'").fetchone()
@@ -1025,9 +1207,9 @@ class Autopilot:
     def team_of(self, team_id):
         return next((t for t in self.teams()["teams"] if t["id"] == team_id), None)
 
-    def effective(self, project):
-        """Requested policy: project setting, then team, then global default, then policy preset or provider default."""
-        own, glob = project.get("config") or {}, self.settings()
+    def effective(self, project, check=True, defaults=None):
+        """Requested policy: project seat, then the project's team or the global seats, then the default team, then preset or provider default."""
+        own, glob = project.get("config") or {}, self.settings() if defaults is None else defaults
         preset = PRESETS[project["policy"]]
         legacy = project.get("model") if not own.get("models") else None
         team_id = own.get("team") or glob.get("team") or self.teams()["default"]
@@ -1035,11 +1217,14 @@ class Autopilot:
         out = {"models": {}, "sources": {}, "efforts": {}, "agents": {}, "team": chosen["id"]}
         for role in ROLES:
             # Layers from most to least specific; plain models/efforts are Codex-era settings.
+            # A team the project picked outranks the global seats; the global seats outrank the default team.
+            team_layer = ("team", (chosen["agents"] or {}).get(role) or {})
+            global_layer = ("global", (glob.get("agents") or {}).get(role) or {})
+            middle = [team_layer, global_layer] if own.get("team") else [global_layer, team_layer]
             layers = [("project", (own.get("agents") or {}).get(role) or {}),
                       ("project", {"model": (own.get("models") or {}).get(role) or legacy,
                                    "effort": (own.get("efforts") or {}).get(role), "provider": "codex"}),
-                      ("team", (chosen["agents"] or {}).get(role) or {}),
-                      ("global", (glob.get("agents") or {}).get(role) or {}),
+                      *middle,
                       ("global", {"model": (glob.get("models") or {}).get(role),
                                   "effort": (glob.get("efforts") or {}).get(role), "provider": "codex"})]
             provider, provider_source = "codex", "default"
@@ -1060,6 +1245,8 @@ class Autopilot:
                     if seat[key] is None and layer.get(key):
                         seat[key] = layer[key]
             seat["effort_applied"] = provider == "claude" and seat["effort"] in CLAUDE_EFFORTS
+            seat["effort_status"] = ("default" if not seat["effort"] else "applied" if seat["effort_applied"]
+                                     else "unsupported")
             out["agents"][role] = seat
             out["models"][role], out["sources"][role], out["efforts"][role] = seat["model"], seat["source"], seat["effort"]
         for key in ("escalation", "budgets", "context"):
@@ -1068,6 +1255,8 @@ class Autopilot:
             out[key] = own[key] if own.get(key) is not None else glob[key] if glob.get(key) is not None else preset[key]
         out["failover"] = own.get("failover") or chosen.get("failover") or glob.get("failover") or "ask"
         out["overrides"] = project.get("overrides") or {}
+        if check:
+            out["issues"] = self.issues(project, defaults)
         return out
 
     # main state machine
@@ -1870,6 +2059,7 @@ class Autopilot:
                 "plan": None, "tasks": [], "approvals": [], "builds": [], "iterations": 0, "started_at": now,
                 "created": now, "reason": "", "error": ""}
             project["name"] = project["title"]
+            self.guard([], self.issues(project))
             if body.name is not None and not safe_approved_text(body.name):
                 raise HTTPException(422, "Invalid project name")
             if body.mode in {"existing", "feature", "bugfix", "audit"} and not repository:
@@ -1879,10 +2069,16 @@ class Autopilot:
             nudge()
             return self.summary(project)
 
+        def defaults_probe(config=None):
+            return {"id": "defaults", "policy": "rapid", "config": config or {}}
+
+        def team_issues(teams):
+            return {t["id"]: self.issues(defaults_probe({"team": t["id"]})) for t in teams["teams"]}
+
         @router.get("/settings")
         def get_settings():
             return {"settings": self.settings(), "presets": PRESETS, "defaults": DEFAULTS, "capabilities": CAPABILITIES,
-                    "teams": self.teams()}
+                    "teams": self.teams(), "issues": self.issues(defaults_probe())}
 
         @router.get("/providers")
         async def providers():
@@ -1903,22 +2099,27 @@ class Autopilot:
             return {"providers": rows}
 
         @router.get("/providers/{provider}/models")
-        async def provider_models(provider: Provider, cursor: str | None = None):
-            if provider == "claude":
-                return {"models": CLAUDE_MODELS, "next_cursor": None, "source": "documented_aliases"}
-            discover = getattr(self.codex, "discover", None)
-            if discover is None:
-                raise HTTPException(503, "The Codex role is not enabled on this relay")
-            try:
-                result = await discover("models", cursor=cursor)
-            except Exception:
-                raise HTTPException(503, "The Codex model catalog is unavailable") from None
-            return {"models": [m | {"kind": "model"} for m in result.get("models", [])],
-                    "next_cursor": result.get("next_cursor"), "source": "provider"}
+        async def provider_models(provider: Provider, refresh: bool = False):
+            return await self.catalog(provider, refresh)
+
+        @router.post("/providers/{provider}/tags")
+        async def tag_model(provider: Provider, http: Request):
+            body = await parse(http, ModelTag)
+            tags = self.stored("model_tags", {}) or {}
+            mine = tags.setdefault(provider, {})
+            if body.tier is None:
+                mine.pop(body.model, None)
+            else:
+                mine[body.model] = body.tier
+                while len(mine) > 80:
+                    mine.pop(next(iter(mine)))
+            self.store("model_tags", tags)
+            return await self.catalog(provider)
 
         @router.get("/teams")
         def get_teams():
-            return self.teams()
+            teams = self.teams()
+            return teams | {"issues": team_issues(teams)}
 
         @router.put("/teams")
         async def put_teams(http: Request):
@@ -1940,19 +2141,33 @@ class Autopilot:
                     t.agents.model_dump(exclude_none=True)[r]["instructions"]) for t in body.teams for r in ROLES):
                 raise HTTPException(422, "Invalid instructions")
             data = {"teams": [t.model_dump(exclude_none=True) for t in body.teams], "default": body.default}
-            with connect(self.path) as db:
-                db.execute("INSERT OR REPLACE INTO autopilot_settings VALUES ('teams', ?)", (json.dumps(data),))
-            return self.teams()
+            before = team_issues(self.teams())
+            previous = self.stored("teams")
+            self.store("teams", data)
+            after = team_issues(self.teams())
+            try:
+                for tid, found in after.items():
+                    self.guard(before.get(tid, []), found)
+            except HTTPException:
+                if previous is None:
+                    with connect(self.path) as db:
+                        db.execute("DELETE FROM autopilot_settings WHERE key='teams'")
+                else:
+                    self.store("teams", previous)
+                raise
+            return get_teams()
 
         @router.post("/settings")
         async def put_settings(http: Request):
             body = (await parse(http, Policy)).model_dump(exclude_unset=True)
             settings = self.settings()
+            before = self.issues(defaults_probe())
             for key, value in body.items():
                 if value is None:
                     settings.pop(key, None)
                 else:
                     settings[key] = value
+            self.guard(before, self.issues(defaults_probe(), settings))  # the would-be defaults, before storing
             with connect(self.path) as db:
                 db.execute("INSERT OR REPLACE INTO autopilot_settings VALUES ('defaults', ?)", (json.dumps(settings),))
             return get_settings()
@@ -1996,6 +2211,20 @@ class Autopilot:
             body = (await parse(http, Policy)).model_dump(exclude_unset=True)
             if not body:
                 raise HTTPException(422, "No policy change")
+            project = self.load(pid)
+            before = self.issues(project)
+            trial = json.loads(json.dumps(project))
+            config = trial.setdefault("config", {})
+            for key, value in body.items():
+                if value is None:
+                    config.pop(key, None)
+                else:
+                    config[key] = value
+            if "models" in body:
+                trial.pop("model", None)
+            if {"agents", "team"} & body.keys():
+                trial.pop("overrides", None)
+            self.guard(before, self.issues(trial))
             return queue(pid, "policy", body)
 
         @router.get("/{pid}")

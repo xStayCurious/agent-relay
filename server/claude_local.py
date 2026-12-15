@@ -16,6 +16,8 @@ MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:\[\]-]{0,127}")
 # Credential sources that would bill an API key instead of the signed-in subscription.
 BILLED_SOURCES = {"ANTHROPIC_API_KEY", "apiKeyHelper", "/login managed key", "user", "project", "org", "temporary"}
 QUOTA_REASONS = {"blocking_limit", "five_hour_line_reached", "budget_exhausted", "rapid_refill_breaker"}
+MODEL_TEXT = re.compile(r"model[^.\n]{0,80}(?:not found|not available|does not exist|invalid|not supported|unknown)|"
+                        r"(?:invalid|unknown|unsupported) model|issue with the selected model", re.I)
 LIMIT_TEXT = re.compile(r"usage limit|rate limit|limit reached|limit will reset|out of extra usage", re.I)
 
 
@@ -82,6 +84,8 @@ class Turn:
             if (rejected or result.get("terminal_reason") in QUOTA_REASONS or result.get("api_error_status") == 429
                     or LIMIT_TEXT.search(text + " " + errors)):
                 raise DirectProblem("quota")
+            if result.get("api_error_status") == 404 or MODEL_TEXT.search(text + " " + errors):
+                raise DirectProblem("model_unavailable")
             if result.get("api_error_status") in (401, 403):
                 raise DirectProblem("sign_in")
             raise DirectProblem("provider_error")
@@ -125,3 +129,50 @@ def parse(lines):
     for line in lines:
         turn(json.loads(line) if isinstance(line, str) else line)
     return turn.outcome()
+
+
+EFFORT_SET = set(EFFORTS)
+INITIALIZE = json.dumps({"type": "control_request", "request_id": "agentrelay-models",
+                         "request": {"subtype": "initialize"}}) + "\n"
+
+
+def model_rows(response):
+    """Reduce the CLI's initialize reply (the Agent SDK's supportedModels) to catalog rows."""
+    rows = []
+    for entry in (response or {}).get("models") or []:
+        value = entry.get("value") if isinstance(entry, dict) else None
+        if not isinstance(value, str) or not MODEL.fullmatch(value):
+            continue
+        resolved = entry.get("resolvedModel") if isinstance(entry.get("resolvedModel"), str) and MODEL.fullmatch(entry["resolvedModel"]) else None
+        efforts = [e for e in entry.get("supportedEffortLevels") or [] if e in EFFORT_SET] if entry.get("supportsEffort") is True else []
+        rows.append({"id": value, "title": str(entry.get("displayName") or value)[:80],
+                     "description": str(entry.get("description"))[:240] if entry.get("description") else None,
+                     "resolved": resolved, "efforts": efforts, "default_effort": None,
+                     "is_default": value == "default"})
+    return rows[:40]
+
+
+async def discover_models(cli):
+    """Ask the CLI for its model list with an initialize control request only: stdin closes before any prompt,
+    so no model request is made."""
+    reply = {}
+
+    def receive(event):
+        if (event.get("type") == "control_response" and isinstance(event.get("response"), dict)
+                and event["response"].get("request_id") == "agentrelay-models"):
+            reply.update(event["response"])
+        elif event.get("type") == "result":
+            raise DirectProblem("interrupted")  # a turn must never run here
+
+    try:
+        await cli.run(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+                       "--tools", "", "--strict-mcp-config", "--disable-slash-commands"],
+                      prompt=INITIALIZE, on_event=receive, allow_failure=True)
+    except (CLIError, OSError, ValueError) as exc:
+        raise DirectProblem("interrupted") from exc
+    if reply.get("subtype") != "success" or not isinstance(reply.get("response"), dict):
+        raise DirectProblem("interrupted")
+    account = reply["response"].get("account") if isinstance(reply["response"].get("account"), dict) else {}
+    return {"models": model_rows(reply["response"]), "next_cursor": None,
+            "account": {"subscription": str(account.get("subscriptionType"))[:40] if account.get("subscriptionType") else None,
+                        "api_provider": str(account.get("apiProvider"))[:40] if account.get("apiProvider") else None}}
