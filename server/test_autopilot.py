@@ -1,8 +1,9 @@
+import base64
 import json
 
 from fastapi.testclient import TestClient
 
-from autopilot import Autopilot, GitHub, WORKFLOW, extract_json
+from autopilot import Autopilot, GitHub, WORKFLOW, extract_json, workflow
 from dispatch_contract import NotSubmitted
 from main import create_app
 from test_main import AUTH, KEY, wait_for
@@ -80,8 +81,10 @@ class FakeGitHub(GitHub):
             branch = path.split("/heads/")[1]
             return {"object": {"sha": next((f"{i:040x}" for i in reversed(range(len(self.commits)))
                                             if self.commits[i][1] == branch), "f"*40)}}
+        if "/actions/workflows" in path:
+            return {"workflows": [{"path": WORKFLOW, "name": "Build", "state": "active"}]}
         if "/contents/" in path:
-            return {"type":"file", "sha":"a"*40}
+            return {"type":"file", "sha":"a"*40, "content": base64.b64encode(workflow("python").encode()).decode()}
         if "/commits/" in path:
             return {"parents":[{"sha":self.expected}], "commit":{"message":self.message},
                     "files":[{"filename":"app/Main.kt","status":"added"}]}

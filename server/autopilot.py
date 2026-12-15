@@ -24,11 +24,13 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from codex_cli import DirectProblem
 from dispatch import connect
 from dispatch_contract import NotSubmitted, SubmissionUncertain, safe_approved_text
+from repo_check import AGENTRELAY_WORKFLOW, existing_workflow, inspect as inspect_repo
 
 LOG = logging.getLogger("agentrelay.autopilot")
 
 PROMPT_LIMIT = 32768
 WORKFLOW = ".github/workflows/build.yml"
+ARTIFACTS = {"android": "app-debug", "python": "package"}
 
 
 def allowed(path):
@@ -129,9 +131,13 @@ SAFE_PATH = re.compile(r"(?!/)(?!.*(?:^|/)\.\.(?:/|$))(?!\.git(?:/|$))[A-Za-z0-9
 # ---- GitHub -------------------------------------------------------------------------------------
 
 class GitHubError(RuntimeError):
-    def __init__(self, status, message):
+    def __init__(self, status, message, operation=None):
         super().__init__(message)
-        self.status = status
+        self.status, self.operation = status, operation
+
+
+HINTS = {401: " (the token is invalid or expired)", 404: " (not found, or not visible to the token)",
+         409: " (conflict: an empty repository or a moved branch)", 422: " (GitHub refused the request)"}
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -164,9 +170,12 @@ class GitHub:
                 message = json.loads(exc.read(64 * 1024)).get("message", "")
             except (ValueError, AttributeError):
                 message = ""
-            raise GitHubError(exc.code, f"GitHub {exc.code}: {str(message)[:300]}") from None
+            operation = f"{method} {path.split('?')[0]}"
+            needs = (exc.headers or {}).get("X-Accepted-GitHub-Permissions") if exc.code in (403, 404) else None
+            hint = f" (the token needs: {needs})" if needs and exc.code == 403 else HINTS.get(exc.code, "")
+            raise GitHubError(exc.code, f"GitHub {exc.code} on {operation}: {str(message)[:300]}{hint}", operation) from None
         except (URLError, TimeoutError, OSError) as exc:
-            raise GitHubError(0, f"GitHub unreachable: {type(exc).__name__}") from None
+            raise GitHubError(0, f"GitHub unreachable on {method} {path.split('?')[0]}: {type(exc).__name__}") from None
 
     async def call(self, method, path, body=None):
         return await asyncio.to_thread(self._call, method, path, body)
@@ -204,11 +213,12 @@ class GitHub:
         return commit["sha"]
 
     async def identity(self, project):
-        repo = project["repository"]
+        repo, base = project["repository"], project.get("base_branch") or "main"
         info = await self.call("GET", f"/repos/{repo}")
-        if (info["full_name"].lower() != repo.lower() or info["default_branch"] != "main"
+        if (info["full_name"].lower() != repo.lower() or info["default_branch"] != base
                 or info["private"] != project["private"] or info["id"] != project.get("repo_id", info["id"])):
-            raise ValueError("Repository, visibility or main branch changed")
+            raise ValueError(f"Repository identity, visibility or default branch ({base}) changed since the repository "
+                             "check. Tap Re-check repository.")
         project["repo_id"] = info["id"]
 
     async def head(self, repo, branch):
@@ -217,10 +227,10 @@ class GitHub:
             raise ValueError("Invalid branch SHA")
         return sha
 
-    async def definition(self, repo, sha):
-        item = await self.call("GET", f"/repos/{repo}/contents/{WORKFLOW}?ref={sha}")
+    async def definition(self, repo, sha, path=WORKFLOW):
+        item = await self.call("GET", f"/repos/{repo}/contents/{path}?ref={sha}")
         if item["type"] != "file" or not re.fullmatch("[a-f0-9]{40}", item["sha"]):
-            raise ValueError("Expected build.yml at the pinned commit")
+            raise ValueError(f"Expected the CI workflow {path} at the pinned commit")
         return item["sha"]
 
     async def snapshot(self, repo, sha):
@@ -245,30 +255,32 @@ class GitHub:
                 or not 0 < len(commit["files"]) < 100
                 or any(f["status"] not in {"added", "modified"} or not allowed(f["filename"]) for f in commit["files"])):
             raise ValueError("Unexpected ancestry, task marker or file changes")
-        if await self.definition(repo, sha) != project["workflow"]:
+        if await self.definition(repo, sha, ci_of(project)["path"]) != project["workflow"]:
             raise ValueError("Build definition changed")
 
     async def evidence(self, project, task):
         repo, sha, branch = project["repository"], task["sha"], task["branch"]
+        base, ci = project.get("base_branch") or "main", ci_of(project)
+        events = {"push"} if ci["source"] == "agentrelay" else {"push", "pull_request"}
         await self.identity(project)
         pr = await self.call("GET", f"/repos/{repo}/pulls/{task['pr']}")
         if (pr["state"] != "open" or pr["head"]["sha"] != sha or pr["head"]["ref"] != branch
-                or pr["base"]["ref"] != "main" or pr["base"]["sha"] != task["base"]
+                or pr["base"]["ref"] != base or pr["base"]["sha"] != task["base"]
                 or any(pr[side]["repo"]["id"] != project["repo_id"] for side in ("base", "head"))
-                or await self.head(repo, "main") != task["base"] or await self.head(repo, branch) != sha):
+                or await self.head(repo, base) != task["base"] or await self.head(repo, branch) != sha):
             raise ValueError("Pull request or base moved. Inspect on GitHub")
         runs = [r for r in await self.runs(repo, sha)
-                if r["event"] == "push" and r["head_sha"] == sha and r["head_branch"] == branch
-                and r["path"] == WORKFLOW and r["head_repository"]["id"] == project["repo_id"]]
+                if r["event"] in events and r["head_sha"] == sha and r["head_branch"] == branch
+                and r["path"] == ci["path"] and r["head_repository"]["id"] == project["repo_id"]]
         run = max(runs, key=lambda r: r["id"], default=None)
         if not run or run["status"] != "completed":
             return None, []
         artifacts = []
         if run["conclusion"] == "success":
-            expected = {"android": "app-debug", "python": "package"}.get(project["plan"]["build"], "build")
+            expected = ci.get("artifact")
             for a in await self.artifacts(repo, run["id"]):
                 origin = a.get("workflow_run") or {}
-                if (a["name"] == expected and a["expired"] is False and a["size_in_bytes"] > 0
+                if ((expected is None or a["name"] == expected) and a["expired"] is False and a["size_in_bytes"] > 0
                         and origin.get("id") == run["id"] and origin.get("head_sha") == sha
                         and origin.get("repository_id") == project["repo_id"]):
                     artifacts.append(a)
@@ -291,6 +303,17 @@ class GitHub:
                 if note.get("annotation_level") == "failure":
                     notes.append(f"{note.get('path')}:{note.get('start_line')} {str(note.get('message'))[:300]}")
         return "\n".join(notes)[:1500] or "CI failed without annotations; check the workflow log."
+
+
+def ci_of(project):
+    """The CI workflow that gates a project's tasks. Repositories created by the relay use build.yml and require
+    its artifact; an existing repository's own workflow is adopted at the repository check, artifacts optional."""
+    if project.get("ci"):
+        return project["ci"]
+    if project.get("workflow"):  # projects from before the repository check
+        return {"path": WORKFLOW, "source": "agentrelay",
+                "artifact": ARTIFACTS.get((project.get("plan") or {}).get("build"), "build")}
+    return None
 
 
 # ---- workflow templates -------------------------------------------------------------------------
@@ -462,7 +485,7 @@ class Decision(Strict):
 
 
 class Control(Strict):
-    action: Literal["pause", "resume", "stop", "retry", "skip"]
+    action: Literal["pause", "resume", "stop", "retry", "skip", "recheck"]
     max_iterations: int | None = Field(None, ge=1, le=MAX_ITERATIONS)
     max_hours: float | None = Field(None, gt=0, le=MAX_HOURS)
     autonomy: Literal["every_task", "milestones", "autonomous", "notify"] | None = None
@@ -507,7 +530,7 @@ def slug(value):
 # ---- engine -------------------------------------------------------------------------------------
 
 class Autopilot:
-    ACTIVE = {"interviewing", "planning", "creating_repo", "running"}
+    ACTIVE = {"checking_repo", "adding_ci", "interviewing", "planning", "creating_repo", "running"}
 
     def __init__(self, path, codex, github=None, *, claude=None, poll=5.0, clock=time.time, backoff=1.0):
         self.path, self.codex, self.github, self.poll, self.clock = path, codex, github, poll, clock
@@ -644,6 +667,9 @@ class Autopilot:
             LOG.warning("Autopilot step failed project=%s error=%s", project["id"], type(exc).__name__)
             if project.get("flight"):
                 self.pause(project, f"Check GitHub and Cloud before replacing this operation. {clip(exc, 250)}", "uncertain")
+            elif isinstance(exc, GitHubError):
+                self.pause(project, f"A GitHub operation failed: {clip(exc, 300)} Fix access, then tap Re-check "
+                                    "repository or Resume.", "blocked")
             else:
                 self.pause(project, f"Check project settings and GitHub. {clip(exc, 250)}", "blocked")
 
@@ -1129,6 +1155,15 @@ class Autopilot:
                 "manual_entry": True,
                 "default_note": "Model left unset: the provider's own default is used and named after the first turn."}
 
+    def expected_model(self, provider, model):
+        """What a requested model (or the provider default) resolves to by the provider's own list on this relay's
+        account, and the model a completed turn last confirmed for it. (None, None) when nothing is known."""
+        listed = (self.catalogs.get(provider) or self.stored(f"catalog:{provider}") or {}).get("models") or []
+        row = next((r for r in listed if (r.get("is_default") if model is None else r["id"] == model)), None)
+        verified = ((self.stored("verified_models", {}) or {}).get(provider) or {}).get(
+            model or ("default" if provider == "claude" else ""), {})
+        return (row.get("resolved") or row["id"]) if row else None, verified.get("confirmed")
+
     def known_models(self, provider):
         """Model IDs known to belong to a provider, from cached or stored catalogs, aliases and verified turns."""
         ids = set((self.stored("verified_models", {}) or {}).get(provider, {}))
@@ -1244,6 +1279,7 @@ class Autopilot:
                 for key in ("instructions", "fallback"):
                     if seat[key] is None and layer.get(key):
                         seat[key] = layer[key]
+            seat["expected_model"], seat["last_confirmed"] = self.expected_model(provider, seat["model"])
             seat["effort_applied"] = provider == "claude" and seat["effort"] in CLAUDE_EFFORTS
             seat["effort_status"] = ("default" if not seat["effort"] else "applied" if seat["effort_applied"]
                                      else "unsupported")
@@ -1273,8 +1309,140 @@ class Autopilot:
         return clip(f"Project idea: {project['idea']}\nMode: {project['mode']}\nPolicy: {POLICIES[project['policy']]}\n"
                     f"Plan summary: {plan.get('summary', '-')}\nStack: {plan.get('stack', '-')}\n"
                     + (f"Repository: {project['repository']}\n" if project.get("repository") else "")
+                    + self.repo_context(project)
                     + (f"Completed work:\n{project['digest']}\n" if project.get("digest") else "")
                     + f"Tasks: {'; '.join(done) or '-'}", 8000)
+
+    @staticmethod
+    def repo_context(project):
+        check = project.get("repo_check") or {}
+        if not check.get("ok"):
+            return ""
+        ci = ci_of(project) or {}
+        return (f"Existing repository: default branch {check.get('default_branch')}, {check.get('files')} files, "
+                f"detected build {check.get('build')} ({', '.join(check.get('markers') or []) or 'no build files'}), "
+                f"top level: {', '.join((check.get('top') or [])[:25])}. CI gate: {ci.get('path') or 'none yet'}.\n")
+
+    def agents_line(self, project):
+        """The models each role will request and, where the provider's list says, what they resolve to."""
+        parts = []
+        for role, seat in self.effective(project, check=False)["agents"].items():
+            model = seat["model"] or "default"
+            expected = seat.get("expected_model")
+            parts.append(f"{role} {PROVIDER_INFO[seat['provider']]['label']} {model}"
+                         + (f" → {expected}" if expected and expected != model else "")
+                         + (f" ({seat['effort']} effort)" if seat.get("effort_applied") else ""))
+        return "; ".join(parts)
+
+    # existing repositories
+    async def step_checking_repo(self, project):
+        """Validate the repository before any planning turn: token, identity, permissions, default branch,
+        structure, build files and a CI workflow that runs on agent branches."""
+        if self.github is None:
+            self.pause(project, "No GitHub token is configured on the relay. Add one, restart, then tap Re-check repository.", "blocked")
+            return
+        repo = project["repository"]
+        report = await inspect_repo(self.github, repo, GitHubError, project.get("private"))
+        report["checked_at"] = self.clock()
+        if report.get("suggested_workflow"):
+            report["suggested_workflow"]["content"] = existing_workflow(report["build"], report["markers"])
+        project["repo_check"] = report
+        if not report["ok"]:
+            first = next(p for p in report["problems"] if p["blocking"])
+            self.pause(project, f"Repository check failed at {first['operation']}: {first['message']} {first['fix']}", "blocked")
+            return
+        project.update(repo_id=report["id"], base_branch=report["default_branch"], private=report["private"])
+        for warning in report["warnings"]:
+            self.event(project, "repo", warning)
+        current = ci_of(project)
+        eligible = {w["path"] for w in report["workflows"] if w["eligible"]}
+        if current and (current["path"] in eligible or current["source"].startswith("agentrelay")):
+            # keep the gate already in use (a relay workflow GitHub may not list yet must still exist: 404 otherwise)
+            project["ci"] = current
+            project["workflow"] = await self.github.definition(repo, report["head"], current["path"])
+        elif report["workflow"]:
+            project["ci"] = {"path": report["workflow"], "source": "existing", "artifact": None}
+            project["workflow"] = await self.github.definition(repo, report["head"], report["workflow"])
+        else:
+            suggestion = report["suggested_workflow"]
+            if not self.pending(project, "add_workflow"):
+                self.approval(project, "add_workflow",
+                              f"{repo} has no workflow that runs on agent branches or pull requests. Add "
+                              f"{suggestion['path']} to {report['default_branch']}? It {suggestion['summary']}, "
+                              "and runs only on agent/** branches.", value=suggestion["build"])
+            project["status"] = "awaiting_approval"
+            self.save(project)
+            return
+        for item in project.get("approvals", []):
+            if item["kind"] == "add_workflow" and item["status"] == "pending":
+                item["status"], item["decided"] = "expired", self.clock()
+        self.event(project, "repo", f"Repository check passed for {repo}: default branch {report['default_branch']}, "
+                                    f"build {report['build']}, CI {project['ci']['path']}.")
+        project["status"], project["reason"] = self.after_check(project), ""
+        self.save(project)
+
+    def after_check(self, project):
+        if not project.get("plan"):
+            return "interviewing"
+        if any(a["kind"] == "use_repo" and a["status"] == "approved" for a in project.get("approvals", [])):
+            return "needs_environment" if project.get("delivery") == "push" and not project.get("environment") else "running"
+        if not self.pending(project, "use_repo"):
+            self.use_repo_approval(project)
+        return "awaiting_approval"
+
+    def use_repo_approval(self, project):
+        base, ci = project.get("base_branch") or "main", ci_of(project) or {}
+        self.approval(project, "use_repo", f"Approve plan and branch work in {project['repository']} against {base}? "
+                                           f"CI gate: {ci.get('path', 'none')}. Merge policy: {project['autonomy']}. "
+                                           f"Agents: {self.agents_line(project)}.")
+
+    async def step_adding_ci(self, project):
+        """Commit the owner-approved AgentRelay workflow; a protected branch gets a pull request instead."""
+        repo, base = project["repository"], project.get("base_branch") or "main"
+        item = next((a for a in reversed(project.get("approvals", [])) if a["kind"] == "add_workflow"
+                     and a["status"] == "approved"), None)
+        check = project.get("repo_check") or {}
+        if item is None:
+            project["status"] = "checking_repo"
+            self.save(project)
+            return
+        head = await self.github.head(repo, base)
+        with suppress(GitHubError, ValueError, KeyError):
+            await self.github.definition(repo, head, AGENTRELAY_WORKFLOW)
+            project["status"] = "checking_repo"  # already added (an earlier attempt or by the owner)
+            self.save(project)
+            return
+        files = [{"path": AGENTRELAY_WORKFLOW, "content": existing_workflow(item["value"] or "generic", check.get("markers") or [])}]
+        message = "Add AgentRelay build workflow\n\nRuns only on agent/** branches. Approved by the repository owner in AgentRelay."
+        project["flight"] = {"operation": f"add {AGENTRELAY_WORKFLOW} to {repo}"}
+        self.save(project)
+        try:
+            await self.github.commit_files(repo, base, base, message, files, expected=head)
+        except GitHubError as direct:
+            if direct.status not in (403, 404, 409, 422):
+                raise
+            branch = f"agentrelay/setup-ci-{uuid4().hex[:6]}"
+            try:
+                await self.github.commit_files(repo, branch, base, message, files, expected=head)
+                pr = await self.github.call("POST", f"/repos/{repo}/pulls", {
+                    "title": "Add AgentRelay build workflow", "head": branch, "base": base,
+                    "body": "Runs only on agent/** branches. Merge it, then tap Re-check repository in AgentRelay."})
+            except GitHubError as exc:
+                project.pop("flight", None)
+                self.pause(project, f"Could not add the workflow. Direct commit: {direct}. Pull request: {exc}. "
+                                    "Adding a workflow file needs the token's Workflows: Read and write permission; or add "
+                                    f"{AGENTRELAY_WORKFLOW} yourself (its content is in the repository check), then tap "
+                                    "Re-check repository.", "blocked")
+                return
+            project.pop("flight", None)
+            self.pause(project, f"{base} refused a direct commit ({direct}). Opened PR #{pr.get('number')} adding "
+                                f"{AGENTRELAY_WORKFLOW}: merge it, then tap Re-check repository.", "blocked")
+            return
+        project.pop("flight", None)
+        project["ci"] = {"path": AGENTRELAY_WORKFLOW, "source": "agentrelay_existing", "artifact": None}
+        self.event(project, "repo", f"Added {AGENTRELAY_WORKFLOW} to {repo} on {base}.")
+        project["status"] = "checking_repo"
+        self.save(project)
 
     async def step_interviewing(self, project):
         count = {"immediate": 0, "essential": 3, "interview": 6, "approval": 3}[project["planning"]]
@@ -1313,7 +1481,8 @@ class Autopilot:
                   "Use 1-8 small tasks numbered t1, t2 etc. depends_on lists earlier task IDs. Generic builds must include build.sh producing dist/. Node builds must produce dist/ or build/. "
                   + ("Task 1 scaffolds a minimal runnable project that builds in GitHub Actions without a Gradle wrapper "
                      "jar (Android) or other binaries. " if not project.get("repository") else
-                     f"Work in the existing repository {project['repository']}. ")
+                     f"Work in the existing repository {project['repository']}: plan changes to its current structure and "
+                     "build; do not scaffold a new project. ")
                   + "Pick build=android for Android apps, python, node, or generic.")
         result = await self.turn(project, prompt, role="manager", session=project.get("manager_session"),
                                  context=lambda: self.context(project))
@@ -1330,6 +1499,8 @@ class Autopilot:
             self.pause(project, "Invalid manager plan. Resume for a fresh plan.")
             return
         build = plan.get("build") if plan.get("build") in BUILDS else "generic"
+        if (project.get("repo_check") or {}).get("build"):
+            build = project["repo_check"]["build"]  # the repository's own files decide, not the manager
         project["plan"] = {"repo_name": slug(str(plan.get("repo_name") or project["idea"])), "summary": clip(plan.get("summary"), 800),
                            "platform": clip(plan.get("platform"), 120), "stack": clip(plan.get("stack"), 300), "build": build,
                            "milestones": [clip(m, 200) for m in plan.get("milestones", [])][:10]}
@@ -1338,7 +1509,7 @@ class Autopilot:
             self.add_task(project, item.get("title"), item.get("objective"), item.get("acceptance"), item.get("milestone"),
                           depends=item.get("depends_on", []))
         if project.get("repository"):
-            self.approval(project, "use_repo", f"Approve plan and branch work in {project['repository']} on main? Merge policy: {project['autonomy']}.")
+            self.use_repo_approval(project)
             project["status"] = "awaiting_approval"
         else:
             name = project["plan"]["repo_name"]
@@ -1404,7 +1575,8 @@ class Autopilot:
             if created["private"] != project["private"] or made < project["created"] - 60:
                 raise ValueError(f"{repo} already exists and was not created by this project. Choose another name.")
         project.pop("adopt", None)
-        project.update(repository=repo, repo_id=created["id"])
+        project.update(repository=repo, repo_id=created["id"], base_branch="main",
+                       ci={"path": WORKFLOW, "source": "agentrelay", "artifact": ARTIFACTS.get(project["plan"]["build"], "build")})
         self.save(project)
         await self.github.identity(project)
         readme = f"# {name}\n\n{project['plan']['summary'] or project['idea']}\n\nPlatform: {project['plan']['platform']}\n\nStack: {project['plan']['stack']}\n\nBuilt by AgentRelay.\n"
@@ -1449,6 +1621,10 @@ class Autopilot:
         return None
 
     async def step_running(self, project):
+        if project.get("repository") and ci_of(project) is None:
+            project["status"] = "checking_repo"  # an existing repository from before the repository check
+            self.save(project)
+            return
         active = next((t for t in project["tasks"] if t["status"] in {"ci", "merging", "fixing"}), None)
         if active is not None:
             if active["status"] == "fixing":
@@ -1493,8 +1669,9 @@ class Autopilot:
             self.pause(project, "Configure the Projects GitHub credential and resume.", "blocked")
             return
         await gh.identity(project)
-        base = await gh.head(repo, "main")
-        definition = await gh.definition(repo, base)
+        main = project.get("base_branch") or "main"
+        base = await gh.head(repo, main)
+        definition = await gh.definition(repo, base, ci_of(project)["path"])
         if base != task.get("base", base) or project.setdefault("workflow", definition) != definition:
             raise ValueError("Base or workflow changed since the task was authorized")
         previous = task["sha"] or base
@@ -1568,7 +1745,7 @@ class Autopilot:
             report = extract_json(text)
             task["summary"] = clip(report.get("summary"), 1000)
             await gh.identity(project)
-            if await gh.head(repo, "main") != base:
+            if await gh.head(repo, main) != base:
                 raise ValueError("Base moved during execution")
             sha = report.get("sha", "")
         else:
@@ -1589,18 +1766,18 @@ class Autopilot:
                 return
             task["summary"] = clip(report.get("summary"), 1000)
             await gh.identity(project)
-            if await gh.head(repo, "main") != base:
+            if await gh.head(repo, main) != base:
                 raise ValueError("Base moved during execution")
             project["flight"] = {"operation": "publish edits", "thread": task["session"], "branch": branch}
             self.save(project)
-            sha = await gh.commit_files(repo, branch, "main", f"{task['title']}\n\n{marker}",
+            sha = await gh.commit_files(repo, branch, main, f"{task['title']}\n\n{marker}",
                                         [{"path": p, "content": c} for p, c in changes.items()], expected=previous)
         await gh.verify_commit(project, task, sha)
         task["sha"] = sha
         if task["pr"] is None:
             closes = f"\n\nCloses #{task['issue']}" if task["issue"] else ""
             pr = await gh.call("POST", f"/repos/{repo}/pulls", {
-                "title": task["title"], "head": branch, "base": "main",
+                "title": task["title"], "head": branch, "base": main,
                 "body": f"{task['summary']}\n\nAgentRelay task {task['id']}, "
                         f"{self.session_label(project, task['session'])} {task['session']}.{closes}"})
             task["pr"] = pr["number"]
@@ -1646,7 +1823,7 @@ class Autopilot:
                     await self.review_progress(project, task)
                 return
         run, artifacts = await self.github.evidence(project, task)
-        if not run or (run["conclusion"] == "success" and not artifacts):
+        if not run or (run["conclusion"] == "success" and not artifacts and ci_of(project).get("artifact")):
             if self.clock() - task["ci_since"] > 1800:
                 self.pause(project, "No verified build and artifact for this PR head. Check GitHub Actions.", "blocked")
             return
@@ -1882,6 +2059,12 @@ class Autopilot:
                 project["status"] = "creating_repo"
             else:
                 project["status"], project["reason"] = "stopped", "Repository creation was rejected."
+        elif item["kind"] == "add_workflow":
+            if approve:
+                project["status"] = "adding_ci"
+            else:
+                self.pause(project, "Adding the AgentRelay workflow was declined. Add a workflow that runs on push to "
+                                    "agent/** branches or on pull requests, then tap Re-check repository.", "blocked")
         elif item["kind"] == "use_repo":
             if approve:
                 self.ready(project)
@@ -1933,9 +2116,15 @@ class Autopilot:
         elif action == "stop":
             project["status"], project["reason"] = "stopped", "Stopped by the owner."
             self.event(project, "stopped", "Stopped by the owner.")
+        elif action == "recheck" and project.get("repository") and project["status"] in {
+                "paused", "blocked", "awaiting_approval", "stopped", "done", "needs_environment"}:
+            project["status"], project["reason"], project["error"], project["retry_at"] = "checking_repo", "", "", 0
+            self.event(project, "repo", "Repository re-check requested by the owner.")
         elif action == "resume" and project["status"] in {"paused", "blocked", "done", "stopped"}:
             target = project.get("resume_to") or "running"
-            if not project.get("plan"):
+            if project.get("repository") and ci_of(project) is None:
+                target = "checking_repo"
+            elif not project.get("plan"):
                 target = "interviewing"
             elif not any(a["kind"] in {"use_repo", "create_repo"} and a["status"] == "approved" for a in project["approvals"]):
                 target = "awaiting_approval" if self.pending(project, "create_repo") or self.pending(project, "use_repo") else "stopped"
@@ -1943,7 +2132,7 @@ class Autopilot:
                 target = "creating_repo"
             elif project.get("delivery") == "push" and not project.get("environment"):
                 target = "needs_environment"
-            elif target not in {"running", "awaiting_approval", "answering", "planning", "interviewing"}:
+            elif target not in {"running", "awaiting_approval", "answering", "planning", "interviewing", "checking_repo"}:
                 target = "running"
             for t in project["tasks"]:
                 if t["status"] == "failed":
@@ -2038,6 +2227,33 @@ class Autopilot:
             except GitHubError as exc:
                 raise HTTPException(503, str(exc)) from None
 
+        @router.get("/github/repository")
+        async def check_repository(name: str):
+            """Read-only connectivity and compatibility check for an existing repository, before creating a project."""
+            repository = name.strip().removeprefix("https://github.com/").strip("/")
+            owner, _, repo_name = repository.partition("/")
+            if not ACCOUNT.fullmatch(owner) or not REPO.fullmatch(repo_name) or repo_name in {".", ".."}:
+                raise HTTPException(422, "Use owner/repository")
+            if self.github is None:
+                raise HTTPException(503, "No GitHub token is configured on the relay")
+            report = await inspect_repo(self.github, repository, GitHubError)
+            if report.get("suggested_workflow"):
+                report["suggested_workflow"]["content"] = existing_workflow(report["build"], report["markers"])
+            return report
+
+        @router.post("/preview/agents")
+        async def preview_agents(http: Request):
+            """The effective agents a new project would get, with what each requested model resolves to."""
+            body = (await parse(http, Policy)).model_dump(exclude_unset=True)
+            probe = {"id": "preview", "policy": "rapid", "config": body}
+            for provider in {seat["provider"] for seat in self.effective(probe, check=False)["agents"].values()}:
+                if self.client(provider) is not None:
+                    with suppress(Exception):
+                        await self.catalog(provider)
+            policy = self.effective(probe)
+            return {"agents": policy["agents"], "team": policy["team"], "issues": policy["issues"],
+                    "escalation": policy["escalation"]}
+
         @router.post("", status_code=201)
         async def create(http: Request):
             body = await parse(http, NewProject)
@@ -2054,7 +2270,8 @@ class Autopilot:
             now = self.clock()
             project = body.model_dump(exclude={"config"}) | {
                 "config": body.config.model_dump(exclude_unset=True) if body.config else {},
-                "id": uuid4().hex[:12], "title": body.name or clip(body.idea.split("\n")[0], 60), "status": "interviewing",
+                "id": uuid4().hex[:12], "title": body.name or clip(body.idea.split("\n")[0], 60),
+                "status": "checking_repo" if repository else "interviewing",
                 "repository": repository, "environment": None, "manager_session": None, "questions": [], "answers": "",
                 "plan": None, "tasks": [], "approvals": [], "builds": [], "iterations": 0, "started_at": now,
                 "created": now, "reason": "", "error": ""}
