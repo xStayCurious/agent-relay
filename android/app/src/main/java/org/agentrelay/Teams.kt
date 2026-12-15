@@ -28,6 +28,7 @@ internal fun TeamSettings(model: WorkspaceModel, project: JSONObject, submit: (J
     var issue by remember { mutableStateOf("") }
     var saving by remember { mutableStateOf(false) }
     var edit by remember { mutableStateOf<JSONObject?>(null) }
+    var projectOverride by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val config = project.optJSONObject("config")
     var team by rememberSaveable(config?.strOrNull("team")) { mutableStateOf(config?.strOrNull("team") ?: "") }
@@ -78,7 +79,7 @@ internal fun TeamSettings(model: WorkspaceModel, project: JSONObject, submit: (J
     listOf("manager", "worker", "troubleshooter", "reviewer", "specialist").forEach { role ->
         val spec = assigned?.optJSONObject(role) ?: effective?.optJSONObject(role)
         val provider = spec?.strOrNull("provider")
-        if (provider != null && spec.opt("enabled") != false) {
+        if (spec != null && provider != null && spec.opt("enabled") != false) {
             val cap = providers.firstOrNull { it.str("id") == provider }
             KeyValue(Roles.label(role), listOfNotNull(
                 Providers.label(provider),
@@ -105,12 +106,24 @@ internal fun TeamSettings(model: WorkspaceModel, project: JSONObject, submit: (J
             QuietButton("Edit team", enabled = !saving) { edit = t }
         }
     }
+    QuietButton("Edit project role overrides", enabled = !saving) { projectOverride = true }
+    if (projectOverride) {
+        val seed = remember(config?.toString()) {
+            JSONObject().put("id", project.str("id")).put("name", "Project role overrides")
+                .put("agents", config?.optJSONObject("agents") ?: JSONObject())
+                .put("failover", failover.ifBlank { "ask" })
+        }
+        TeamEditor(model, seed, providers, saving, { projectOverride = false }, project = true) { updated ->
+            submit(JSONObject().put("agents", updated.optJSONObject("agents")))
+            projectOverride = false
+        }
+    }
     edit?.let { seed -> TeamEditor(model, seed, providers, saving, { edit = null }) { saveTeam(default, it) } }
 }
 
 @Composable
 private fun TeamEditor(model: WorkspaceModel, seed: JSONObject, providers: List<JSONObject>, saving: Boolean,
-                       close: () -> Unit, save: (JSONObject) -> Unit) {
+                       close: () -> Unit, project: Boolean = false, save: (JSONObject) -> Unit) {
     val p = palette
     var name by remember(seed) { mutableStateOf(seed.str("name")) }
     var failover by remember(seed) { mutableStateOf(seed.strOrNull("failover") ?: "ask") }
@@ -136,10 +149,10 @@ private fun TeamEditor(model: WorkspaceModel, seed: JSONObject, providers: List<
     }
     AlertDialog(
         onDismissRequest = { if (!saving) close() },
-        title = { Text("Reusable team") },
+        title = { Text(if (project) "Project role overrides" else "Reusable team") },
         text = {
             Column(Modifier.heightIn(max = 520.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(name, { name = it.take(60) }, label = { Text("Team name") }, singleLine = true)
+                if (!project) OutlinedTextField(name, { name = it.take(60) }, label = { Text("Team name") }, singleLine = true)
                 FilterRow(listOf("manager", "worker", "troubleshooter", "reviewer", "specialist"), role, Roles::label, { p.accent }) { role = it }
                 val choices = providers.filter { it.optBoolean("enabled") && role in it.optJSONArray("roles").strs() }
                 FilterRow(listOf("") + choices.map { it.str("id") }, provider.orEmpty(),
@@ -172,14 +185,14 @@ private fun TeamEditor(model: WorkspaceModel, seed: JSONObject, providers: List<
                     OutlinedTextField(spec.str("max_tokens"), { set("max_tokens", it.toLongOrNull()?.takeIf { n -> n > 0 }) },
                         label = { Text("Role token budget") }, singleLine = true)
                 }
-                FilterRow(listOf("off", "ask", "automatic"), failover,
+                if (!project) FilterRow(listOf("off", "ask", "automatic"), failover,
                     { when (it) { "off" -> "Pause"; "ask" -> "Ask to fail over"; else -> "Auto failover" } }, { p.accent }) { failover = it }
             }
         },
         confirmButton = { TextButton(enabled = name.isNotBlank() && !saving, onClick = {
             save(JSONObject().put("id", seed.str("id")).put("name", name.trim())
                 .put("agents", JSONObject(specs.toMap())).put("failover", failover))
-        }) { Text(if (saving) "Saving…" else "Save team") } },
+        }) { Text(if (saving) "Saving…" else if (project) "Save overrides" else "Save team") } },
         dismissButton = { TextButton(onClick = close, enabled = !saving) { Text("Cancel") } },
     )
 }

@@ -5,6 +5,11 @@ import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.remember
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -312,6 +317,7 @@ internal fun KeyValue(key: String, value: String, valueColor: Color = palette.te
 }
 
 /** Underlined, horizontally scrolling tab strip. */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun TabStrip(tabs: List<Pair<String, String>>, selected: String, onSelect: (String) -> Unit, badges: Map<String, Int> = emptyMap()) {
     val p = palette
@@ -319,7 +325,9 @@ internal fun TabStrip(tabs: List<Pair<String, String>>, selected: String, onSele
         Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 4.dp)) {
             tabs.forEach { (key, label) ->
                 val on = key == selected
-                Column(Modifier.clickable { onSelect(key) }.padding(horizontal = 10.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                val requester = remember(key) { BringIntoViewRequester() }
+                LaunchedEffect(on) { if (on) requester.bringIntoView() }
+                Column(Modifier.bringIntoViewRequester(requester).clickable { onSelect(key) }.padding(horizontal = 10.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                     Row(Modifier.padding(vertical = 9.dp), verticalAlignment = Alignment.CenterVertically) {
                         Text(label, style = MaterialTheme.typography.labelLarge, color = if (on) p.text else p.muted)
                         badges[key]?.takeIf { it > 0 }?.let {
@@ -353,7 +361,7 @@ internal fun PrimaryButton(text: String, enabled: Boolean = true, onClick: () ->
     val p = palette
     val shape = RoundedCornerShape(6.dp)
     Text(
-        text, style = MaterialTheme.typography.labelLarge, color = if (enabled) Color.White else p.faint, maxLines = 1,
+        text, style = MaterialTheme.typography.labelLarge, color = if (!enabled) p.faint else if (p.dark) p.bg else Color.White, maxLines = 1,
         modifier = Modifier.clip(shape).background(if (enabled) p.accent else p.overlay)
             .clickable(enabled = enabled, onClick = onClick).padding(horizontal = 12.dp, vertical = 7.dp),
     )
