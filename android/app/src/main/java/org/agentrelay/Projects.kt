@@ -45,12 +45,18 @@ internal fun NewProjectScreen(model: WorkspaceModel, created: (String) -> Unit, 
     var private by rememberSaveable { mutableStateOf(true) }
     var delivery by rememberSaveable { mutableStateOf("relay") }
     var repository by rememberSaveable { mutableStateOf("") }
+    var team by rememberSaveable { mutableStateOf("") }
+    var teams by remember { mutableStateOf<List<JSONObject>>(emptyList()) }
     var login by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf("") }
     val scope = rememberCoroutineScope()
     LaunchedEffect(Unit) {
         runCatching { model.projects("/github") }.getOrNull()?.let { login = it.str("login") }
+        try { teams = optionalProjectRead { model.projects("/teams") }?.optJSONArray("teams").objs() }
+        catch (e: CancellationException) { throw e }
+        catch (_: Exception) { }
+
     }
     val existing = mode != "new" && mode != "brainstorm"
     val roleModels = remember { mutableStateMapOf<String, String?>() }
@@ -75,7 +81,7 @@ internal fun NewProjectScreen(model: WorkspaceModel, created: (String) -> Unit, 
         }
         Panel(Modifier.fillMaxWidth()) {
         Choice("Code delivery", listOf("relay" to "Relay edits", "push" to "Agent push"), delivery) { delivery = it }
-        Text(if (delivery == "relay") "Default Codex Cloud environment. Selected source files go to Codex for editing."
+        Text(if (delivery == "relay") "The relay applies source edits returned by the assigned worker."
              else "Requires a repository environment with branch push access. Experimental.", style = MaterialTheme.typography.bodySmall)
         Choice("Policy", listOf("rapid" to "Rapid prototype", "balanced" to "Balanced", "production" to "Production-ready"), policy) { policy = it }
         Choice("Planning", listOf("immediate" to "Start immediately", "essential" to "Essential questions",
@@ -91,7 +97,13 @@ internal fun NewProjectScreen(model: WorkspaceModel, created: (String) -> Unit, 
             style = MaterialTheme.typography.bodySmall, color = palette.faint,
         )
         }
-        Panel(Modifier.fillMaxWidth()) {
+        if (teams.isNotEmpty()) {
+            val options = teams.associateBy { it.str("id") }
+            Choice("Development team", listOf("" to "Use global default") + options.map { (id, t) ->
+                id to (t.str("name") + if (t.str("status") == "experimental") " · Experimental" else "")
+            }, team) { team = it }
+        }
+        if (teams.isEmpty()) Panel(Modifier.fillMaxWidth()) {
             SectionLabel("Agent models")
             Roles.all.forEach { role ->
                 Row(Modifier.fillMaxWidth().clickable { picking = role }.padding(vertical = 3.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -123,7 +135,8 @@ internal fun NewProjectScreen(model: WorkspaceModel, created: (String) -> Unit, 
                                 .put("max_hours", (hours.toDoubleOrNull() ?: 8.0).coerceIn(0.5, 72.0))
                                 .put("private", private)
                             if (existing) body.put("repository", repository) else if (owner.isNotBlank()) body.put("github_owner", owner)
-                            if (roleModels.values.any { it != null }) {
+                            if (team.isNotBlank()) body.put("config", JSONObject().put("team", team))
+                            else if (teams.isEmpty() && roleModels.values.any { it != null }) {
                                 body.put("config", JSONObject().put("models", JSONObject().apply {
                                     Roles.all.forEach { put(it, roleModels[it] ?: JSONObject.NULL) }
                                 }))

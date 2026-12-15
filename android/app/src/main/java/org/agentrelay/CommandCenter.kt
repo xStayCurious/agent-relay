@@ -112,7 +112,7 @@ internal fun ProjectsScreen(model: WorkspaceModel, open: (String) -> Unit, creat
         val wide = LocalConfiguration.current.screenWidthDp >= 720
         list.chunked(if (wide) 2 else 1).forEach { row ->
             Row(horizontalArrangement = Arrangement.spacedBy(dens.gap)) {
-                row.forEach { ProjectCard(it, Modifier.weight(1f)) { open(it.str("id")) } }
+                row.forEach { ProjectCard(it, it.strOrNull("name") ?: it.str("title"), Modifier.weight(1f)) { open(it.str("id")) } }
                 if (row.size == 1 && wide) Spacer(Modifier.weight(1f))
             }
         }
@@ -120,7 +120,7 @@ internal fun ProjectsScreen(model: WorkspaceModel, open: (String) -> Unit, creat
 }
 
 @Composable
-private fun ProjectCard(s: JSONObject, modifier: Modifier, open: () -> Unit) {
+private fun ProjectCard(s: JSONObject, name: String, modifier: Modifier, open: () -> Unit) {
     val p = palette
     val status = s.str("status")
     val tone = projectTone(status)
@@ -131,7 +131,7 @@ private fun ProjectCard(s: JSONObject, modifier: Modifier, open: () -> Unit) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             StatusDot(toneColor(tone), pulsing = tone == Tone.Active)
             Spacer(Modifier.width(8.dp))
-            Text(s.str("title"), style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis,
+            Text(name, style = MaterialTheme.typography.titleSmall,
                 modifier = Modifier.weight(1f))
             s.optInt("pending_approvals").takeIf { it > 0 }?.let { Pill("$it decision${if (it > 1) "s" else ""}", p.warning) }
         }
@@ -170,9 +170,12 @@ internal fun QuotaStrip(limits: JSONObject?) {
         return
     }
     val snaps = listOfNotNull(limits.optJSONObject("primary")) + limits.optJSONArray("by_limit").objs()
+    val seen = mutableSetOf<List<Any?>>()
     snaps.forEach { s ->
-        s.optJSONArray("windows").objs().forEach { w ->
-            val used = w.optInt("used_percent")
+        s.optJSONArray("windows").objs().forEach window@{ w ->
+            val used = w.dbl("used_percent")?.toInt() ?: return@window
+            val duplicate = listOf(w.dbl("window_minutes"), w.dbl("resets_at"), used)
+            if (duplicate.take(2).any { it != null } && !seen.add(duplicate)) return@window
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(listOfNotNull(s.strOrNull("name") ?: "Codex", w.optInt("window_minutes").takeIf { it > 0 }?.let { windowLabel(it) })
                     .joinToString(" · "), style = MaterialTheme.typography.labelSmall, color = p.muted, modifier = Modifier.width(120.dp),
@@ -202,6 +205,8 @@ private fun windowLabel(minutes: Int) = when {
 @Composable
 internal fun ProjectScreen(model: WorkspaceModel, pid: String, back: () -> Unit) {
     var project by remember(pid) { mutableStateOf<JSONObject?>(null) }
+    var snapshot by remember(pid) { mutableStateOf<JSONObject?>(null) }
+    var providerData by remember(pid) { mutableStateOf<JSONObject?>(null) }
     var activity by remember(pid) { mutableStateOf<JSONObject?>(null) }
     var limits by remember(pid) { mutableStateOf<JSONObject?>(null) }
     var error by remember { mutableStateOf("") }
@@ -210,12 +215,15 @@ internal fun ProjectScreen(model: WorkspaceModel, pid: String, back: () -> Unit)
     var tab by rememberSaveable(pid) { mutableStateOf("overview") }
     var inspect by remember { mutableStateOf<Agent?>(null) }
     var feedbackOpen by remember { mutableStateOf(false) }
+    var feedbackBuild by remember { mutableStateOf<JSONObject?>(null) }
     val scope = rememberCoroutineScope()
     LaunchedEffect(pid, tick) {
         var round = 0
         while (true) {
             try {
                 project = model.projects("/$pid")
+                if (round % 2 == 0) snapshot = optionalProjectRead { model.projects("/$pid/agents") } ?: snapshot
+                if (round % 12 == 0) providerData = optionalProjectRead { model.projects("/providers") } ?: providerData
                 if (round % 2 == 0 || activity == null) activity = runCatching { model.projects("/$pid/activity?limit=150") }.getOrNull() ?: activity
                 if (round % 12 == 0) limits = runCatching { model.projects("/usage") }.getOrNull()?.optJSONObject("limits") ?: limits
                 error = ""
@@ -240,6 +248,7 @@ internal fun ProjectScreen(model: WorkspaceModel, pid: String, back: () -> Unit)
         }
     }
     val p = palette
+    var renaming by rememberSaveable(pid) { mutableStateOf(false) }
     Column(Modifier.fillMaxSize()) {
         val pr = project
         if (pr == null) {
@@ -250,7 +259,7 @@ internal fun ProjectScreen(model: WorkspaceModel, pid: String, back: () -> Unit)
             }
             return@Column
         }
-        Header(pr, back, note, error, send = ::send, feedback = { feedbackOpen = true }, configure = { tab = "settings" })
+        Header(pr, pr.strOrNull("name") ?: pr.str("title"), back, note, error, rename = if (snapshot != null || pr.has("name")) ({ renaming = true }) else null, send = ::send, feedback = { feedbackBuild = null; feedbackOpen = true }, configure = { tab = "settings" })
         val pending = pr.optJSONArray("approvals").objs().count { it.str("status") == "pending" } +
             (if (pr.str("status") in setOf("answering", "uncertain")) 1 else 0)
         TabStrip(
@@ -260,21 +269,33 @@ internal fun ProjectScreen(model: WorkspaceModel, pid: String, back: () -> Unit)
         )
         Box(Modifier.weight(1f).fillMaxWidth()) {
             when (tab) {
-                "overview" -> OverviewTab(model, pr, activity, ::send, openTab = { tab = it }, inspect = { inspect = it })
-                "agents" -> AgentsTab(pr, activity) { inspect = it }
-                "tasks" -> TasksTab(pr, activity)
+                "overview" -> OverviewTab(model, pr, activity, snapshot, ::send, openTab = { tab = it }, inspect = { inspect = it })
+                "agents" -> AgentsTab(pr, snapshot) { inspect = it }
+                "tasks" -> TasksTab(pr, activity, snapshot)
                 "activity" -> ActivityTab(pr, activity)
-                "resources" -> ResourcesTab(pr, activity, limits) {
-                    scope.launch { limits = runCatching { model.projects("/usage?refresh=true") }.getOrNull()?.optJSONObject("limits") ?: limits }
+                "resources" -> ResourcesTab(pr, activity, limits, providerData) {
+                    scope.launch { providerData = optionalProjectRead { model.projects("/providers") } ?: providerData; limits = runCatching { model.projects("/usage?refresh=true") }.getOrNull()?.optJSONObject("limits") ?: limits }
                 }
-                "builds" -> BuildsTab(pr) { feedbackOpen = true }
+                "builds" -> BuildsTab(pr) { feedbackBuild = it; feedbackOpen = true }
                 "settings" -> ProjectSettingsTab(model, pr, ::send)
             }
         }
     }
-    inspect?.let { a ->
+    if (renaming) {
+        var name by rememberSaveable(pid) { mutableStateOf(project?.strOrNull("name") ?: project?.str("title").orEmpty()) }
+        AlertDialog(
+            onDismissRequest = { renaming = false },
+            title = { Text("Project display name") },
+            text = { OutlinedTextField(name, { name = it.take(60) }, singleLine = true,
+                label = { Text("Short name") }) },
+            confirmButton = { TextButton(enabled = name.isNotBlank(), onClick = { send("/rename", JSONObject().put("name", name.trim()), "Name update queued."); renaming = false }) { Text("Save") } },
+            dismissButton = { TextButton(onClick = { renaming = false }) { Text("Cancel") } },
+        )
+    }
+    inspect?.let { selected ->
+        val a = project?.let { agentsOf(it, snapshot) }?.firstOrNull { it.id == selected.id } ?: selected
         ModalBottomSheet(onDismissRequest = { inspect = null }, containerColor = p.surface) {
-            AgentDetail(project ?: return@ModalBottomSheet, activity, a) { inspect = it }
+            AgentDetail(project ?: return@ModalBottomSheet, activity, snapshot, a) { inspect = it }
         }
     }
     if (feedbackOpen) {
@@ -282,7 +303,7 @@ internal fun ProjectScreen(model: WorkspaceModel, pid: String, back: () -> Unit)
         AlertDialog(
             onDismissRequest = { feedbackOpen = false },
             containerColor = p.surface,
-            title = { Text("Feedback for the team") },
+            title = { Text(feedbackBuild?.let { "Feedback on ${it.str("title")}" } ?: "Feedback for the team") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text("Added as the next task, ahead of the backlog.", style = MaterialTheme.typography.bodySmall, color = p.muted)
@@ -291,7 +312,11 @@ internal fun ProjectScreen(model: WorkspaceModel, pid: String, back: () -> Unit)
             },
             confirmButton = {
                 TextButton(enabled = text.isNotBlank(), onClick = {
-                    send("/feedback", JSONObject().put("text", text.trim()), "Feedback queued as the next task.")
+                    val context = feedbackBuild?.let { b ->
+                        "Build run #${b.str("run")} from task ${b.str("task")}, commit ${b.str("sha").take(12)}. "
+                    }.orEmpty()
+                    // The current feedback contract preserves this context in the task objective.
+                    send("/feedback", JSONObject().put("text", (context + text.trim()).take(2000)), "Feedback queued as the next task.")
                     feedbackOpen = false
                 }) { Text("Send") }
             },
@@ -301,7 +326,7 @@ internal fun ProjectScreen(model: WorkspaceModel, pid: String, back: () -> Unit)
 }
 
 @Composable
-private fun Header(pr: JSONObject, back: () -> Unit, note: String, error: String,
+private fun Header(pr: JSONObject, name: String, back: () -> Unit, note: String, error: String, rename: (() -> Unit)?,
                    send: (String, JSONObject, String) -> Unit, feedback: () -> Unit, configure: () -> Unit) {
     val p = palette
     val context = LocalContext.current
@@ -313,12 +338,12 @@ private fun Header(pr: JSONObject, back: () -> Unit, note: String, error: String
             Text("‹", style = MaterialTheme.typography.titleLarge, color = p.muted,
                 modifier = Modifier.clip(RoundedCornerShape(6.dp)).clickable(onClick = back).padding(horizontal = 6.dp))
             Column(Modifier.weight(1f)) {
-                Text(pr.str("title"), style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(name, style = MaterialTheme.typography.titleLarge, modifier = if (rename == null) Modifier else Modifier.clickable(onClickLabel = "Edit project display name", onClick = rename))
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     StatusDot(toneColor(tone), pulsing = tone == Tone.Active && pr.optJSONObject("active") != null)
                     Text(PROJECT_STATUS[status] ?: status, style = MaterialTheme.typography.labelMedium, color = toneColor(tone))
                     pr.strOrNull("repository")?.let { repo ->
-                        Text("· $repo", style = MaterialTheme.typography.labelSmall.copy(fontFamily = Mono), color = p.faint,
+                        Text("GitHub ↗", style = MaterialTheme.typography.labelSmall.copy(fontFamily = Mono), color = p.faint,
                             maxLines = 1, overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.clickable { openWebLink(context, "https://github.com/$repo") })
                     }
@@ -349,13 +374,13 @@ private fun Header(pr: JSONObject, back: () -> Unit, note: String, error: String
 // ---- Overview ----------------------------------------------------------------------------------------
 
 @Composable
-private fun OverviewTab(model: WorkspaceModel, pr: JSONObject, activity: JSONObject?, send: (String, JSONObject, String) -> Unit,
+private fun OverviewTab(model: WorkspaceModel, pr: JSONObject, activity: JSONObject?, snapshot: JSONObject?, send: (String, JSONObject, String) -> Unit,
                         openTab: (String) -> Unit, inspect: (Agent) -> Unit) {
     val p = palette
     val context = LocalContext.current
     val tasks = pr.optJSONArray("tasks").objs()
     val done = tasks.count { it.str("status") == "done" }
-    val agents = agentsOf(pr).filter { it.current || it.tone == Tone.Active }
+    val agents = agentsOf(pr, snapshot).filter { it.current || it.tone == Tone.Active }
     val usage = usageOf(pr.optJSONObject("usage"))
     val wide = LocalConfiguration.current.screenWidthDp >= 720
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(dens.pad + 2.dp), verticalArrangement = Arrangement.spacedBy(dens.gap)) {
@@ -370,12 +395,12 @@ private fun OverviewTab(model: WorkspaceModel, pr: JSONObject, activity: JSONObj
                     val active = pr.optJSONObject("active")
                     val current = tasks.firstOrNull { it.str("status") in setOf("working", "fixing", "ci", "merging", "review") }
                     val objective = when {
-                        current != null -> current.str("title")
+                        current != null -> taskTitle(current)
                         active?.str("role") == "manager" -> "Manager: " + (PROJECT_STATUS[pr.str("status")] ?: "planning")
-                        else -> tasks.firstOrNull { it.str("id") == nextTask(pr) }?.let { "Next: " + it.str("title") }
+                        else -> tasks.firstOrNull { it.str("id") == nextTask(pr) }?.let { "Next: " + taskTitle(it) }
                             ?: (PROJECT_STATUS[pr.str("status")] ?: pr.str("status"))
                     }
-                    Text(objective, style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Text(objective, style = MaterialTheme.typography.titleSmall)
                     current?.let { t ->
                         val col = BOARD.first { it.key == boardColumn(pr, t, null) }
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -409,15 +434,15 @@ private fun OverviewTab(model: WorkspaceModel, pr: JSONObject, activity: JSONObj
             Panel(m) {
                 SectionLabel("Resources") { Text("Details ›", style = MaterialTheme.typography.labelSmall, color = p.accent, modifier = Modifier.clickable { openTab("resources") }) }
                 Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                    Stat("${usage.turns}", "agent turns")
-                    Stat(duration(usage.seconds), "agent time")
+                    Stat(if (pr.has("usage")) "${usage.turns}" else "—", "agent turns")
+                    Stat(if (pr.has("usage")) duration(usage.seconds) else "—", "agent time")
                     Stat(if (usage.anyReported) compactNumber(usage.tokens) else "—", "tokens")
                 }
                 val turns = activity?.optJSONArray("turns").objs().reversed().takeLast(30)
-                if (turns.isNotEmpty()) Bars(turns.map { (turnTokens(it) ?: 0L).toFloat() }, p.accent)
+                if (turns.isNotEmpty()) Bars(turns.mapNotNull { turnTokens(it)?.toFloat() }, p.accent)
                 Text(
                     if (usage.anyReported) "Provider-reported on ${usage.reported} of ${usage.turns} turns."
-                    else "Codex has not reported token usage for these turns.",
+                    else "Token usage unavailable for these turns.",
                     style = MaterialTheme.typography.labelSmall, color = p.faint,
                 )
             }
@@ -441,13 +466,22 @@ private fun OverviewTab(model: WorkspaceModel, pr: JSONObject, activity: JSONObj
                 }
             }
         }
+        pr.optJSONArray("events").objs()
+            .filter { it.str("kind") in setOf("build", "merge", "decision", "approval", "failover", "blocked", "error", "review") }
+            .take(3).takeIf { it.isNotEmpty() }?.let { recent ->
+                Panel(Modifier.fillMaxWidth()) {
+                    SectionLabel("Recent activity") { QuietButton("Timeline") { openTab("activity") } }
+                    recent.forEach { e ->
+                        Text(e.str("text"), style = MaterialTheme.typography.bodySmall, color = p.muted)
+                    }
+                }
+            }
         // Latest build
         pr.optJSONArray("builds").objs().firstOrNull()?.let { b ->
             Panel(Modifier.fillMaxWidth(), accent = p.success) {
                 SectionLabel("Latest verified build")
                 Text(b.str("title"), style = MaterialTheme.typography.titleSmall)
-                Text("${b.str("sha").take(10)} · PR #${b.optInt("pr")} · ${ago((b.optDouble("at", 0.0) * 1000).toLong())}",
-                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = Mono), color = p.faint)
+                BuildSource(pr, b)
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     b.optJSONArray("artifacts").objs().forEach { a -> QuietButton("↓ ${a.str("name")}", tint = p.success) { openWebLink(context, a.str("url")) } }
                 }
@@ -550,58 +584,38 @@ private fun AgentLine(a: Agent, pr: JSONObject, onClick: () -> Unit) {
 
 // ---- Agents ------------------------------------------------------------------------------------------
 
-private data class TreeRow(val depth: Int, val last: List<Boolean>, val agent: Agent?, val taskId: String?, val label: String)
+private data class TreeRow(val depth: Int, val last: List<Boolean>, val agent: Agent)
 
 @Composable
-private fun AgentsTab(pr: JSONObject, activity: JSONObject?, inspect: (Agent) -> Unit) {
+private fun AgentsTab(pr: JSONObject, snapshot: JSONObject?, inspect: (Agent) -> Unit) {
     val p = palette
-    val agents = agentsOf(pr)
+    val agents = agentsOf(pr, snapshot)
     var showPast by rememberSaveable { mutableStateOf(false) }
-    val tasks = pr.optJSONArray("tasks").objs()
-    // Hierarchy: project → manager thread(s) → tasks → task agents. Built only from known threads.
-    val managers = agents.filter { it.role == "manager" }.sortedByDescending { if (it.current) 1 else 0 }
-    val shownManagers = if (showPast) managers else managers.filter { it.current || it.tone == Tone.Active }.ifEmpty { managers.take(1) }
-    val byTask = agents.filter { it.role != "manager" }.groupBy { it.task }
+    var network by rememberSaveable { mutableStateOf(true) }
+    val visible = agents.filter { showPast || it.current || it.tone == Tone.Active }
+    val branches = visible.groupBy { it.parent?.takeIf { parent -> visible.any { it.id == parent } } }
+    val visited = mutableSetOf<String>()
     val rows = ArrayList<TreeRow>()
-    rows += TreeRow(0, emptyList(), null, null, pr.str("title"))
-    val taskIds = tasks.map { it.str("id") }.filter { byTask[it] != null }
-    val rootChildren = shownManagers.size.coerceAtLeast(1)
-    shownManagers.forEachIndexed { i, m ->
-        val lastManager = i == rootChildren - 1
-        rows += TreeRow(1, listOf(lastManager), m, null, "")
-        if (m.current || shownManagers.size == 1) {
-            taskIds.forEachIndexed { j, tid ->
-                val lastTask = j == taskIds.size - 1
-                val title = tasks.first { it.str("id") == tid }.str("title")
-                rows += TreeRow(2, listOf(lastManager, lastTask), null, tid, title)
-                val list = byTask[tid].orEmpty().filter { showPast || it.current || it.tone == Tone.Active }.ifEmpty { byTask[tid].orEmpty().takeLast(1) }
-                list.forEachIndexed { k, a -> rows += TreeRow(3, listOf(lastManager, lastTask, k == list.size - 1), a, tid, "") }
-            }
+    fun add(a: Agent, ancestors: List<Boolean>) {
+        if (!visited.add(a.id)) return
+        rows += TreeRow(ancestors.size, ancestors, a)
+        branches[a.id].orEmpty().forEachIndexed { index, child ->
+            add(child, ancestors + (index == branches[a.id].orEmpty().lastIndex))
         }
     }
-    if (shownManagers.isEmpty()) {
-        byTask.values.flatten().forEach { a -> rows += TreeRow(1, listOf(false), a, a.task, "") }
-    }
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(dens.pad + 2.dp), verticalArrangement = Arrangement.spacedBy(dens.gap)) {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            Roles.all.forEach { r ->
-                Row(verticalAlignment = Alignment.CenterVertically) { RoleMark(r, 16.dp); Text(" " + Roles.label(r), style = MaterialTheme.typography.labelSmall, color = p.muted) }
-            }
+    branches[null].orEmpty().forEach { add(it, emptyList()) }
+    visible.forEach { add(it, emptyList()) }
+    Column(Modifier.fillMaxSize().padding(horizontal = dens.pad, vertical = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            FilterPill("Network", network) { network = true }
+            FilterPill("Tree", !network) { network = false }
+            FilterPill(if (showPast) "All sessions" else "Current sessions", showPast) { showPast = !showPast }
         }
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            FilterPill("Current", !showPast) { showPast = false }
-            FilterPill("All threads (${agents.size})", showPast) { showPast = true }
-        }
-        Panel(Modifier.fillMaxWidth().animateContentSize(), padding = 6.dp) {
-            if (agents.isEmpty()) Text("No agents yet. The manager starts when the project runs.", style = MaterialTheme.typography.bodySmall, color = p.muted,
-                modifier = Modifier.padding(6.dp))
-            rows.forEach { row -> TreeLine(row, pr) { row.agent?.let(inspect) } }
-        }
-        Panel(Modifier.fillMaxWidth(), raised = true) {
-            Text("What is shown", style = MaterialTheme.typography.labelLarge)
-            Text("Each node is a Codex Cloud thread that AgentRelay started and recorded. Codex may run its own internal steps or " +
-                "subagents inside a thread; the provider does not expose them, so they are not shown. Nodes marked “not recorded” come " +
-                "from data saved before agent tracking existed.", style = MaterialTheme.typography.bodySmall, color = p.muted)
+        if (network) AgentNetwork(pr, visible, snapshot, inspect, Modifier.weight(1f))
+        else Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
+            if (rows.isEmpty()) Text("No agent sessions recorded yet.", color = p.muted)
+            rows.forEach { row -> TreeLine(row, pr) { inspect(row.agent) } }
         }
     }
 }
@@ -612,7 +626,7 @@ private fun TreeLine(row: TreeRow, pr: JSONObject, onClick: () -> Unit) {
     val indent = 18.dp
     val line = p.borderStrong
     Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min).clip(RoundedCornerShape(6.dp))
-        .then(if (row.agent != null) Modifier.clickable(onClick = onClick) else Modifier), verticalAlignment = Alignment.CenterVertically) {
+        .clickable(onClick = onClick), verticalAlignment = Alignment.CenterVertically) {
         // Connector gutter: vertical rails for open ancestors, elbow for this node.
         if (row.depth > 0) {
             Canvas(Modifier.width(indent * row.depth).fillMaxHeight()) {
@@ -631,30 +645,20 @@ private fun TreeLine(row: TreeRow, pr: JSONObject, onClick: () -> Unit) {
             }
         }
         Box(Modifier.weight(1f).padding(vertical = 3.dp, horizontal = 4.dp)) {
-            when {
-                row.agent != null -> AgentNode(row.agent, pr)
-                row.taskId != null -> TaskNode(row.taskId, row.label, pr)
-                else -> Row(verticalAlignment = Alignment.CenterVertically) {
-                    Box(Modifier.size(22.dp).clip(RoundedCornerShape(6.dp)).background(p.accent.copy(alpha = 0.18f)), contentAlignment = Alignment.Center) {
-                        Text("◎", color = p.accent, style = MaterialTheme.typography.labelSmall)
-                    }
-                    Spacer(Modifier.width(8.dp))
-                    Text(row.label, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-            }
+            AgentNode(row.agent, pr)
         }
     }
 }
 
 @Composable
-private fun TaskNode(id: String, title: String, pr: JSONObject) {
+private fun TaskNode(id: String, pr: JSONObject) {
     val p = palette
     val task = pr.optJSONArray("tasks").objs().firstOrNull { it.str("id") == id } ?: return
     val col = boardColumn(pr, task, nextTask(pr))
     Row(verticalAlignment = Alignment.CenterVertically) {
         Text(id, style = MaterialTheme.typography.labelSmall.copy(fontFamily = Mono), color = p.faint)
         Spacer(Modifier.width(6.dp))
-        Text(title, style = MaterialTheme.typography.labelLarge, color = p.muted, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+        Text(taskTitle(task), style = MaterialTheme.typography.labelLarge, color = p.muted, modifier = Modifier.weight(1f))
         Pill(BOARD.first { it.key == col }.label, columnColor(col))
     }
 }
@@ -672,7 +676,7 @@ private fun AgentNode(a: Agent, pr: JSONObject) {
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(Roles.label(a.role), style = MaterialTheme.typography.labelLarge, color = c)
-                Text("  " + Providers.label("codex"), style = MaterialTheme.typography.labelSmall, color = Providers.color("codex"))
+                Text("  " + Providers.label(a.provider), style = MaterialTheme.typography.labelSmall, color = Providers.color(a.provider))
                 if (!a.current && a.tone != Tone.Active) Text("  previous", style = MaterialTheme.typography.labelSmall, color = p.faint)
             }
             Text(modelLabel(a.model, a.source) + (a.confirmed?.let { "  →  $it (confirmed)" } ?: ""),
@@ -693,12 +697,12 @@ private fun AgentNode(a: Agent, pr: JSONObject) {
 }
 
 @Composable
-private fun AgentDetail(pr: JSONObject, activity: JSONObject?, a: Agent, open: (Agent) -> Unit) {
+private fun AgentDetail(pr: JSONObject, activity: JSONObject?, snapshot: JSONObject?, a: Agent, open: (Agent) -> Unit) {
     val p = palette
-    val all = agentsOf(pr)
-    val turns = activity?.optJSONArray("turns").objs().filter { it.strOrNull("thread") == a.id || (a.starting && it.str("role") == a.role && it.strOrNull("task") == a.task) }
+    val all = agentsOf(pr, snapshot)
+    val turns = activity?.optJSONArray("turns").objs().filter { (a.session != null && it.strOrNull("thread") == a.session) || it.strOrNull("agent") == a.id || (a.starting && it.str("role") == a.role && it.strOrNull("task") == a.task) }
     val children = all.filter { it.parent == a.id && it.id != a.id }
-    val tasks = (turns.mapNotNull { it.strOrNull("task") } + listOfNotNull(a.task)).distinct()
+    val tasks = (turns.mapNotNull { it.strOrNull("task") } + a.history + listOfNotNull(a.task)).distinct()
     Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).padding(bottom = 24.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -706,36 +710,48 @@ private fun AgentDetail(pr: JSONObject, activity: JSONObject?, a: Agent, open: (
             Spacer(Modifier.width(10.dp))
             Column(Modifier.weight(1f)) {
                 Text(Roles.label(a.role) + " agent", style = MaterialTheme.typography.titleMedium)
-                Text(Providers.label("codex"), style = MaterialTheme.typography.labelMedium, color = Providers.color("codex"))
+                Text(Providers.label(a.provider), style = MaterialTheme.typography.labelMedium, color = Providers.color(a.provider))
             }
             Pill(toneLabel(a.tone), toneColor(a.tone))
         }
         Panel(Modifier.fillMaxWidth()) {
             KeyValue("Requested model", modelLabel(a.model, a.source), mono = true)
             KeyValue("Model source", a.source)
-            KeyValue("Confirmed model", a.confirmed ?: "Not reported by Codex", valueColor = if (a.confirmed == null) p.faint else p.success, mono = a.confirmed != null)
-            KeyValue("Reasoning effort", a.effort?.let { "$it requested · not applied (Codex Cloud CLI has no effort setting)" } ?: "Provider default")
-            KeyValue("Thread", if (a.starting) "starting…" else a.id, mono = true)
+            KeyValue("Confirmed model", a.confirmed ?: "Not reported", valueColor = if (a.confirmed == null) p.faint else p.success, mono = a.confirmed != null)
+            KeyValue("Reasoning effort", a.effort?.let {
+                when (a.effortApplied) {
+                    true -> "$it · applied"
+                    false -> "$it · not applied"
+                    null -> "$it requested · application unconfirmed"
+                }
+            } ?: "Provider default")
+            KeyValue("Session", a.session ?: "Unavailable", mono = true)
+            a.execution?.let { KeyValue("Execution", if (it == "local_cli") "CLI on relay host" else "Provider hosted") }
             a.created?.let { KeyValue("Started", ago((it * 1000).toLong())) }
-            a.turns?.let { KeyValue("Turns", "$it · ${duration(a.seconds ?: 0.0)}") }
+            a.turns?.let { KeyValue("Turns", it.toString()) }
+            a.seconds?.let { KeyValue("Execution time", duration(it)) }
             KeyValue("Tokens", a.tokens?.let { "${compactNumber(it)} (provider-reported thread total)" } ?: "Not reported")
         }
         SectionLabel("Instructions")
-        Text(when (a.role) {
-            "manager" -> "Plans the project, asks clarifying questions, maintains the backlog and reviews progress after merges, as JSON decisions."
-            "worker" -> "Implements one task from pinned source files and returns new files or exact edits; never pushes, merges or deploys."
-            "troubleshooter" -> "Receives CI diagnostics or review notes and corrects the same task branch."
-            "reviewer" -> "Reviews the verified diff against the acceptance criteria before the merge policy applies."
-            else -> ""
-        }, style = MaterialTheme.typography.bodySmall, color = p.muted)
+        Text(a.instructions ?: "No agent-specific instructions recorded.", style = MaterialTheme.typography.bodySmall, color = p.muted)
+        all.firstOrNull { it.id == a.parent && it.id != a.id }?.let { parent ->
+            SectionLabel("Parent agent")
+            AgentLine(parent, pr) { open(parent) }
+        }
         if (tasks.isNotEmpty()) {
             SectionLabel("Task history")
-            tasks.forEach { id -> pr.optJSONArray("tasks").objs().firstOrNull { it.str("id") == id }?.let { TaskNode(id, it.str("title"), pr) } }
+            tasks.forEach { id -> TaskNode(id, pr) }
         }
         SectionLabel("Conversation turns")
         if (turns.isEmpty()) Text("No recorded turns for this thread.", style = MaterialTheme.typography.bodySmall, color = p.faint)
         turns.forEach { TurnRow(it) }
-        Text("Prompts and replies stay with Codex; AgentRelay records sizes, timing, models and usage.", style = MaterialTheme.typography.labelSmall, color = p.faint)
+        Text("Recorded turn metadata includes timing, models and provider usage when available.", style = MaterialTheme.typography.labelSmall, color = p.faint)
+        a.replacedBy?.let { replacement ->
+            all.firstOrNull { it.id == replacement }?.let { next ->
+                SectionLabel("Replacement")
+                AgentLine(next, pr) { open(next) }
+            }
+        }
         if (children.isNotEmpty()) {
             SectionLabel("Child agents")
             children.forEach { c -> AgentLine(c, pr) { open(c) } }
@@ -780,36 +796,77 @@ private fun TurnRow(t: JSONObject) {
 // ---- Tasks -------------------------------------------------------------------------------------------
 
 @Composable
-private fun TasksTab(pr: JSONObject, activity: JSONObject?) {
+private fun TasksTab(pr: JSONObject, activity: JSONObject?, snapshot: JSONObject?) {
     val p = palette
     val tasks = pr.optJSONArray("tasks").objs()
     val next = nextTask(pr)
-    val grouped = tasks.groupBy { boardColumn(pr, it, next) }
-    var hideEmpty by rememberSaveable { mutableStateOf(true) }
+    val agents = agentsOf(pr, snapshot)
+    val active = pr.optJSONObject("active")
+    fun assignment(t: JSONObject): Agent? {
+        val taskId = t.str("id")
+        val assignedId = snapshot?.optJSONArray("assignments").objs().filter { it.str("task") == taskId }
+            .maxByOrNull { it.optDouble("at", 0.0) }?.strOrNull("agent")
+        agents.firstOrNull { it.id == assignedId }?.let { return it }
+        val agentId = if (active != null && active.strOrNull("task") == taskId) active.strOrNull("thread")
+            else t.optJSONObject("agent")?.strOrNull("thread") ?: t.strOrNull("session")
+        return agents.firstOrNull { (agentId != null && (it.id == agentId || it.session == agentId)) || (agentId == null && it.starting && it.task == taskId) }
+    }
     val wide = LocalConfiguration.current.screenWidthDp >= 720
-    val columnWidth: Dp = if (wide) 300.dp else (LocalConfiguration.current.screenWidthDp * 0.82f).dp
+    val columnWidth: Dp = if (wide) 280.dp else (LocalConfiguration.current.screenWidthDp * 0.72f).dp
+    var board by rememberSaveable { mutableStateOf(wide) }
+    var filters by rememberSaveable { mutableStateOf(false) }
+    var stage by rememberSaveable { mutableStateOf("all") }
+    var provider by rememberSaveable { mutableStateOf("all") }
+    var agentId by rememberSaveable { mutableStateOf("all") }
+    val matched = tasks.filter { task ->
+        val assigned = assignment(task)
+        (stage == "all" || boardColumn(pr, task, next) == stage) &&
+            (provider == "all" || provider == assigned?.provider) && (agentId == "all" || agentId == assigned?.id)
+    }
+    val grouped = matched.groupBy { boardColumn(pr, it, next) }
     if (tasks.isEmpty()) {
         Text("No backlog yet. The manager creates tasks after planning.", color = p.muted, modifier = Modifier.padding(16.dp),
             style = MaterialTheme.typography.bodySmall)
         return
     }
     Column(Modifier.fillMaxSize()) {
-        Row(Modifier.padding(horizontal = dens.pad + 2.dp, vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            FilterPill("Active columns", hideEmpty) { hideEmpty = true }
-            FilterPill("All columns", !hideEmpty) { hideEmpty = false }
+        Row(Modifier.padding(horizontal = dens.pad, vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            FilterPill("List", !board) { board = false }
+            FilterPill("Board", board) { board = true }
+            val count = listOf(stage, provider, agentId).count { it != "all" }
+            FilterPill(if (count > 0) "Filters ($count)" else "Filters", filters) { filters = !filters }
         }
-        Row(Modifier.fillMaxSize().horizontalScroll(rememberScrollState()).padding(horizontal = dens.pad), horizontalArrangement = Arrangement.spacedBy(dens.gap)) {
-            BOARD.filter { !hideEmpty || grouped[it.key] != null }.forEach { col ->
+        if (filters) Column(Modifier.padding(horizontal = dens.pad, vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            FilterRow(listOf("all") + BOARD.map { it.key }, stage,
+                { k -> BOARD.firstOrNull { it.key == k }?.label ?: "All stages" }, { p.accent }) { stage = it }
+            FilterRow(listOf("all") + agents.map { it.provider }.distinct(), provider,
+                { if (it == "all") "All providers" else Providers.label(it) }, { p.accent }) { provider = it }
+            val assigned = tasks.mapNotNull(::assignment).distinctBy { it.id }
+            FilterRow(listOf("all") + assigned.map { it.id }, agentId, { id ->
+                assigned.firstOrNull { it.id == id }?.let { "${Roles.label(it.role)} · ${it.task ?: it.id.take(6)}" } ?: "All agents"
+            }, { p.accent }) { agentId = it }
+        }
+        if (matched.isEmpty()) {
+            Text("No tasks match these filters.", color = p.muted, modifier = Modifier.padding(dens.pad))
+        } else {
+            val groups = BOARD.filter { it.key in grouped }
+            val render: @Composable (BoardColumn) -> Unit = { col ->
                 val items = grouped[col.key].orEmpty()
-                Column(Modifier.width(columnWidth).fillMaxHeight().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(dens.row)) {
-                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(vertical = 4.dp)) {
-                        StatusDot(columnColor(col.key), size = 7.dp)
-                        Text("  " + col.label, style = MaterialTheme.typography.labelLarge, color = p.text)
-                        Text("  ${items.size}", style = MaterialTheme.typography.labelMedium, color = p.faint)
+                SectionLabel("${col.label} · ${items.size}")
+                items.forEach { task -> key(task.str("id")) { TaskCard(pr, task, col.key, activity, assignment(task)) } }
+            }
+            if (board) {
+                Row(Modifier.fillMaxSize().horizontalScroll(rememberScrollState()).padding(horizontal = dens.pad),
+                    horizontalArrangement = Arrangement.spacedBy(dens.gap)) {
+                    groups.forEach { col ->
+                        Column(Modifier.width(columnWidth).fillMaxHeight().verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(dens.row)) { render(col) }
                     }
-                    if (items.isEmpty()) Text("—", color = p.faint, modifier = Modifier.padding(8.dp))
-                    items.forEach { TaskCard(pr, it, col.key, activity) }
-                    Spacer(Modifier.height(16.dp))
+                }
+            } else {
+                Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = dens.pad),
+                    verticalArrangement = Arrangement.spacedBy(dens.row)) {
+                    groups.forEach { render(it) }
                 }
             }
         }
@@ -817,7 +874,7 @@ private fun TasksTab(pr: JSONObject, activity: JSONObject?) {
 }
 
 @Composable
-private fun TaskCard(pr: JSONObject, t: JSONObject, column: String, activity: JSONObject?) {
+private fun TaskCard(pr: JSONObject, t: JSONObject, column: String, activity: JSONObject?, assigned: Agent?) {
     val p = palette
     val context = LocalContext.current
     val repo = pr.strOrNull("repository")
@@ -826,13 +883,15 @@ private fun TaskCard(pr: JSONObject, t: JSONObject, column: String, activity: JS
     val tasks = pr.optJSONArray("tasks").objs().associateBy { it.str("id") }
     Panel(Modifier.fillMaxWidth().animateContentSize(), onClick = { open = !open }, accent = columnColor(column)) {
         Row(verticalAlignment = Alignment.Top) {
-            Text(t.str("title"), style = MaterialTheme.typography.labelLarge, modifier = Modifier.weight(1f), maxLines = if (open) 4 else 2, overflow = TextOverflow.Ellipsis)
-            Text(t.str("id"), style = MaterialTheme.typography.labelSmall.copy(fontFamily = Mono), color = p.faint)
+            Text(taskTitle(t), style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
         }
         Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
             if (t.str("phase").isNotBlank()) {
                 StatusDot(roleColor(t.str("phase")), pulsing = true, size = 6.dp)
                 Pill(Roles.label(t.str("phase")) + " working", roleColor(t.str("phase")))
+            }
+            if (assigned != null) {
+                Pill("${Providers.label(assigned.provider)} · ${Roles.label(assigned.role)}", roleColor(assigned.role))
             } else if (agent != null) {
                 Pill(Roles.label(agent.str("role")) + " · " + (agent.strOrNull("requested_model") ?: "default"), roleColor(agent.str("role")))
             }
@@ -900,21 +959,26 @@ private fun ActivityTab(pr: JSONObject, activity: JSONObject?) {
     var task by rememberSaveable { mutableStateOf("all") }
     var kind by rememberSaveable { mutableStateOf("all") }
     var view by rememberSaveable { mutableStateOf("timeline") }
+    var filters by rememberSaveable { mutableStateOf(false) }
     Column(Modifier.fillMaxSize()) {
         Column(Modifier.padding(horizontal = dens.pad + 2.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 FilterPill("Timeline", view == "timeline") { view = "timeline" }
                 FilterPill("Agent turns", view == "turns") { view = "turns" }
+                val count = (if (view == "timeline") listOf(role, severity, task, kind) else listOf(role, task)).count { it != "all" }
+                FilterPill(if (count > 0) "Filters ($count)" else "Filters", filters) { filters = !filters }
             }
-            FilterRow(listOf("all") + Roles.all + "owner", role, { if (it == "all") "Everyone" else Roles.label(it) }, { if (it == "all") p.accent else roleColor(it) }) { role = it }
-            if (view == "timeline") {
-                FilterRow(listOf("all", "error", "warning", "success", "info"), severity, { if (it == "all") "Any severity" else it.replaceFirstChar { c -> c.uppercase() } },
-                    { if (it == "all") p.accent else severityColor(it) }) { severity = it }
-                val kinds = events.map { it.str("kind") }.distinct()
-                FilterRow(listOf("all") + kinds, kind, { if (it == "all") "Any type" else kindLabel(it) }, { p.accent }) { kind = it }
+            if (filters) {
+                FilterRow(listOf("all") + Roles.all + "owner", role, { if (it == "all") "Everyone" else Roles.label(it) }, { if (it == "all") p.accent else roleColor(it) }) { role = it }
+                if (view == "timeline") {
+                    FilterRow(listOf("all", "error", "warning", "success", "info"), severity, { if (it == "all") "Any severity" else it.replaceFirstChar { c -> c.uppercase() } },
+                        { if (it == "all") p.accent else severityColor(it) }) { severity = it }
+                    val kinds = events.map { it.str("kind") }.distinct()
+                    FilterRow(listOf("all") + kinds, kind, { if (it == "all") "Any type" else kindLabel(it) }, { p.accent }) { kind = it }
+                }
+                val taskIds = pr.optJSONArray("tasks").objs().map { it.str("id") }
+                if (taskIds.isNotEmpty()) FilterRow(listOf("all") + taskIds, task, { if (it == "all") "All tasks" else it }, { p.accent }) { task = it }
             }
-            val taskIds = pr.optJSONArray("tasks").objs().map { it.str("id") }
-            if (taskIds.isNotEmpty()) FilterRow(listOf("all") + taskIds, task, { if (it == "all") "All tasks" else it }, { p.accent }) { task = it }
         }
         HorizontalDivider(color = p.border)
         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = dens.pad + 2.dp, vertical = 8.dp)) {
@@ -930,14 +994,21 @@ private fun ActivityTab(pr: JSONObject, activity: JSONObject?) {
                         (task == "all" || it.strOrNull("task") == task) && (kind == "all" || it.str("kind") == kind)
                 }
                 if (shown.isEmpty()) Text("Nothing matches these filters.", color = p.faint, style = MaterialTheme.typography.bodySmall)
-                shown.forEachIndexed { i, e -> TimelineItem(e, last = i == shown.size - 1) }
+                val byDay = shown.groupBy { event ->
+                    java.text.DateFormat.getDateInstance(java.text.DateFormat.MEDIUM)
+                        .format(java.util.Date((event.optDouble("at", 0.0) * 1000).toLong()))
+                }
+                byDay.forEach { (day, items) ->
+                    SectionLabel(day, Modifier.padding(vertical = 6.dp))
+                    items.forEachIndexed { i, e -> key(e.str("at"), e.str("kind"), e.str("text"), i) { TimelineItem(e, i == items.lastIndex) } }
+                }
             }
         }
     }
 }
 
 @Composable
-private fun FilterRow(options: List<String>, selected: String, label: (String) -> String, color: @Composable (String) -> Color, pick: (String) -> Unit) {
+internal fun FilterRow(options: List<String>, selected: String, label: (String) -> String, color: @Composable (String) -> Color, pick: (String) -> Unit) {
     Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
         options.forEach { o -> FilterPill(label(o), o == selected, color(o)) { pick(o) } }
     }
@@ -963,6 +1034,7 @@ private fun TimelineItem(e: JSONObject, last: Boolean) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                 Text(kindLabel(e.str("kind")), style = MaterialTheme.typography.labelMedium, color = sev)
                 role?.let { Pill(Roles.label(it), roleColor(it)) }
+                e.strOrNull("provider")?.let { Pill(Providers.label(it), Providers.color(it)) }
                 e.strOrNull("task")?.let { Pill(it, p.muted) }
                 Spacer(Modifier.weight(1f))
                 Text(ago((e.optDouble("at", 0.0) * 1000).toLong()), style = MaterialTheme.typography.labelSmall, color = p.faint)
@@ -980,7 +1052,7 @@ private fun TimelineItem(e: JSONObject, last: Boolean) {
 // ---- Resources ---------------------------------------------------------------------------------------
 
 @Composable
-private fun ResourcesTab(pr: JSONObject, activity: JSONObject?, limits: JSONObject?, refresh: () -> Unit) {
+private fun ResourcesTab(pr: JSONObject, activity: JSONObject?, limits: JSONObject?, providerData: JSONObject?, refresh: () -> Unit) {
     val p = palette
     val usage = usageOf(pr.optJSONObject("usage"))
     val turns = activity?.optJSONArray("turns").objs()
@@ -1000,17 +1072,23 @@ private fun ResourcesTab(pr: JSONObject, activity: JSONObject?, limits: JSONObje
                 Stat(duration(usage.seconds), "agent time")
                 Stat("${usage.reported}/${usage.turns}", "turns with usage")
             }
-            Text("Tokens are what Codex reported for each thread, split per turn. Turns without a report count as unknown, never zero.",
-                style = MaterialTheme.typography.labelSmall, color = p.faint)
+            val coverage = pr.optJSONObject("usage")
+            val before = coverage?.dbl("unmeasured_before")
+            if (before != null) Text("Usage before ${java.text.DateFormat.getDateInstance().format(java.util.Date((before * 1000).toLong()))} was not recorded.",
+                style = MaterialTheme.typography.labelSmall, color = p.muted)
+            if (!usage.anyReported || usage.reported < usage.turns) Text("Token totals include reported turns only.",
+                style = MaterialTheme.typography.labelSmall, color = p.muted)
         }
         if (turns.isNotEmpty()) {
             Panel(Modifier.fillMaxWidth()) {
                 SectionLabel("Per turn · oldest to newest")
                 val series = turns.reversed().takeLast(48)
-                Text("Tokens", style = MaterialTheme.typography.labelSmall, color = p.muted)
-                Bars(series.map { (turnTokens(it) ?: 0L).toFloat() }, p.accent)
+                Text("Tokens · reported turns", style = MaterialTheme.typography.labelSmall, color = p.muted)
+                val reported = series.mapNotNull { turnTokens(it)?.toFloat() }
+                if (reported.isEmpty()) Text("No token telemetry in this window.", color = p.muted, style = MaterialTheme.typography.bodySmall)
+                else Bars(reported, p.accent)
                 Text("Duration", style = MaterialTheme.typography.labelSmall, color = p.muted)
-                Bars(series.map { it.optDouble("seconds", 0.0).toFloat() }, p.info)
+                Bars(series.mapNotNull { it.dbl("seconds")?.toFloat() }, p.info)
             }
             Panel(Modifier.fillMaxWidth()) {
                 SectionLabel("By role")
@@ -1047,8 +1125,35 @@ private fun ResourcesTab(pr: JSONObject, activity: JSONObject?, limits: JSONObje
             }
         }
         Panel(Modifier.fillMaxWidth()) {
-            SectionLabel("Codex subscription") { Text("Refresh", style = MaterialTheme.typography.labelSmall, color = p.accent, modifier = Modifier.clickable(onClick = refresh)) }
-            if (limits == null) Text("Loading…", style = MaterialTheme.typography.labelSmall, color = p.faint) else QuotaStrip(limits)
+            SectionLabel("Provider subscriptions") { Text("Refresh", style = MaterialTheme.typography.labelSmall, color = p.accent, modifier = Modifier.clickable(onClick = refresh)) }
+            if (providerData == null) {
+                if (limits == null) Text("Quota data unavailable", style = MaterialTheme.typography.labelSmall, color = p.faint) else QuotaStrip(limits)
+            } else providerData.optJSONArray("providers").objs().forEach { provider ->
+                val providerId = provider.str("id")
+                val quota = provider.optJSONObject("quota")
+                val health = provider.optJSONObject("health")
+                SectionLabel(provider.strOrNull("label") ?: Providers.label(providerId))
+                Text(listOfNotNull(provider.str("execution").let { if (it == "local_cli") "CLI on relay host" else "Provider hosted" },
+                    health?.strOrNull("state")?.replace('_', ' '), health?.strOrNull("reason"))
+                    .joinToString(" · "), color = p.muted, style = MaterialTheme.typography.bodySmall)
+                val windows = quota?.optJSONArray("windows").objs().distinctBy { w ->
+                    listOf(w.str("limit"), w.opt("window_minutes"), w.opt("resets_at"), w.opt("used_percent"), w.str("status"))
+                }
+                if (windows.isEmpty()) Text(quota?.strOrNull("reason") ?: "Quota data unavailable", color = p.muted,
+                    style = MaterialTheme.typography.bodySmall)
+                windows.forEach { w ->
+                    val used = w.dbl("used_percent")
+                    val label = w.optInt("window_minutes").takeIf { it > 0 }?.let(::windowLabel) ?: w.str("window")
+                    if (used != null) LimitRow(label, "${used.toInt()}% used", (used / 100).toFloat())
+                    else KeyValue(label, w.strOrNull("status")?.replace('_', ' ') ?: "Usage not reported")
+                }
+                val totals = pr.optJSONObject("usage")?.optJSONObject("by_provider")?.optJSONObject(providerId)
+                if (totals != null) {
+                    val u = usageOf(totals)
+                    KeyValue("Project usage", "${u.turns} turns · ${duration(u.seconds)} · " +
+                        if (u.anyReported) "${compactNumber(u.tokens)} reported tokens" else "tokens not reported")
+                }
+            }
             limits?.optJSONObject("primary")?.strOrNull("plan")?.let { Text("Plan: $it", style = MaterialTheme.typography.labelSmall, color = p.muted) }
         }
         Panel(Modifier.fillMaxWidth(), raised = true) {
@@ -1063,33 +1168,58 @@ private fun ResourcesTab(pr: JSONObject, activity: JSONObject?, limits: JSONObje
 // ---- Builds ------------------------------------------------------------------------------------------
 
 @Composable
-private fun BuildsTab(pr: JSONObject, feedback: () -> Unit) {
+private fun BuildsTab(pr: JSONObject, feedback: (JSONObject) -> Unit) {
     val p = palette
     val context = LocalContext.current
     val builds = pr.optJSONArray("builds").objs()
+    val activeBuilds = pr.optJSONArray("tasks").objs().filter { it.str("status") in setOf("ci", "fixing") }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(dens.pad + 2.dp), verticalArrangement = Arrangement.spacedBy(dens.gap)) {
+        activeBuilds.forEach { task ->
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                StatusDot(if (task.str("status") == "fixing") p.warning else p.info)
+                Text(taskTitle(task), modifier = Modifier.weight(1f), style = MaterialTheme.typography.labelLarge)
+                Text(if (task.str("status") == "fixing") "CI correction" else "Awaiting CI", style = MaterialTheme.typography.labelSmall, color = p.muted)
+            }
+        }
         if (builds.isEmpty()) Text("No verified builds yet. A build appears once CI passes for an agent's exact commit.",
             style = MaterialTheme.typography.bodySmall, color = p.muted)
         builds.forEachIndexed { i, b ->
             Panel(Modifier.fillMaxWidth(), accent = if (i == 0) p.success else null) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(b.str("title"), style = MaterialTheme.typography.labelLarge, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(b.str("title"), style = MaterialTheme.typography.labelLarge, modifier = Modifier.weight(1f))
                     if (i == 0) Pill("latest", p.success)
                 }
-                Text("${b.str("task")} · ${b.str("sha").take(10)} · PR #${b.optInt("pr")} · ${ago((b.optDouble("at", 0.0) * 1000).toLong())}",
-                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = Mono), color = p.faint)
+                BuildSource(pr, b)
                 Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     b.optJSONArray("artifacts").objs().forEach { a ->
-                        QuietButton("↓ ${a.str("name")} · ${compactNumber(a.optLong("size"))}B", tint = p.success) { openWebLink(context, a.str("url")) }
+                        QuietButton(if (a.str("name").contains("apk", ignoreCase = true)) "Download APK ↗" else "Download ${a.str("name")} ↗", tint = p.success) { openWebLink(context, a.str("url")) }
                     }
-                    QuietButton("Run ↗") { openWebLink(context, b.str("url")) }
+                    QuietButton("CI run ↗") { openWebLink(context, b.str("url")) }
+                    QuietButton("Feedback") { feedback(b) }
+                    pr.strOrNull("repository")?.let { repo ->
+                        if (b.optInt("pr") > 0) QuietButton("PR #${b.optInt("pr")} ↗") {
+                            openWebLink(context, "https://github.com/$repo/pull/${b.optInt("pr")}")
+                        }
+                    }
                 }
             }
         }
         if (builds.isNotEmpty()) {
             Text("Artifacts download from GitHub while signed in. For an APK: download, unzip, open the .apk.",
                 style = MaterialTheme.typography.labelSmall, color = p.faint)
-            QuietButton("✎ Feedback on the latest build", onClick = feedback)
+        }
+    }
+}
+
+@Composable
+private fun BuildSource(project: JSONObject, build: JSONObject) {
+    val context = LocalContext.current
+    val repo = project.strOrNull("repository")
+    val sha = build.str("sha")
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(ago((build.optDouble("at", 0.0) * 1000).toLong()), style = MaterialTheme.typography.labelSmall, color = palette.muted)
+        if (repo != null && sha.matches(Regex("[a-f0-9]{40}"))) {
+            QuietButton("Commit ${sha.take(7)} ↗") { openWebLink(context, "https://github.com/$repo/commit/$sha") }
         }
     }
 }
@@ -1120,6 +1250,7 @@ private fun ProjectSettingsTab(model: WorkspaceModel, pr: JSONObject, send: (Str
                     .put("max_hours", (hours.toDoubleOrNull() ?: 8.0).coerceIn(0.5, 72.0)).put("autonomy", autonomy), "Limits updated.")
             }
         }
+        TeamSettings(model, pr) { send("/policy", it, "Team policy update queued.") }
         PolicyEditor(model, pr.optJSONObject("config") ?: JSONObject(), pr.optJSONObject("effective"), project = true) { body ->
             send("/policy", body, "Policy saved. Changed models apply from the next turn.")
         }
