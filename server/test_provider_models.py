@@ -42,7 +42,9 @@ class CatalogClaude(FakeClaude):
         if model in self.unknown:
             self.calls.append({"session": session, "model": model, "effort": effort, "prompt": prompt})
             raise DirectProblem("model_unavailable")
-        return await super().project_send(environment, session, model, prompt, remember, effort=effort)
+        outcome = await super().project_send(environment, session, model, prompt, remember, effort=effort)
+        resolved = next((r["resolved"] for r in CLAUDE_ROWS if r["id"] == (model or "default")), None)
+        return dict(outcome, confirmed_model=resolved, configured_model=resolved, models=[resolved])
 
 
 def relay(tmp_path):
@@ -125,7 +127,7 @@ def test_dispatch_uses_the_saved_seat_and_refuses_stale_or_unavailable_models(tm
         assert (dev["model"], dev["effort"]) == ("haiku", "low") and (fix["model"], fix["effort"]) == ("opus", "high")
         assert project()["effective"]["agents"]["worker"]["effort_status"] == "applied"
         verified = {m["id"]: m for m in client.get("/projects/providers/claude/models", headers=OWNER_AUTH).json()["models"]}
-        assert verified["haiku"]["verified"]["confirmed"] == "claude-sonnet-test"
+        assert verified["haiku"]["verified"]["confirmed"] == "claude-haiku-9"
 
         # A stored configuration from before validation (Codex model on a Claude seat) is never dispatched.
         stale = json.loads(json.dumps(pilot.load(pid)))

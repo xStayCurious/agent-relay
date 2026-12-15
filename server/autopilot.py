@@ -8,8 +8,12 @@ import base64
 import asyncio
 import json
 import logging
+import random
 import re
+import socket
+import ssl
 import time
+from collections import OrderedDict
 from contextlib import suppress
 from datetime import datetime
 from typing import Literal
@@ -130,10 +134,51 @@ SAFE_PATH = re.compile(r"(?!/)(?!.*(?:^|/)\.\.(?:/|$))(?!\.git(?:/|$))[A-Za-z0-9
 
 # ---- GitHub -------------------------------------------------------------------------------------
 
+def same_model(a, b):
+    """Model IDs equal apart from case, a context suffix like [1m] or a date suffix."""
+    def norm(m):
+        return re.sub(r"-\d{8}$", "", re.sub(r"\[.*\]$", "", str(m).strip().lower()))
+    return norm(a) == norm(b)
+
+
+def fmt_duration(seconds):
+    seconds = int(max(0, seconds or 0))
+    hours, rest = divmod(seconds, 3600)
+    minutes, secs = divmod(rest, 60)
+    return f"{hours}h {minutes:02d}m" if hours else f"{minutes}m {secs:02d}s" if minutes else f"{secs}s"
+
+
 class GitHubError(RuntimeError):
-    def __init__(self, status, message, operation=None):
+    """kind: dns, tls, timeout, connection (no HTTP answer), rate_limit, server (5xx) or http. Transient kinds are
+    retried automatically; retry_after is GitHub's own wait in seconds when it sent one."""
+
+    def __init__(self, status, message, operation=None, kind="http", retry_after=None):
         super().__init__(message)
-        self.status, self.operation = status, operation
+        self.status, self.operation, self.kind, self.retry_after = status, operation, kind, retry_after
+
+    @property
+    def transient(self):
+        return self.kind in {"dns", "tls", "timeout", "connection", "rate_limit", "server"}
+
+
+def network_kind(exc):
+    """Classify a failure that produced no HTTP answer, with a short sanitized detail."""
+    reason = getattr(exc, "reason", exc)
+    if isinstance(reason, socket.gaierror):
+        return "dns", f"name resolution failed ({reason.strerror or reason})"
+    if isinstance(reason, ssl.SSLCertVerificationError):
+        return "tls", f"certificate verification failed ({reason.verify_message or 'unverified'})"
+    if isinstance(reason, ssl.SSLError):
+        return "tls", f"TLS error ({getattr(reason, 'reason', None) or type(reason).__name__})"
+    if isinstance(reason, (TimeoutError, socket.timeout)) or "timed out" in str(reason).lower():
+        return "timeout", "no answer within 30 s"
+    if isinstance(reason, ConnectionRefusedError):
+        return "connection", "connection refused"
+    if isinstance(reason, ConnectionResetError):
+        return "connection", "connection reset by peer"
+    if isinstance(reason, OSError) and reason.strerror:
+        return "connection", reason.strerror
+    return "connection", type(reason).__name__
 
 
 HINTS = {401: " (the token is invalid or expired)", 404: " (not found, or not visible to the token)",
@@ -148,9 +193,13 @@ class NoRedirect(HTTPRedirectHandler):
 class GitHub:
     """Minimal REST client using the owner's fine-grained token (never returned to clients)."""
 
+    READ_ATTEMPTS, MAX_INLINE_WAIT, BLOB_CACHE_BYTES = 4, 30, 24 * 1024 * 1024
+
     def __init__(self, token):
         self.token = token
         self.opener = build_opener(NoRedirect)
+        self.sleep, self.blobs, self.blob_bytes = asyncio.sleep, OrderedDict(), 0
+        self.retries = 0  # reads that succeeded after an automatic retry, for diagnostics
 
     def _call(self, method, path, body=None):
         request = UrlRequest("https://api.github.com" + path, method=method,
@@ -171,14 +220,47 @@ class GitHub:
             except (ValueError, AttributeError):
                 message = ""
             operation = f"{method} {path.split('?')[0]}"
-            needs = (exc.headers or {}).get("X-Accepted-GitHub-Permissions") if exc.code in (403, 404) else None
-            hint = f" (the token needs: {needs})" if needs and exc.code == 403 else HINTS.get(exc.code, "")
-            raise GitHubError(exc.code, f"GitHub {exc.code} on {operation}: {str(message)[:300]}{hint}", operation) from None
+            headers = exc.headers or {}
+            needs = headers.get("X-Accepted-GitHub-Permissions") if exc.code in (403, 404) else None
+            kind, wait = "http", None
+            if exc.code == 429 or (exc.code == 403 and (headers.get("X-RateLimit-Remaining") == "0"
+                                                        or "rate limit" in str(message).lower())):
+                kind = "rate_limit"
+                if str(headers.get("Retry-After") or "").isdigit():
+                    wait = int(headers["Retry-After"])
+                elif str(headers.get("X-RateLimit-Reset") or "").isdigit():
+                    wait = max(1, int(headers["X-RateLimit-Reset"]) - int(time.time()))
+                else:
+                    wait = 60
+            elif exc.code in (500, 502, 503, 504):
+                kind = "server"
+                wait = int(headers["Retry-After"]) if str(headers.get("Retry-After") or "").isdigit() else None
+            hint = (f" (rate limited; GitHub asks to wait {wait} s)" if kind == "rate_limit" else
+                    f" (the token needs: {needs})" if needs and exc.code == 403 else HINTS.get(exc.code, ""))
+            raise GitHubError(exc.code, f"GitHub {exc.code} on {operation}: {str(message)[:300]}{hint}", operation,
+                              kind, wait) from None
         except (URLError, TimeoutError, OSError) as exc:
-            raise GitHubError(0, f"GitHub unreachable on {method} {path.split('?')[0]}: {type(exc).__name__}") from None
+            kind, detail = network_kind(exc)
+            operation = f"{method} {path.split('?')[0]}"
+            raise GitHubError(0, f"GitHub unreachable on {operation}: {kind} failure, {detail[:160]}", operation, kind) from None
 
     async def call(self, method, path, body=None):
-        return await asyncio.to_thread(self._call, method, path, body)
+        """Reads (GET) retry transient failures with bounded exponential backoff and jitter, honouring GitHub's
+        Retry-After or rate-limit reset when it is short. Writes are never retried here: the engine reconciles them."""
+        attempt = 0
+        while True:
+            try:
+                result = await asyncio.to_thread(self._call, method, path, body)
+                if attempt:
+                    self.retries += 1
+                return result
+            except GitHubError as exc:
+                attempt += 1
+                wait = exc.retry_after if exc.retry_after is not None else min(8, 2 ** (attempt - 1)) + random.uniform(0, 1)
+                if method != "GET" or not exc.transient or attempt >= self.READ_ATTEMPTS or wait > self.MAX_INLINE_WAIT:
+                    raise
+                LOG.info("GitHub read retry %s in %.1fs: %s", attempt, wait, exc.kind)
+                await self.sleep(wait)
 
     async def login(self):
         return (await self.call("GET", "/user"))["login"]
@@ -242,8 +324,17 @@ class GitHub:
     async def source(self, repo, item):
         if item["mode"] != "100644" or item["size"] > 128 * 1024:
             raise ValueError("Expected a small regular source file")
+        key = (repo.lower(), item["sha"])  # a Git blob never changes under its SHA
+        if key in self.blobs:
+            self.blobs.move_to_end(key)
+            return self.blobs[key]
         blob = await self.call("GET", f"/repos/{repo}/git/blobs/{item['sha']}")
-        return base64.b64decode(blob["content"]).decode()
+        text = base64.b64decode(blob["content"]).decode()
+        self.blobs[key] = text
+        self.blob_bytes += len(text)
+        while self.blob_bytes > self.BLOB_CACHE_BYTES and self.blobs:
+            self.blob_bytes -= len(self.blobs.popitem(last=False)[1])
+        return text
 
     async def verify_commit(self, project, task, sha):
         repo = project["repository"]
@@ -466,6 +557,7 @@ class NewProject(Strict):
     autonomy: Literal["every_task", "milestones", "autonomous", "notify"] = "milestones"
     max_iterations: int = Field(10, ge=1, le=MAX_ITERATIONS)
     max_hours: float = Field(8, gt=0, le=MAX_HOURS)
+    max_agent_minutes: float | None = Field(None, gt=0, le=MAX_HOURS * 60)
     github_owner: str = Field("", max_length=39)
     private: bool = True
     delivery: Literal["relay", "push"] = "relay"
@@ -488,6 +580,7 @@ class Control(Strict):
     action: Literal["pause", "resume", "stop", "retry", "skip", "recheck"]
     max_iterations: int | None = Field(None, ge=1, le=MAX_ITERATIONS)
     max_hours: float | None = Field(None, gt=0, le=MAX_HOURS)
+    max_agent_minutes: float | None = Field(None, ge=0, le=MAX_HOURS * 60)  # 0 clears the agent-time budget
     autonomy: Literal["every_task", "milestones", "autonomous", "notify"] | None = None
 
 
@@ -592,6 +685,7 @@ class Autopilot:
         return json.loads(row[0])
 
     def save(self, project):
+        self.tick(project)
         project["updated"] = self.clock()
         with connect(self.path) as db:
             db.execute("INSERT OR REPLACE INTO autopilot_projects VALUES (?,?,?)",
@@ -657,21 +751,44 @@ class Autopilot:
 
     async def advance(self, project):
         try:
-            await self.step(project)
+            if project.get("reconcile") and project.get("flight"):
+                await self.reconcile(project)
+            else:
+                await self.step(project)
+            if project.get("recovery") and not project.get("reconcile"):
+                recovery = project.pop("recovery")
+                project["error"] = ""
+                self.event(project, "github", f"GitHub reachable again after {recovery['attempts']} automatic "
+                                              f"{'retry' if recovery['attempts'] == 1 else 'retries'}.")
+                self.save(project)
             if project.get("failures"):
                 project["failures"] = 0
                 self.save(project)
         except asyncio.CancelledError:
             raise
-        except Exception as exc:  # keep the loop alive; record, back off, and stop repeating failures
-            LOG.warning("Autopilot step failed project=%s error=%s", project["id"], type(exc).__name__)
-            if project.get("flight"):
-                self.pause(project, f"Check GitHub and Cloud before replacing this operation. {clip(exc, 250)}", "uncertain")
-            elif isinstance(exc, GitHubError):
-                self.pause(project, f"A GitHub operation failed: {clip(exc, 300)} Fix access, then tap Re-check "
-                                    "repository or Resume.", "blocked")
+        except GitHubError as exc:
+            if exc.transient and (not project.get("flight") or self.reconcilable(project["flight"])):
+                if project.get("flight"):
+                    project["reconcile"] = True
+                LOG.info("Autopilot GitHub recovery project=%s kind=%s", project["id"], exc.kind)
+                self.recover(project, exc)
             else:
-                self.pause(project, f"Check project settings and GitHub. {clip(exc, 250)}", "blocked")
+                self.failed(project, exc)
+        except Exception as exc:
+            self.failed(project, exc)
+
+    def failed(self, project, exc):
+        """A non-transient failure: keep the loop alive, record it and stop repeating it."""
+        LOG.warning("Autopilot step failed project=%s error=%s", project["id"], type(exc).__name__)
+        project.pop("recovery", None)
+        project.pop("reconcile", None)
+        if project.get("flight"):
+            self.pause(project, f"Check GitHub and Cloud before replacing this operation. {clip(exc, 250)}", "uncertain")
+        elif isinstance(exc, GitHubError):
+            self.pause(project, f"A GitHub operation failed: {clip(exc, 300)} Fix access, then tap Re-check "
+                                "repository or Resume.", "blocked")
+        else:
+            self.pause(project, f"Check project settings and GitHub. {clip(exc, 250)}", "blocked")
 
     def retry(self, project, message, delay):
         project["retry_at"] = self.clock() + delay * self.backoff
@@ -746,6 +863,10 @@ class Autopilot:
         if problem:  # never dispatch a mismatched setting and never substitute another model
             self.pause(project, problem + " Correct it in the project's Settings tab, then resume.", "blocked")
             return None
+        hold = (project.get("model_holds") or {}).get(role)
+        if hold and hold.get("requested") == model:
+            self.pause(project, hold["message"], "blocked")
+            return None
         if seat.get("warning") and task is not None and task.get("warned") != seat["warning"]:
             task["warned"] = seat["warning"]
             self.event(project, "model", f"{task['id']}: {seat['warning']}", task=task["id"], role=role, severity="warning")
@@ -758,9 +879,13 @@ class Autopilot:
                 self.event(project, "model", f"{role}: moving to {PROVIDER_INFO[provider]['label']} in a new session with "
                                              f"transferred context.", task=task["id"] if task else None)
                 session = None
-            elif provider == "codex" and current != model:  # Cloud resume cannot change a thread's model
-                self.event(project, "model", f"{role}: new thread for {model or 'the provider default'} with transferred "
-                                             f"context (thread {session[:8]} uses {current or 'the provider default'}).")
+            elif current != model or entry.get("model_mismatch"):
+                # A session keeps the model it started with (Codex Cloud cannot change it; a resumed Claude session
+                # may not either), so a changed model starts a new session with a summary of the work so far.
+                why = (f"it ran {entry.get('confirmed')} instead" if entry.get("model_mismatch") and current == model
+                       else f"it started with {current or 'the provider default'}")
+                self.event(project, "model", f"{role}: new {PROVIDER_INFO[provider]['label']} session for "
+                                             f"{model or 'the provider default'} with transferred context ({session[:8]}: {why}).")
                 session = None
         if session is None and context is not None:
             prompt = context() + "\n\n" + prompt
@@ -826,6 +951,38 @@ class Autopilot:
             task.pop("phase", None)
         self.account(project, record, outcome, result[1] if result else (project.get("flight") or {}).get("thread"), task)
         return result
+
+    def check_model(self, project, record, outcome):
+        """Compare what Claude ran (system/init, then the model that wrote most output) with what the requested
+        model resolves to. A mismatch in a resumed session moves the role to a new session; in a new session it
+        stops the role until the owner decides, so a larger model is never used silently."""
+        requested = record["requested_model"]
+        ran = outcome.get("configured_model") or record["confirmed_model"]
+        record["configured_model"] = outcome.get("configured_model")
+        expected = self.expected_model("claude", requested)[0] if requested else None
+        fallbacks = [f for f in outcome.get("fallbacks") or [] if isinstance(f, dict)]
+        if any(a == {"role": record["role"], "requested": requested, "ran": ran} for a in project.get("model_accepted") or []):
+            record["model_check"] = "accepted"
+            return
+        if fallbacks:
+            record["model_check"] = "fallback"
+            detail = f"Claude fell back from {fallbacks[0].get('from')} to {fallbacks[0].get('to')}"
+        elif requested and expected and ran and not same_model(ran, expected):
+            record["model_check"] = "mismatch"
+            detail = f"Claude ran {ran} although {requested} (→ {expected}) was requested"
+        else:
+            record["model_check"] = "match" if requested and expected and ran else "unverified"
+            return
+        if record["new_thread"]:
+            project.setdefault("model_holds", {})[record["role"]] = {"role": record["role"], "requested": requested, "ran": ran,
+                                     "message": f"{detail} for the {record['role']} in a new session. No further "
+                                                "turns use it until you decide: choose another model in Settings, or "
+                                                "tap Resume to accept it for this role."}
+            self.event(project, "model", detail + "; the role is held before its next turn.", role=record["role"],
+                       severity="warning")
+        else:
+            self.event(project, "model", detail + " in a resumed session; its next turn starts a new session.",
+                       role=record["role"], severity="warning")
 
     def busy(self, project, provider):
         """Another project holds this provider's lane: try again shortly, quietly, without counting an attempt."""
@@ -942,6 +1099,8 @@ class Autopilot:
                 record[key] = outcome[key]
         if outcome.get("rate_limits"):
             self.observed[provider] = {"windows": outcome["rate_limits"][:6], "observed_at": now}
+        if provider == "claude" and record["outcome"] == "completed":
+            self.check_model(project, record, outcome)
         if record["outcome"] == "completed":
             self.verify_model(provider, record["requested_model"] or "default" if provider == "claude" else record["requested_model"],
                               record["confirmed_model"], now)
@@ -968,6 +1127,7 @@ class Autopilot:
                            task=record["task"], role=record["role"], severity="info")
             if record["task"] and record["task"] not in entry.setdefault("tasks", []):
                 entry["tasks"].append(record["task"])
+            entry["model_mismatch"] = record.get("model_check") in {"mismatch", "fallback"}
             entry.update(role=record["role"], task=record["task"], last=now, model_source=record["model_source"],
                          requested_model=record["requested_model"],
                          effort=record["requested_effort"], effort_applied=record["effort_applied"],
@@ -1162,7 +1322,9 @@ class Autopilot:
         row = next((r for r in listed if (r.get("is_default") if model is None else r["id"] == model)), None)
         verified = ((self.stored("verified_models", {}) or {}).get(provider) or {}).get(
             model or ("default" if provider == "claude" else ""), {})
-        return (row.get("resolved") or row["id"]) if row else None, verified.get("confirmed")
+        # A documented alias without discovery says nothing about the concrete model it resolves to.
+        resolved = (row.get("resolved") or (row["id"] if provider == "codex" else None)) if row else None
+        return resolved, verified.get("confirmed")
 
     def known_models(self, provider):
         """Model IDs known to belong to a provider, from cached or stored catalogs, aliases and verified turns."""
@@ -1297,8 +1459,8 @@ class Autopilot:
 
     # main state machine
     async def step(self, project):
-        if self.clock() - project["started_at"] >= project["max_hours"] * 3600:
-            self.pause(project, "Time limit reached. Raise it to continue.")
+        if reason := self.time_limit(project):  # checked between steps, never inside a turn or a GitHub write
+            self.pause(project, reason)
             return
         handler = getattr(self, "step_" + project["status"])
         await handler(project)
@@ -1616,8 +1778,76 @@ class Autopilot:
     def limit_reason(self, project):
         if project["iterations"] >= project["max_iterations"]:
             return f"Iteration limit reached ({project['iterations']}). Raise it to continue."
-        if self.clock() - project["started_at"] > project["max_hours"] * 3600:
-            return f"Time limit reached ({project['max_hours']} h). Raise it to continue."
+        return self.time_limit(project)
+
+    # time accounting
+    TIME_STATES = ("active", "agent", "ci", "queue", "recovery", "owner", "paused", "idle")
+
+    def time_state(self, project):
+        """What the project's wall-clock time is being spent on right now."""
+        status = project["status"]
+        if status == "paused":
+            return "paused"
+        if status in {"stopped", "done"}:
+            return "idle"
+        if status in {"awaiting_approval", "answering", "needs_environment", "blocked", "uncertain"}:
+            return "owner"
+        if project.get("recovery"):
+            return "recovery"
+        if project.get("active"):
+            return "agent"
+        if project.get("waiting_for"):
+            return "queue"
+        if status == "running" and any(t["status"] in {"ci", "merging"} for t in project["tasks"]):
+            return "ci"
+        return "active"
+
+    def tick(self, project):
+        """Charge the time since the last save to the state the project was in. Called on every save, and every
+        state change is saved, so each interval belongs to exactly one state."""
+        now = self.clock()
+        timing = project.get("timing")
+        if not timing:  # first save, or a project from before time accounting: earlier time stays unattributed
+            project["timing"] = {"buckets": dict.fromkeys(self.TIME_STATES, 0.0), "at": now, "since": now,
+                                 "state": self.time_state(project),
+                                 "untracked": round(max(0.0, now - project.get("created", now)), 1)}
+            return
+        state = timing["state"]
+        timing["buckets"][state] = round(timing["buckets"].get(state, 0.0) + max(0.0, now - timing["at"]), 1)
+        timing["at"], timing["state"] = now, self.time_state(project)
+
+    def time_view(self, project):
+        timing = project.get("timing") or {"buckets": {}, "at": self.clock(), "state": "active", "untracked": 0.0,
+                                           "since": self.clock()}
+        now = self.clock()
+        b = {k: float(timing["buckets"].get(k, 0.0)) for k in self.TIME_STATES}
+        b[timing["state"]] += max(0.0, now - timing["at"])
+        agent = float((project.get("usage") or {}).get("seconds") or 0.0)
+        return {"lifetime": round(now - project.get("created", now), 1),
+                "development": round(b["active"] + b["agent"] + b["ci"], 1),
+                "agent_execution": round(agent, 1), "agent_wall": round(b["agent"], 1), "ci": round(b["ci"], 1),
+                "orchestration": round(b["active"], 1), "provider_queue": round(b["queue"], 1),
+                "recovery": round(b["recovery"], 1), "owner": round(b["owner"], 1), "paused": round(b["paused"], 1),
+                "idle": round(b["idle"], 1), "untracked": timing.get("untracked", 0.0), "tracked_since": timing.get("since"),
+                "state": timing["state"],
+                "budgets": {"development_hours": project.get("max_hours"),
+                            "agent_minutes": project.get("max_agent_minutes")}}
+
+    def time_limit(self, project):
+        """Development time counts orchestration, agent turns and CI; paused time, time waiting for the owner,
+        provider queueing and network recovery do not."""
+        view = self.time_view(project)
+        spent = (f"{fmt_duration(view['agent_execution'])} agent execution, {fmt_duration(view['ci'])} waiting for CI, "
+                 f"{fmt_duration(view['orchestration'])} relay orchestration")
+        excluded = (f"Not counted: {fmt_duration(view['paused'])} paused, {fmt_duration(view['owner'])} waiting for you, "
+                    f"{fmt_duration(view['recovery'] + view['provider_queue'])} recovery and provider queueing.")
+        if view["development"] >= project["max_hours"] * 3600:
+            return (f"Development time budget reached: {fmt_duration(view['development'])} of {project['max_hours']:g} h "
+                    f"({spent}). {excluded} Raise Max development hours to continue.")
+        minutes = project.get("max_agent_minutes")
+        if minutes and view["agent_execution"] >= minutes * 60:
+            return (f"Agent execution budget reached: {fmt_duration(view['agent_execution'])} of {minutes:g} min of "
+                    f"provider turns. Raise Max agent minutes to continue.")
         return None
 
     async def step_running(self, project):
@@ -1739,9 +1969,21 @@ class Autopilot:
             self.save(project)
             return
         text, task["session"] = result
-        if push:
-            project["flight"] = {"operation": "verify push", "thread": task["session"]}
-            self.save(project)
+        # Keep the reply with the flight before any GitHub write: a lost connection is then reconciled and the
+        # same edits replayed, never a second agent turn.
+        project["flight"] = {"operation": "verify push" if push else "publish edits", "thread": task["session"],
+                             "branch": branch, "task": task["id"], "reply": text[:400_000], "base": base, "fixing": fixing}
+        self.save(project)
+        await self.publish(project, task, None if push else tree)
+
+    async def publish(self, project, task, tree=None):
+        """Turn a stored agent reply into a verified commit and a pull request. Safe to repeat: a commit carrying
+        the task marker or an open pull request from an earlier attempt is found and reused."""
+        gh, repo, flight = self.github, project["repository"], project["flight"]
+        main, base, text, fixing = project.get("base_branch") or "main", flight["base"], flight["reply"], flight.get("fixing")
+        branch, previous = task["branch"], task["previous"]
+        sha = None
+        if project.get("delivery") == "push":
             report = extract_json(text)
             task["summary"] = clip(report.get("summary"), 1000)
             await gh.identity(project)
@@ -1750,41 +1992,107 @@ class Autopilot:
             sha = report.get("sha", "")
         else:
             try:
-                report = extract_json(text)
-                changes = await self.changes(report, tree, shown, repo)
-            except (ValueError, KeyError, TypeError, AttributeError) as exc:
-                # Nothing was written to GitHub: send the task back instead of freezing the project.
-                self.event(project, "task", f"{task['id']}: unusable worker reply ({clip(exc, 200)}).\n{clip(text, 600)}")
-                task["failures"] = task.get("failures", 0) + 1
-                if task["attempts"] >= 3:
-                    task["status"] = "failed"
-                    self.pause(project, f"{task['id']} returned no usable change after {task['attempts']} attempts. "
-                                        "Give feedback or resume to retry.", "blocked")
-                else:
-                    task["status"] = "fixing" if fixing else "todo"
-                    self.save(project)
-                return
-            task["summary"] = clip(report.get("summary"), 1000)
-            await gh.identity(project)
-            if await gh.head(repo, main) != base:
-                raise ValueError("Base moved during execution")
-            project["flight"] = {"operation": "publish edits", "thread": task["session"], "branch": branch}
-            self.save(project)
-            sha = await gh.commit_files(repo, branch, main, f"{task['title']}\n\n{marker}",
-                                        [{"path": p, "content": c} for p, c in changes.items()], expected=previous)
+                head = await gh.head(repo, branch)
+            except GitHubError as exc:
+                if exc.status != 404:
+                    raise
+                head = None
+            if head and head != previous:  # an earlier attempt's commit may already be there
+                commit = await gh.call("GET", f"/repos/{repo}/commits/{head}")
+                if task["marker"] not in commit["commit"]["message"].splitlines():
+                    raise ValueError("The task branch moved to a commit the relay did not make")
+                sha = head
+                with suppress(ValueError, TypeError, AttributeError):
+                    task["summary"] = clip(extract_json(text).get("summary"), 1000)
+            if sha is None:
+                tree = tree if tree is not None else await gh.snapshot(repo, previous)
+                try:
+                    report = extract_json(text)
+                    changes = await self.changes(report, tree, task.get("context_files") or [], repo)
+                except (ValueError, KeyError, TypeError, AttributeError) as exc:
+                    # Nothing was written to GitHub: send the task back instead of freezing the project.
+                    project.pop("flight", None)
+                    self.event(project, "task", f"{task['id']}: unusable worker reply ({clip(exc, 200)}).\n{clip(text, 600)}")
+                    task["failures"] = task.get("failures", 0) + 1
+                    if task["attempts"] >= 3:
+                        task["status"] = "failed"
+                        self.pause(project, f"{task['id']} returned no usable change after {task['attempts']} attempts. "
+                                            "Give feedback or resume to retry.", "blocked")
+                    else:
+                        task["status"] = "fixing" if fixing else "todo"
+                        self.save(project)
+                    return
+                task["summary"] = clip(report.get("summary"), 1000)
+                await gh.identity(project)
+                if await gh.head(repo, main) != base:
+                    raise ValueError("Base moved during execution")
+                sha = await gh.commit_files(repo, branch, main, f"{task['title']}\n\n{task['marker']}",
+                                            [{"path": p, "content": c} for p, c in changes.items()], expected=previous)
         await gh.verify_commit(project, task, sha)
         task["sha"] = sha
         if task["pr"] is None:
-            closes = f"\n\nCloses #{task['issue']}" if task["issue"] else ""
-            pr = await gh.call("POST", f"/repos/{repo}/pulls", {
-                "title": task["title"], "head": branch, "base": main,
-                "body": f"{task['summary']}\n\nAgentRelay task {task['id']}, "
-                        f"{self.session_label(project, task['session'])} {task['session']}.{closes}"})
-            task["pr"] = pr["number"]
+            found = await gh.call("GET", f"/repos/{repo}/pulls?head={repo.split('/')[0]}:{quote(branch)}&state=open")
+            if isinstance(found, list) and found:
+                task["pr"] = found[0]["number"]  # opened by an attempt whose answer was lost
+            else:
+                closes = f"\n\nCloses #{task['issue']}" if task["issue"] else ""
+                pr = await gh.call("POST", f"/repos/{repo}/pulls", {
+                    "title": task["title"], "head": branch, "base": main,
+                    "body": f"{task['summary']}\n\nAgentRelay task {task['id']}, "
+                            f"{self.session_label(project, task['session'])} {task['session']}.{closes}"})
+                task["pr"] = pr["number"]
         project.pop("flight")
         task.update(status="ci", ci_since=self.clock())
         self.save(project)
         self.event(project, "pr", f"{task['id']}: https://github.com/{repo}/pull/{task['pr']} at {sha}")
+
+    RECOVERY_WINDOW = 6 * 3600
+
+    @staticmethod
+    def reconcilable(flight):
+        op = (flight or {}).get("operation", "")
+        return ((op in {"publish edits", "verify push"} and flight.get("reply") is not None)
+                or op.startswith(("merge PR", "initialize ", "add ")))
+
+    async def reconcile(self, project):
+        """After a lost GitHub answer, find out what the write did before doing anything else."""
+        flight = project["flight"]
+        op = flight["operation"]
+        if op in {"publish edits", "verify push"}:
+            task = next(t for t in project["tasks"] if t["id"] == flight["task"])
+            project.pop("reconcile", None)
+            await self.publish(project, task)
+            self.event(project, "github", f"{task['id']}: reconciled the interrupted publication after reconnecting.")
+            return
+        if op.startswith("initialize "):
+            project["adopt"] = True  # the repository may already exist from the interrupted attempt
+        # merge: the task stays "merging" and the next step checks whether GitHub merged it before asking again;
+        # add workflow: the step checks whether the file is already there.
+        project.pop("flight", None)
+        project.pop("reconcile", None)
+        self.event(project, "github", f"Reconciled the interrupted operation ({op}) after reconnecting.")
+        self.save(project)
+
+    def recover(self, project, exc):
+        """A transient GitHub failure: keep everything, retry later with backoff, and say when."""
+        now = self.clock()
+        recovery = project.get("recovery") or {"since": now, "attempts": 0}
+        recovery["attempts"] += 1
+        if now - recovery["since"] > self.RECOVERY_WINDOW:
+            project.pop("recovery", None)
+            self.pause(project, f"GitHub has failed for {fmt_duration(now - recovery['since'])} ({recovery['attempts']} "
+                                f"automatic attempts). Last error: {clip(exc, 250)} Progress is kept; tap Resume once "
+                                "GitHub is reachable.", "blocked")
+            return
+        delay = exc.retry_after if exc.retry_after else min(900, 30 * 2 ** (recovery["attempts"] - 1))
+        delay = (delay + random.uniform(0, delay * 0.2)) * self.backoff
+        recovery.update(kind=exc.kind, operation=exc.operation, error=clip(exc, 300), last_at=now, next_at=now + delay,
+                        reconciling=bool(project.get("reconcile")))
+        project["recovery"], project["retry_at"], project["error"] = recovery, now + delay, clip(exc, 500)
+        self.save(project)
+        if recovery["attempts"] == 1 or recovery["attempts"] % 5 == 0:
+            self.event(project, "github", f"{exc} Retrying automatically in {fmt_duration(delay)} (attempt "
+                                          f"{recovery['attempts']}); progress is kept.", severity="warning")
 
     @staticmethod
     def session_label(project, session):
@@ -2103,6 +2411,8 @@ class Autopilot:
             project["max_iterations"] = body["max_iterations"]
         if body.get("max_hours"):
             project["max_hours"], project["started_at"] = body["max_hours"], self.clock()
+        if "max_agent_minutes" in body:
+            project["max_agent_minutes"] = body["max_agent_minutes"] or None
         if body.get("autonomy"):
             project["autonomy"] = body["autonomy"]
         action = body["action"]
@@ -2139,9 +2449,14 @@ class Autopilot:
                     t["status"], t["ci_attempts"] = ("ci" if t.get("pr") and t.get("sha") else "todo"), 0
                     t["ci_since"] = self.clock()
             project["status"], project["reason"], project["resume_to"], project["error"] = target, "", None, ""
+            for hold in (project.pop("model_holds", None) or {}).values():
+                project.setdefault("model_accepted", []).append({k: hold[k] for k in ("role", "requested", "ran")})
+                self.event(project, "model", f"The owner accepted {hold['ran']} for the {hold['role']} when "
+                                             f"{hold['requested']} is requested.")
             self.event(project, "resumed", "Resumed by the owner.")
 
     def apply_policy(self, project, body):
+        project.pop("model_holds", None)
         config = project.setdefault("config", {})
         for key, value in body.items():
             if value is None:
@@ -2191,6 +2506,42 @@ class Autopilot:
 
     # ---- API --------------------------------------------------------------------------------------
 
+    def activity(self, project):
+        """What the project is doing, for the dashboard: only "owner" and "blocked" need the owner."""
+        status, now = project["status"], self.clock()
+        pending = [a for a in project.get("approvals", []) if a["status"] == "pending"]
+        if status in {"awaiting_approval", "answering", "needs_environment"}:
+            what = ("answer the manager's questions" if status == "answering" else "select a Codex environment"
+                    if status == "needs_environment" else pending[0]["text"] if pending else "decide")
+            return {"kind": "owner", "label": "Waiting on you", "detail": clip(what, 200), "next_at": None}
+        if status in {"blocked", "uncertain"}:
+            return {"kind": "blocked", "label": "Blocked" if status == "blocked" else "Needs inspection",
+                    "detail": clip(project.get("reason"), 300), "next_at": None}
+        if status in {"paused", "stopped", "done"}:
+            return {"kind": status, "label": status.capitalize(), "detail": clip(project.get("reason"), 200), "next_at": None}
+        if project.get("recovery"):
+            r = project["recovery"]
+            return {"kind": "recovering", "label": "Reconnecting to GitHub",
+                    "detail": f"{r.get('kind')} failure on {r.get('operation') or 'GitHub'}; automatic attempt {r['attempts']}"
+                              + ("; the interrupted write is reconciled first" if r.get("reconciling") else ""),
+                    "next_at": r.get("next_at")}
+        if project.get("active"):
+            a = project["active"]
+            return {"kind": "agent", "label": f"{PROVIDER_INFO[a.get('provider', 'codex')]['label']} is working",
+                    "detail": f"{a['role']}" + (f" on {a['task']}" if a.get("task") else ""), "next_at": None}
+        if project.get("waiting_for"):
+            return {"kind": "queued", "label": "Waiting for a provider",
+                    "detail": f"{PROVIDER_INFO[project['waiting_for']]['label']} is busy with another project",
+                    "next_at": project.get("retry_at")}
+        ci = next((t for t in project["tasks"] if t["status"] in {"ci", "merging"}), None)
+        if ci and status == "running":
+            return {"kind": "ci", "label": "Waiting for CI" if ci["status"] == "ci" else "Merging",
+                    "detail": f"{ci['id']} PR #{ci.get('pr')}", "next_at": None}
+        if project.get("retry_at", 0) > now and project.get("error"):
+            return {"kind": "retrying", "label": "Retrying automatically", "detail": clip(project["error"], 200),
+                    "next_at": project["retry_at"]}
+        return {"kind": "working", "label": "Working", "detail": status.replace("_", " "), "next_at": None}
+
     def summary(self, project):
         counts = {}
         for t in project["tasks"]:
@@ -2198,8 +2549,8 @@ class Autopilot:
         return {k: project.get(k) for k in ("id", "title", "name", "status", "reason", "repository", "policy", "autonomy",
                                              "iterations", "max_iterations", "updated", "error")} | {
             "tasks": counts, "pending_approvals": sum(a["status"] == "pending" for a in project.get("approvals", [])),
-            "usage": project.get("usage"),
-            "latest_build": (project.get("builds") or [None])[0]}
+            "usage": project.get("usage"), "activity": self.activity(project), "timing": self.time_view(project),
+            "recovery": project.get("recovery"), "latest_build": (project.get("builds") or [None])[0]}
 
     def routes(self, authorize, require_owner, bounded_body):
         router = APIRouter(prefix="/projects", dependencies=[Depends(authorize), Depends(require_owner)])
@@ -2413,7 +2764,15 @@ class Autopilot:
 
         @router.get("/{pid}/agents")
         def agents(pid: str):
-            return agent_graph(self.load(pid), self.clock())
+            project = self.load(pid)
+            graph = agent_graph(project, self.clock())
+            seats = self.effective(project, check=False)["agents"]
+            for agent in graph["agents"]:  # what the role's next turn will request, apart from what it last ran
+                seat = seats.get(agent.get("role"))
+                if seat and agent["state"] != "historical":
+                    agent.update(next_provider=seat["provider"], next_model=seat["model"],
+                                 next_expected_model=seat.get("expected_model"))
+            return graph
 
         @router.post("/{pid}/rename", status_code=202)
         async def rename(pid: str, http: Request):
@@ -2453,7 +2812,8 @@ class Autopilot:
                           for at, kind, text, task, role, severity, detail, provider, agent in db.execute(
                     "SELECT at,kind,text,task,role,severity,detail,provider,agent FROM autopilot_events WHERE project=? "
                     "ORDER BY at DESC LIMIT 300", (pid,))]
-            return project | {"events": events, "effective": self.effective(project)}
+            return project | {"events": events, "effective": self.effective(project), "activity": self.activity(project),
+                              "timing": self.time_view(project)}
 
         def queue(pid, kind, body):
             project = self.load(pid)
@@ -2490,7 +2850,7 @@ class Autopilot:
         @router.post("/{pid}/control", status_code=202)
         async def control(pid: str, http: Request):
             body = await parse(http, Control)
-            return queue(pid, "control", body.model_dump())
+            return queue(pid, "control", body.model_dump(exclude_unset=True))
 
         @router.post("/{pid}/feedback", status_code=202)
         async def feedback(pid: str, http: Request):
@@ -2542,8 +2902,10 @@ def agent_graph(project, now):
         role_key = (e.get("role"), e.get("task") if e.get("role") in {"worker", "troubleshooter", "reviewer"} else None)
         if finished or e.get("replaced_by") or latest.get(role_key) != sid or (task and task["status"] in {"done", "skipped", "failed"}):
             return "historical"
-        if (task and task["status"] in {"ci", "merging", "review"}) or project["status"] in {"awaiting_approval", "answering"}:
-            return "waiting"
+        if task and task["status"] in {"ci", "merging"}:
+            return "waiting_ci"
+        if (task and task["status"] == "review") or project["status"] in {"awaiting_approval", "answering"}:
+            return "waiting_owner"
         return "idle"
 
     for sid, e in threads.items():

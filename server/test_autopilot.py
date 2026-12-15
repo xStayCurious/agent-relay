@@ -79,8 +79,11 @@ class FakeGitHub(GitHub):
             return dict(self.info, full_name=path[7:])
         if "/git/ref/heads/" in path:
             branch = path.split("/heads/")[1]
-            return {"object": {"sha": next((f"{i:040x}" for i in reversed(range(len(self.commits)))
-                                            if self.commits[i][1] == branch), "f"*40)}}
+            found = next((f"{i:040x}" for i in reversed(range(len(self.commits))) if self.commits[i][1] == branch), None)
+            if found is None and branch.startswith("agent/"):
+                from autopilot import GitHubError
+                raise GitHubError(404, f"GitHub 404 on GET {path}: Not Found", f"GET {path}")
+            return {"object": {"sha": found or "f"*40}}
         if "/actions/workflows" in path:
             return {"workflows": [{"path": WORKFLOW, "name": "Build", "state": "active"}]}
         if "/contents/" in path:

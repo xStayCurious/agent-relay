@@ -81,8 +81,9 @@ def test_claude_develops_and_codex_reviews(tmp_path):
         # Claude wrote both tasks and fixed the failed build in its own session; Codex planned and reviewed.
         assert len(claude.calls) == 3 and claude.calls[0]["effort"] == "high"
         fix = next(c for c in claude.calls if "CI build failed" in c["prompt"])
-        # The troubleshooter seat has its own (default) model; Claude resumes the session with it.
-        assert fix["session"] is not None and fix["model"] is None
+        # The troubleshooter seat has its own (default) model, so it gets a new session with transferred context
+        # rather than resuming the worker's Sonnet session.
+        assert fix["session"] is None and fix["model"] is None and "Earlier attempt on this task" in fix["prompt"]
         assert all(c["model"] == "sonnet" for c in claude.calls if c is not fix)
         assert sum("You review a pull request" in p for _, _, p in codex.prompts) == 2
         assert all("Claude Code session" in pr["body"] for pr in github.prs.values())
