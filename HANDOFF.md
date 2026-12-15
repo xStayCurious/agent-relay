@@ -1,5 +1,20 @@
 # Resume here
 
+## Pegs and Jokers resilience · PR #24 (December 15, 2026)
+
+Fixes from physical testing, tested with fakes (`server/test_resilience.py`, full suite green); no live run:
+- **GitHub outages:** classified, sanitized errors; bounded GET retries with jitter; Retry-After and rate-limit
+  headers; blob cache by repository and SHA; automatic project recovery with `retry_at`; and reconciliation of
+  interrupted writes, with no repeated agent turns.
+- **Time:** per-state buckets; independent development-hours and agent-minutes budgets. Paused time, time waiting for
+  the owner and recovery time are not counted. Older projects count only from the upgrade.
+- **Models:** the sonnet → opus display had three possible causes: Claude resumed the old session after a model
+  change; a stale confirmed model was shown next to the new request; or a provider fallback. Every model change now
+  starts a new session. Claude mismatches and fallbacks hold the role until the owner decides. The graph shows the
+  next model separately.
+- **Status:** `activity` separates the owner, recovery, agent, CI and blocked states. Android shows
+  "Waiting on you" only for `owner`.
+
 ## Multi-provider agents · issue #25 (December 15, 2026)
 
 Roles by owner direction: Claude is lead backend engineer with final integration authority on

@@ -13,6 +13,18 @@ agentrelay-role@claude.service`, then step 4. The Claude CLI and its sign-in (st
 carry Claude model discovery; without them the app lists only Claude's documented aliases. Step 4 also installs PyYAML
 in the relay image, which the repository check uses to read workflow triggers.
 
+**Upgrading for the resilience fixes (GitHub recovery, time budgets, model checks):**
+1. Pause the project.
+2. Run step 1.
+3. Rebuild the relay with step 4.
+4. Install the APK.
+5. Resume.
+
+Role files, the Claude CLI and sign-ins are unchanged. A project's earlier time shows as untracked and does not count
+against its budget, so a project paused at its time limit can continue. Set **Agent minutes** in the project's
+Settings to cap provider execution separately. If a Claude role is held for a model mismatch, change its model in
+Settings or tap **Resume** to accept the model that ran.
+
 **Existing repositories:** the Projects token needs, for each repository the relay works in:
 - Contents: Read and write;
 - Pull requests: Read and write;

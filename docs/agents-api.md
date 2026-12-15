@@ -212,6 +212,47 @@ These are real, recorded agent sessions only. Provider-internal subagents are ne
 - An agent with `id` starting `pending:` is a session that is starting and has no provider ID yet.
 - `overrides` repeats the current failover assignments.
 
+## Recovery, activity, time and model checks
+
+**GitHub failures.** Errors read `GitHub {code} on {METHOD path}: …` or `GitHub unreachable on {op}: {kind} failure, …`.
+Kinds: `dns`, `tls`, `timeout`, `connection`, `rate_limit` (429, or 403 with no remaining quota; waits for Retry-After or
+X-RateLimit-Reset), `server` (500–504) and `http`. Only the first six are transient.
+- Reads (GET) retry inline up to 4 times with exponential backoff and jitter, waiting at most 30 s per attempt.
+  Immutable blobs are cached by repository and SHA.
+- A transient failure at a step keeps the project `running` and sets `recovery`:
+  `{since, attempts, kind, operation, error, last_at, next_at, reconciling}`. `retry_at` is the next attempt
+  (30 s doubling to 15 min, with jitter). After 6 hours the project blocks with the details.
+- Writes are recorded in `flight` before they start. After a lost answer the relay reconciles first: it reuses a
+  commit whose message carries the task marker and an open pull request for the branch, so nothing is duplicated
+  and no new agent turn runs.
+
+**`activity`** (summary and detail): `{kind, label, detail, next_at}`. Kinds:
+- `owner`: the only kind that means "Waiting on you"; `detail` says what is needed;
+- `blocked`, `paused`, `stopped`, `done`;
+- `recovering` (reconnecting to GitHub, with `next_at`), `retrying`, `queued` (provider capacity);
+- `agent` (a provider turn is running), `ci` (waiting for CI or merging), `working` (relay orchestration).
+
+**`timing`** (summary and detail), in seconds:
+- `lifetime`;
+- `development` = `agent_wall` + `ci` + `orchestration`, which the Max development hours (`max_hours`) budget counts;
+- `agent_execution`: provider turn time from usage, which the optional `max_agent_minutes` budget counts;
+- not counted: `owner`, `paused`, `recovery`, `provider_queue`, `idle`;
+- `untracked`: time before tracking began on an older project; also not counted;
+- `tracked_since`, `state`, `budgets {development_hours, agent_minutes}`.
+
+Limits are checked between steps, never mid-turn, and the pause reason gives the breakdown. `POST /projects` accepts
+`max_agent_minutes` (> 0). Control accepts `max_agent_minutes`, where `0` clears it; fields left out are unchanged.
+
+**Models.**
+- Any change of model for a role starts a new session with transferred context, for both providers.
+- Claude turn records add `configured_model`, `confirmed_model`, `fallbacks` and
+  `model_check` (`match`, `mismatch`, `fallback`, `accepted` or `unverified`).
+- On a mismatch or fallback in a new session, `model_holds[role]` stops further turns for that role until the owner
+  changes the model or taps Resume. Resume records the pair in `model_accepted`.
+- In `GET /projects/{id}/agents`, current agents add `next_provider`, `next_model` and `next_expected_model`; `model`
+  and `confirmed` describe the last turn.
+- Graph state `waiting` is split into `waiting_ci` and `waiting_owner`.
+
 ## Activity and events
 
 Each `GET /projects/{id}` event, and each `GET /projects/{id}/activity` turn, gains these fields:
