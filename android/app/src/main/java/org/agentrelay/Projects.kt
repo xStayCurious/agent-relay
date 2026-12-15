@@ -41,6 +41,7 @@ internal fun NewProjectScreen(model: WorkspaceModel, created: (String) -> Unit, 
     var autonomy by rememberSaveable { mutableStateOf("milestones") }
     var iterations by rememberSaveable { mutableStateOf("10") }
     var hours by rememberSaveable { mutableStateOf("8") }
+    var agentMinutes by rememberSaveable { mutableStateOf("") }
     var owner by rememberSaveable { mutableStateOf("") }
     var private by rememberSaveable { mutableStateOf(true) }
     var delivery by rememberSaveable { mutableStateOf("relay") }
@@ -159,7 +160,8 @@ internal fun NewProjectScreen(model: WorkspaceModel, created: (String) -> Unit, 
         Panel(Modifier.fillMaxWidth()) { EffectiveAgentsView(preview, previewNote) }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedTextField(iterations, { iterations = it.filter(Char::isDigit).take(2) }, label = { Text("Max iterations") }, singleLine = true, modifier = Modifier.weight(1f))
-            OutlinedTextField(hours, { hours = it.filter { c -> c.isDigit() || c == '.' }.take(4) }, label = { Text("Max hours") }, singleLine = true, modifier = Modifier.weight(1f))
+            OutlinedTextField(hours, { hours = it.filter { c -> c.isDigit() || c == '.' }.take(4) }, label = { Text("Development hours") }, singleLine = true, modifier = Modifier.weight(1f))
+            OutlinedTextField(agentMinutes, { agentMinutes = it.filter { c -> c.isDigit() || c == '.' }.take(5) }, label = { Text("Agent minutes") }, singleLine = true, modifier = Modifier.weight(1f))
         }
         if (error.isNotBlank()) Text(error, color = MaterialTheme.colorScheme.error)
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -174,6 +176,7 @@ internal fun NewProjectScreen(model: WorkspaceModel, created: (String) -> Unit, 
                                 .put("delivery", delivery).put("planning", planning).put("autonomy", autonomy)
                                 .put("max_iterations", (iterations.toIntOrNull() ?: 10).coerceIn(1, 60))
                                 .put("max_hours", (hours.toDoubleOrNull() ?: 8.0).coerceIn(0.5, 72.0))
+                                .apply { agentMinutes.toDoubleOrNull()?.let { put("max_agent_minutes", it.coerceIn(1.0, 4320.0)) } }
                                 .put("private", private)
                             if (existing) body.put("repository", repository) else if (owner.isNotBlank()) body.put("github_owner", owner)
                             val config = JSONObject()

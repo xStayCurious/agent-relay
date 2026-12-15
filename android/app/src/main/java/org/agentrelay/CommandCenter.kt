@@ -33,7 +33,7 @@ import org.json.JSONObject
 @Composable
 private fun toneColor(t: Tone): Color = when (t) {
     Tone.Active -> palette.info; Tone.Waiting -> palette.warning; Tone.Blocked -> palette.danger
-    Tone.Done -> palette.success; Tone.Idle -> palette.idle
+    Tone.Done -> palette.success; Tone.Idle -> palette.idle; Tone.Ci, Tone.Auto -> palette.info
 }
 
 @Composable
@@ -84,9 +84,9 @@ internal fun ProjectsScreen(model: WorkspaceModel, open: (String) -> Unit, creat
         val d = data ?: return@Column
         val list = d.optJSONArray("projects").objs()
         // Fleet summary across projects: only counted from relay records.
-        val running = list.count { projectTone(it.str("status")) == Tone.Active }
-        val waiting = list.count { projectTone(it.str("status")) == Tone.Waiting || it.optInt("pending_approvals") > 0 }
-        val blocked = list.count { projectTone(it.str("status")) == Tone.Blocked }
+        val running = list.count { activityTone(it) in setOf(Tone.Active, Tone.Ci, Tone.Auto) }
+        val waiting = list.count { activityTone(it) == Tone.Waiting }
+        val blocked = list.count { activityTone(it) == Tone.Blocked }
         val usage = usageOf(limits?.optJSONObject("totals"))
         Panel(Modifier.fillMaxWidth()) {
             Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
@@ -123,7 +123,7 @@ internal fun ProjectsScreen(model: WorkspaceModel, open: (String) -> Unit, creat
 private fun ProjectCard(s: JSONObject, name: String, modifier: Modifier, open: () -> Unit) {
     val p = palette
     val status = s.str("status")
-    val tone = projectTone(status)
+    val tone = activityTone(s)
     val counts = s.optJSONObject("tasks")
     fun n(k: String) = counts?.optInt(k) ?: 0
     val total = counts?.keys()?.asSequence()?.sumOf { counts.optInt(it) } ?: 0
@@ -331,7 +331,7 @@ private fun Header(pr: JSONObject, name: String, back: () -> Unit, note: String,
     val p = palette
     val context = LocalContext.current
     val status = pr.str("status")
-    val tone = projectTone(status)
+    val tone = activityTone(pr)
     Column(Modifier.fillMaxWidth().background(p.bg).padding(horizontal = dens.pad + 2.dp, vertical = dens.row),
         verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -341,7 +341,8 @@ private fun Header(pr: JSONObject, name: String, back: () -> Unit, note: String,
                 Text(name, style = MaterialTheme.typography.titleLarge, modifier = if (rename == null) Modifier else Modifier.clickable(onClickLabel = "Edit project display name", onClick = rename))
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     StatusDot(toneColor(tone), pulsing = tone == Tone.Active && pr.optJSONObject("active") != null)
-                    Text(PROJECT_STATUS[status] ?: status, style = MaterialTheme.typography.labelMedium, color = toneColor(tone))
+                    Text(pr.optJSONObject("activity")?.strOrNull("label") ?: PROJECT_STATUS[status] ?: status,
+                        style = MaterialTheme.typography.labelMedium, color = toneColor(tone))
                     pr.strOrNull("repository")?.let { repo ->
                         Text("GitHub ↗", style = MaterialTheme.typography.labelSmall.copy(fontFamily = Mono), color = p.faint,
                             maxLines = 1, overflow = TextOverflow.Ellipsis,
@@ -368,6 +369,8 @@ private fun Header(pr: JSONObject, name: String, back: () -> Unit, note: String,
         }
         if (pr.str("reason").isNotBlank() && status in setOf("paused", "blocked", "stopped", "done", "uncertain")) {
             Text(pr.str("reason"), style = MaterialTheme.typography.bodySmall, color = if (tone == Tone.Blocked) p.danger else p.muted)
+        } else activityLine(pr)?.let { line ->
+            Text(line, style = MaterialTheme.typography.bodySmall, color = if (tone == Tone.Waiting) p.warning else p.muted)
         }
         if (note.isNotBlank()) Text(note, style = MaterialTheme.typography.labelSmall, color = p.accent)
         if (error.isNotBlank()) Text(error, style = MaterialTheme.typography.labelSmall, color = p.danger)
@@ -414,9 +417,13 @@ private fun OverviewTab(model: WorkspaceModel, pr: JSONObject, activity: JSONObj
                     }
                 }
             }
-            val elapsed = nowSeconds() - pr.optDouble("started_at", nowSeconds())
             val maxH = pr.optDouble("max_hours", 8.0)
-            LimitRow("Time", "${duration(elapsed)} of ${maxH.toInt()}h", (elapsed / (maxH * 3600)).toFloat())
+            val dev = pr.optJSONObject("timing")?.dbl("development")
+            if (dev != null) LimitRow("Development time", "${duration(dev)} of ${maxH}h", (dev / (maxH * 3600)).toFloat())
+            else {
+                val elapsed = nowSeconds() - pr.optDouble("started_at", nowSeconds())
+                LimitRow("Time", "${duration(elapsed)} of ${maxH.toInt()}h", (elapsed / (maxH * 3600)).toFloat())
+            }
             LimitRow("Iterations", "${pr.optInt("iterations")} of ${pr.optInt("max_iterations")}",
                 pr.optInt("iterations").toFloat() / pr.optInt("max_iterations").coerceAtLeast(1))
         }
@@ -425,7 +432,7 @@ private fun OverviewTab(model: WorkspaceModel, pr: JSONObject, activity: JSONObj
             Panel(m) {
                 SectionLabel("Team") { Text("Agents ›", style = MaterialTheme.typography.labelSmall, color = p.accent, modifier = Modifier.clickable { openTab("agents") }) }
                 Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                    listOf(Tone.Active, Tone.Idle, Tone.Waiting, Tone.Blocked).forEach { t ->
+                    listOf(Tone.Active, Tone.Ci, Tone.Waiting, Tone.Blocked).forEach { t ->
                         Stat("${agents.count { it.tone == t }}", toneLabel(t).lowercase(), color = if (agents.any { it.tone == t } && t != Tone.Idle) toneColor(t) else p.text)
                     }
                 }
@@ -582,7 +589,7 @@ private fun AgentLine(a: Agent, pr: JSONObject, onClick: () -> Unit) {
         Column(Modifier.weight(1f)) {
             Text(Roles.label(a.role) + (task?.let { " · " + it.str("title") } ?: ""), style = MaterialTheme.typography.labelLarge,
                 maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text(modelLabel(a.model, a.source) + (a.confirmed?.let { " → $it" } ?: ""), style = MaterialTheme.typography.labelSmall,
+            Text(agentModelLine(a), style = MaterialTheme.typography.labelSmall,
                 color = p.faint, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         StatusDot(toneColor(a.tone), pulsing = a.tone == Tone.Active, size = 7.dp)
@@ -1120,8 +1127,10 @@ private fun ResourcesTab(pr: JSONObject, activity: JSONObject?, limits: JSONObje
         Panel(Modifier.fillMaxWidth()) {
             SectionLabel("Limits and budgets")
             LimitRow("Iterations", "${pr.optInt("iterations")} / ${pr.optInt("max_iterations")}", pr.optInt("iterations").toFloat() / pr.optInt("max_iterations").coerceAtLeast(1))
-            val elapsed = nowSeconds() - pr.optDouble("started_at", nowSeconds())
-            LimitRow("Time", "${duration(elapsed)} / ${pr.optDouble("max_hours", 8.0).toInt()}h", (elapsed / (pr.optDouble("max_hours", 8.0) * 3600)).toFloat())
+            if (pr.has("timing")) TimeBreakdown(pr) else {
+                val elapsed = nowSeconds() - pr.optDouble("started_at", nowSeconds())
+                LimitRow("Time", "${duration(elapsed)} / ${pr.optDouble("max_hours", 8.0).toInt()}h", (elapsed / (pr.optDouble("max_hours", 8.0) * 3600)).toFloat())
+            }
             budgets?.let { b ->
                 b.optInt("max_turns").takeIf { it > 0 }?.let { LimitRow("Turns", "${usage.turns} / $it", usage.turns.toFloat() / it) }
                 b.optLong("max_tokens").takeIf { it > 0 }?.let { LimitRow("Tokens", "${compactNumber(usage.tokens)} / ${compactNumber(it)}", usage.tokens.toFloat() / it) }
@@ -1242,11 +1251,15 @@ private fun ProjectSettingsTab(model: WorkspaceModel, pr: JSONObject, send: (Str
             SectionLabel("Run limits and autonomy")
             var iterations by remember { mutableStateOf(pr.optInt("max_iterations").toString()) }
             var hours by remember { mutableStateOf(pr.optDouble("max_hours", 8.0).toString()) }
+            var agentMinutes by remember { mutableStateOf(pr.dbl("max_agent_minutes")?.toString() ?: "") }
             var autonomy by remember { mutableStateOf(pr.str("autonomy")) }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(iterations, { iterations = it.filter(Char::isDigit).take(2) }, label = { Text("Max iterations") }, singleLine = true, modifier = Modifier.weight(1f))
-                OutlinedTextField(hours, { hours = it.filter { c -> c.isDigit() || c == '.' }.take(4) }, label = { Text("Hours from now") }, singleLine = true, modifier = Modifier.weight(1f))
+                OutlinedTextField(hours, { hours = it.filter { c -> c.isDigit() || c == '.' }.take(4) }, label = { Text("Development hours") }, singleLine = true, modifier = Modifier.weight(1f))
+                OutlinedTextField(agentMinutes, { agentMinutes = it.filter { c -> c.isDigit() || c == '.' }.take(5) }, label = { Text("Agent minutes") }, singleLine = true, modifier = Modifier.weight(1f))
             }
+            Text("Development hours count relay work, agent turns and CI, not paused time or time waiting for you. Agent minutes count provider execution; blank means no limit.",
+                style = MaterialTheme.typography.labelSmall, color = p.faint)
             FilterRow(listOf("every_task", "milestones", "autonomous", "notify"), autonomy,
                 { mapOf("every_task" to "Every task", "milestones" to "Milestones", "autonomous" to "Autonomous", "notify" to "Only notify")[it] ?: it },
                 { p.accent }) { autonomy = it }
@@ -1255,7 +1268,8 @@ private fun ProjectSettingsTab(model: WorkspaceModel, pr: JSONObject, send: (Str
                 style = MaterialTheme.typography.labelSmall, color = p.faint)
             PrimaryButton("Save limits", enabled = pr.str("status") != "uncertain") {
                 send("/control", JSONObject().put("action", action).put("max_iterations", (iterations.toIntOrNull() ?: 10).coerceIn(1, 60))
-                    .put("max_hours", (hours.toDoubleOrNull() ?: 8.0).coerceIn(0.5, 72.0)).put("autonomy", autonomy), "Limits updated.")
+                    .put("max_hours", (hours.toDoubleOrNull() ?: 8.0).coerceIn(0.5, 72.0)).put("autonomy", autonomy)
+                    .put("max_agent_minutes", agentMinutes.toDoubleOrNull()?.coerceIn(1.0, 4320.0) ?: 0.0), "Limits updated.")
             }
         }
         pr.optJSONObject("repo_check")?.let { check -> Panel(Modifier.fillMaxWidth()) { RepositoryCheckView(check) } }

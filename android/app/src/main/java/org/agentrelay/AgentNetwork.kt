@@ -103,6 +103,7 @@ internal fun AgentNetwork(project: JSONObject, agents: List<Agent>, snapshot: JS
                             Tone.Waiting -> p.warning
                             Tone.Done -> p.success
                             Tone.Idle -> p.muted
+                            Tone.Ci, Tone.Auto -> p.info
                         }
                         val children = agents.count { it.parent == a.id }
                         Column(

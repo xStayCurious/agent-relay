@@ -27,7 +27,8 @@ internal val PROJECT_STATUS = mapOf(
     "uncertain" to "Needs inspection", "stopped" to "Stopped", "done" to "Done",
 )
 
-internal enum class Tone { Active, Waiting, Blocked, Idle, Done }
+/** Waiting means the owner is needed; Ci and Auto are waits the relay handles itself. */
+internal enum class Tone { Active, Waiting, Blocked, Idle, Done, Ci, Auto }
 
 internal fun projectTone(status: String) = when (status) {
     "checking_repo", "adding_ci", "interviewing", "planning", "creating_repo", "running" -> Tone.Active
@@ -90,7 +91,7 @@ internal data class Agent(
     val effortApplied: Boolean? = null, val instructions: String? = null,
     val session: String? = id, val execution: String? = null,
     val history: List<String> = emptyList(), val replacedBy: String? = null,
-
+    val nextModel: String? = null, val nextExpected: String? = null, val nextKnown: Boolean = false,
 )
 
 /** Agents genuinely known to AgentRelay: recorded threads, plus sessions referenced by older data and the live turn. */
@@ -109,7 +110,8 @@ internal fun agentsOf(project: JSONObject, snapshot: JSONObject? = null): List<A
             if (inputs != null && outputs != null) (inputs + outputs).toLong() else null,
             when (state) {
                 "running" -> Tone.Active
-                "waiting" -> Tone.Waiting
+                "waiting_ci" -> Tone.Ci
+                "waiting_owner", "waiting" -> Tone.Waiting
                 "failed" -> Tone.Blocked
                 "historical" -> if (record.strOrNull("replaced_by") == null) Tone.Done else Tone.Idle
                 else -> Tone.Idle
@@ -120,6 +122,8 @@ internal fun agentsOf(project: JSONObject, snapshot: JSONObject? = null): List<A
             instructions = record.strOrNull("instructions"), session = record.strOrNull("session"),
             execution = record.strOrNull("execution"), history = record.optJSONArray("tasks").strs(),
             replacedBy = record.strOrNull("replaced_by"),
+            nextModel = record.strOrNull("next_model"), nextExpected = record.strOrNull("next_expected_model"),
+            nextKnown = record.has("next_provider"),
         )
     }
 
@@ -134,7 +138,7 @@ internal fun agentsOf(project: JSONObject, snapshot: JSONObject? = null): List<A
             Tone.Waiting -> Tone.Waiting; Tone.Blocked -> Tone.Blocked; Tone.Done -> Tone.Done; else -> Tone.Idle
         }
         return when (tasks[task]?.str("status")) {
-            "done", "skipped" -> Tone.Done; "failed" -> Tone.Blocked; "review" -> Tone.Waiting; else -> Tone.Idle
+            "done", "skipped" -> Tone.Done; "failed" -> Tone.Blocked; "review" -> Tone.Waiting; "ci", "merging" -> Tone.Ci; else -> Tone.Idle
         }
     }
     val out = ArrayList<Agent>()
@@ -178,6 +182,15 @@ internal fun agentsOf(project: JSONObject, snapshot: JSONObject? = null): List<A
 
 internal fun toneLabel(t: Tone) = when (t) {
     Tone.Active -> "Working"; Tone.Waiting -> "Waiting on you"; Tone.Blocked -> "Blocked"; Tone.Idle -> "Idle"; Tone.Done -> "Finished"
+    Tone.Ci -> "Waiting for CI"; Tone.Auto -> "Retrying automatically"
+}
+
+/** The last turn's requested and confirmed models, then what the next turn will request when it differs. */
+internal fun agentModelLine(a: Agent): String {
+    val last = "last: " + modelLabel(a.model, a.source) + (a.confirmed?.let { " ran $it" } ?: "")
+    if (!a.nextKnown || !a.current) return last
+    val next = (a.nextModel ?: "default") + (a.nextExpected?.takeIf { it != a.nextModel }?.let { " → $it" } ?: "")
+    return if (a.nextModel == a.model) last else "$last · next: $next"
 }
 
 internal fun modelLabel(model: String?, source: String) = when {
