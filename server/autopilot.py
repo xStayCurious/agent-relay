@@ -504,6 +504,7 @@ class Autopilot:
         self.health, self.observed = {}, {}
         self.backoff = backoff
         self.worker = None
+        self.steps, self.lanes = {}, {}
         self.wake = asyncio.Event()
         self.quota = None
 
@@ -594,34 +595,46 @@ class Autopilot:
         self.worker = asyncio.create_task(self.run())
 
     async def close(self):
-        if self.worker is not None:
-            self.worker.cancel()
+        tasks = [t for t in [self.worker, *self.steps.values()] if t is not None]
+        for task in tasks:
+            task.cancel()
+        for task in tasks:
             with suppress(asyncio.CancelledError):
-                await self.worker
+                await task
 
     async def run(self):
+        """Each project advances in its own step task, so projects on different providers run concurrently.
+        A provider lane runs one turn at a time; owner commands apply to a project only between its steps."""
         while True:
-            self.apply_commands()
+            self.apply_commands(busy=set(self.steps))
             for summary in self.all():
-                self.apply_commands()  # owner actions take effect between steps, never mid-step
-                project = self.load(summary["id"])
+                pid = summary["id"]
+                if pid in self.steps:
+                    continue
+                self.apply_commands(busy=set(self.steps))
+                project = self.load(pid)
                 if project["status"] in self.ACTIVE and project.get("retry_at", 0) <= self.clock():
-                    try:
-                        await self.step(project)
-                        if project.get("failures"):
-                            project["failures"] = 0
-                            self.save(project)
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception as exc:  # keep the loop alive; record, back off, and stop repeating failures
-                        LOG.warning("Autopilot step failed project=%s error=%s", project["id"], type(exc).__name__)
-                        if project.get("flight"):
-                            self.pause(project, f"Check GitHub and Cloud before replacing this operation. {clip(exc, 250)}", "uncertain")
-                        else:
-                            self.pause(project, f"Check project settings and GitHub. {clip(exc, 250)}", "blocked")
+                    task = asyncio.create_task(self.advance(project))
+                    self.steps[pid] = task
+                    task.add_done_callback(lambda _, pid=pid: (self.steps.pop(pid, None), self.wake.set()))
             self.wake.clear()
             with suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(self.wake.wait(), self.poll)
+
+    async def advance(self, project):
+        try:
+            await self.step(project)
+            if project.get("failures"):
+                project["failures"] = 0
+                self.save(project)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # keep the loop alive; record, back off, and stop repeating failures
+            LOG.warning("Autopilot step failed project=%s error=%s", project["id"], type(exc).__name__)
+            if project.get("flight"):
+                self.pause(project, f"Check GitHub and Cloud before replacing this operation. {clip(exc, 250)}", "uncertain")
+            else:
+                self.pause(project, f"Check project settings and GitHub. {clip(exc, 250)}", "blocked")
 
     def retry(self, project, message, delay):
         project["retry_at"] = self.clock() + delay * self.backoff
@@ -710,6 +723,9 @@ class Autopilot:
             else:
                 self.pause(project, reason)
             return None
+        lane = self.lanes.setdefault(provider, asyncio.Lock())
+        if self.busy(project, provider):
+            return None
         health = self.health.get(provider) or {}
         if health.get("state") in {"exhausted", "signed_out", "unavailable"} and (health.get("resets_at") or 0) > self.clock():
             await self.unavailable(project, role, seat, health.get("reason") or health["state"], task)
@@ -728,12 +744,13 @@ class Autopilot:
             task["phase"] = role
         self.save(project)
         try:
-            outcome, thread = await self.ask(project, prompt, session, environment,
-                                             model if session is None or provider == "claude" else None,
-                                             provider=provider, effort=effort if seat["effort_applied"] else None)
-            result = (outcome.get("text") or "", thread)
-            record["outcome"] = "completed"
-            self.health[provider] = {"state": "ok", "since": self.clock(), "reason": None, "failures": 0}
+            async with lane:
+                outcome, thread = await self.ask(project, prompt, session, environment,
+                                                 model if session is None or provider == "claude" else None,
+                                                 provider=provider, effort=effort if seat["effort_applied"] else None)
+                result = (outcome.get("text") or "", thread)
+                record["outcome"] = "completed"
+                self.health[provider] = {"state": "ok", "since": self.clock(), "reason": None, "failures": 0}
         except NotSubmitted:
             project.pop("flight", None)
             record["outcome"] = "not_submitted"
@@ -759,6 +776,15 @@ class Autopilot:
             task.pop("phase", None)
         self.account(project, record, outcome, result[1] if result else (project.get("flight") or {}).get("thread"), task)
         return result
+
+    def busy(self, project, provider):
+        """Another project holds this provider's lane: try again shortly, quietly, without counting an attempt."""
+        if self.lanes.setdefault(provider, asyncio.Lock()).locked():
+            project["retry_at"], project["waiting_for"] = self.clock() + min(self.poll * 2, 15), provider
+            self.save(project)
+            return True
+        project.pop("waiting_for", None)
+        return False
 
     async def problem(self, project, role, seat, reason, task):
         """A definite provider failure: nothing was delivered. Retry, fail over, or ask the owner."""
@@ -1301,6 +1327,8 @@ class Autopilot:
             self.pause(project, f"The {role} uses Claude, which cannot push from Cloud. Switch the project to relay delivery "
                                 "or give this role a Codex agent.", "blocked")
             return
+        if self.busy(project, self.agent_for(project, role, task)["provider"]):
+            return
         if push:
             prompt += (f"Use the configured repository only. Commit exactly once on top of {previous}, "
                        f"include this exact standalone commit message line: {marker}\n"
@@ -1627,10 +1655,12 @@ class Autopilot:
         if kind == "feedback" and len(project["tasks"]) >= MAX_TASKS:
             raise HTTPException(409, "Backlog is full")
 
-    def apply_commands(self):
+    def apply_commands(self, busy=frozenset()):
         with connect(self.path) as db:
             rows = db.execute("SELECT id,project,kind,body FROM autopilot_commands ORDER BY id").fetchall()
         for cid, pid, kind, body in rows:
+            if pid in busy:
+                continue  # applied after that project's current step
             try:
                 project = self.load(pid)
                 self.check(project, kind, json.loads(body))

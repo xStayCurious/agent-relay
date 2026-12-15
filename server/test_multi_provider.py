@@ -7,7 +7,7 @@ from autopilot import Autopilot, agent_graph, clean_title
 from claude_local import arguments, parse
 from codex_cli import DirectProblem
 from main import create_app
-from test_autopilot import FakeCodex, FakeGitHub
+from test_autopilot import PLAN, FakeCodex, FakeGitHub
 from test_main import KEY, wait_for
 from test_phase2 import OWNER, OWNER_AUTH
 
@@ -36,7 +36,11 @@ class FakeClaude:
         self.calls.append({"session": session, "model": model, "effort": effort, "prompt": prompt})
         if self.quota:
             raise DirectProblem("quota")
-        if "CI build failed" in prompt:
+        if "Propose the development plan" in prompt:
+            text = json.dumps(PLAN)
+        elif "Decide what comes next" in prompt:
+            text = '{"add_tasks": [], "done": false}'
+        elif "CI build failed" in prompt:
             text = json.dumps({"summary": "Fixed", "edits": [{"path": "app/Main.kt", "old": "X", "new": "Y"}]})
         elif "developer agent" in prompt:
             name = "Split" if "Split bill" in prompt else "Main"
@@ -189,3 +193,31 @@ def test_claude_project_turn_runs_the_cli_without_tools(tmp_path, monkeypatch):
         "'modelUsage': {'claude-x': {'outputTokens': 2}}}))\n")
     out = asyncio.run(project_turn(fake_cli(tmp_path, script), None, "sonnet", "low", "Review this"))
     assert out["text"] == "ok" and out["session"] == SESSION and out["usage"]["input_tokens"] == 3
+
+
+def test_projects_on_different_providers_run_concurrently(tmp_path):
+    import asyncio
+
+    claude_done = asyncio.Event()
+
+    class SlowCodex(ReviewingCodex):
+        async def project_send(self, environment, session, model, prompt, remember):
+            if "developer agent" in prompt:
+                await asyncio.wait_for(claude_done.wait(), 5)  # holds the Codex lane until Claude has worked
+            return await super().project_send(environment, session, model, prompt, remember)
+
+    class SignalClaude(FakeClaude):
+        async def project_send(self, *args, **kwargs):
+            reply = await super().project_send(*args, **kwargs)
+            claude_done.set()
+            return reply
+
+    path = str(tmp_path / "relay.db")
+    codex, claude = SlowCodex(), SignalClaude()
+    pilot = Autopilot(path, codex, FakeGitHub(), claude=claude, poll=0.01, backoff=0)
+    with TestClient(create_app(path, KEY, owner_key=OWNER, autopilot=pilot)) as client:
+        _, first = start(client, {"manager_review": "end"})
+        wait_for(lambda: first()["tasks"] and first()["tasks"][0]["status"] == "working")  # Codex lane now held
+        _, second = start(client, {"manager_review": "end", "team": "claude"})
+        wait_for(lambda: claude.calls and first()["tasks"][0]["status"] != "todo")
+        assert claude_done.is_set()

@@ -1,5 +1,34 @@
 # Resume here
 
+## Multi-provider agents · issue #25 (December 15, 2026)
+
+Roles by owner direction: Claude is lead backend engineer with final integration authority on
+`feat/20-canonical-projects` (PR #24). Codex owns Android (`android/**`) on `feat/25-android-agents`,
+which Claude merges. The contract is [docs/agents-api.md](docs/agents-api.md); propose changes in #25.
+
+Done (backend, tested with fakes; no live provider run):
+- `server/claude_local.py`: tool-free `claude -p` project lane in the Claude role (stream-json; refuses tools,
+  MCP servers and API-key sources; reported model, per-turn usage, rate-limit events).
+- `server/autopilot.py`:
+  - per-role agent seats (provider, model, effort, instructions, fallback) from project, team and global settings;
+  - builtin and custom teams;
+  - provider health and failover (off, ask, automatic; at most 2 per task);
+  - interrupted Claude turns are released, not frozen;
+  - the agent graph route, rename, task-title cleanup, usage coverage and per-provider usage;
+  - concurrent projects across providers, with one turn per provider lane.
+- `server/test_multi_provider.py`:
+  - Claude develops and Codex reviews;
+  - quota failover with owner approval;
+  - stream refusal rules;
+  - concurrency;
+  - a CLI argv test.
+
+Next:
+1. Merge Codex's Android branch when it is ready, then produce one APK from the canonical branch.
+2. The owner runs the first mixed pilot. Use the `codex-claude-review` team on a disposable repository: it is the smallest Claude seat. Then try `claude-codex-review`.
+3. Run tasks in parallel inside one project. This needs per-task flight and active records, base-moved handling, and file ownership. Not started.
+4. Claude Cloud via GitHub completion reports stays out of scope: there is no result channel, see FEASIBILITY.md.
+
 ## Canonical Projects integration · issues #20 and #21
 
 Branch `feat/20-canonical-projects`, latest implementation `6db5df9` on consolidation

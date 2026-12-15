@@ -26,15 +26,17 @@ git fetch origin feat/20-canonical-projects || exit 1
 git checkout --detach "$release_commit" || exit 1
 ```
 
-## 3. Update the Codex role
+## 3. Update the provider roles
 
 Project turns use a separate role lane with a 30-minute limit. This lane is in the role code, which runs outside
-the container.
+the container. Both roles load the same files, so install them together.
 
 ```bash
-sudo install -o root -g root -m 0644 server/{codex_cli,direct,role_ipc,dispatch_contract}.py /opt/agentrelay/server/
+sudo install -o root -g root -m 0644 server/{codex_cli,claude_local,direct,role_ipc,dispatch_contract}.py /opt/agentrelay/server/
 sudo systemctl restart agentrelay-role@codex.service
 systemctl is-active agentrelay-role@codex.socket
+# Only if the Claude role is installed (Direct Claude):
+systemctl list-unit-files 'agentrelay-role@claude.socket' >/dev/null && sudo systemctl restart agentrelay-role@claude.service
 ```
 
 Direct chat continues to work as before. A Direct message to a conversation that a project turn is using is
@@ -147,7 +149,9 @@ Once that run works, use **Approve milestones** or **Autonomous** for later proj
   files or exact replacements. Larger repositories still work, but Codex only sees part of the source.
 - **Agent push:** experimental and unverified. It needs a Codex Cloud environment with push access, created by
   hand at chatgpt.com/codex/settings/environments. No supported headless way to create one exists.
-- **Concurrency:** one Codex project turn runs at a time, across all projects.
+- **Concurrency:** each provider runs one project turn at a time. Projects on different providers run at the
+  same time; a project waiting for a busy provider shows `waiting_for`. Tasks inside one project still run one
+  after another.
 - **Migration:** projects from the earlier experimental #22 tables are not migrated.
 
 ## Models, usage and budgets
@@ -173,6 +177,42 @@ can be changed separately.
 
 Usage, reroute notices and quota reads need the role files from step 3 of this revision. With older role files the
 app shows usage and quota as unavailable.
+
+## Claude agents (multi-provider)
+
+Claude can take any agent seat: manager, developer, troubleshooter or reviewer. Choose a team in Settings, or set a
+role's provider for one project. Teams that seat Claude are marked experimental until your first live pilot passes.
+
+How a Claude turn runs:
+
+- The relay sends the turn to the existing Claude role (`agentrelay-claude`, signed in with `claude auth login`).
+- The role runs the official `claude -p` locally on the Pi, in headless mode, with no built-in tools and no MCP servers. It is **not** a Claude Cloud session.
+- The role refuses the turn if the CLI reports any tool, an MCP server or an API-key credential source.
+- Claude returns the same JSON edits as Codex relay delivery. The relay applies them, opens the PR, waits for CI on the exact SHA and merges by your policy, exactly as for Codex.
+- Claude cannot push from Cloud, so a Claude developer needs relay delivery.
+
+What is reported for Claude:
+
+| Setting | Behaviour |
+| --- | --- |
+| Model | Sent with `--model` on every turn. A resumed Claude session can change model. |
+| Reasoning effort | Sent with `--effort` (low, medium, high, xhigh, max). Shown as sent; the CLI does not echo it back. |
+| Confirmed model | Taken from the result's per-model usage. |
+| Tokens | Reported per turn. |
+| Quota | Observed in turns (`rate_limit_event`). There is no standalone query, so it is as fresh as the last Claude turn. |
+
+**Failover.** Set a fallback for a role, for example a Claude developer that falls back to Codex. A turn can be refused because:
+- the usage limit is reached;
+- the CLI is signed out;
+- three turns in a row failed.
+
+In each case nothing was delivered. The project then either asks you (the default), moves the role automatically, or pauses, depending on the project's failover setting. The new provider starts a fresh session with a summary of the project. A task moves at most twice.
+
+**Setup:**
+1. Enable the Claude role as in [the Direct chat guide](direct-chat.md). Use the Claude Code CLI 2.1.347 or later; older versions may not accept `--tools ""` or `--effort`.
+2. Add `claude` to `AGENTRELAY_DIRECT_PROVIDERS`, and add the `compose.direct.claude.yaml` overlay in step 5.
+
+Claude Cloud sessions (claude.ai/code) are not used for projects. A queued Cloud message gives no completion result.
 
 ## Roll back
 
