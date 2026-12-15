@@ -19,6 +19,7 @@ internal fun JSONObject.dbl(key: String): Double? = if (has(key) && !isNull(key)
 internal fun nowSeconds() = System.currentTimeMillis() / 1000.0
 
 internal val PROJECT_STATUS = mapOf(
+    "checking_repo" to "Checking the repository", "adding_ci" to "Adding the CI workflow",
     "interviewing" to "Manager is reading the idea", "answering" to "Waiting for your answers",
     "planning" to "Manager is planning", "awaiting_approval" to "Waiting for your decision",
     "creating_repo" to "Creating the repository", "needs_environment" to "Needs a Codex environment",
@@ -29,7 +30,7 @@ internal val PROJECT_STATUS = mapOf(
 internal enum class Tone { Active, Waiting, Blocked, Idle, Done }
 
 internal fun projectTone(status: String) = when (status) {
-    "interviewing", "planning", "creating_repo", "running" -> Tone.Active
+    "checking_repo", "adding_ci", "interviewing", "planning", "creating_repo", "running" -> Tone.Active
     "answering", "awaiting_approval", "needs_environment" -> Tone.Waiting
     "blocked", "uncertain" -> Tone.Blocked
     "done" -> Tone.Done

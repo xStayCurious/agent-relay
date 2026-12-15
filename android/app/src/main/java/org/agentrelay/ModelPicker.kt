@@ -70,6 +70,7 @@ internal fun SeatEditor(
     inherited: String,
     providers: List<String>,
     issues: List<String> = emptyList(),
+    expected: String? = null,
     onChange: (JSONObject?) -> Unit,
 ) {
     val p = palette
@@ -100,7 +101,8 @@ internal fun SeatEditor(
 
     val summary = when {
         provider == null -> inherited
-        else -> listOfNotNull(Providers.label(provider), chosenModel ?: "provider default",
+        else -> listOfNotNull(Providers.label(provider),
+            (chosenModel ?: "provider default") + (expected?.takeIf { it != chosenModel }?.let { " → $it" } ?: ""),
             effort?.let { if (provider == "claude") "$it effort" else "effort $it not applied" }).joinToString(" · ")
     }
     Column(Modifier.fillMaxWidth()) {

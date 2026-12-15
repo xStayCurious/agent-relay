@@ -360,6 +360,9 @@ private fun Header(pr: JSONObject, name: String, back: () -> Unit, note: String,
                 QuietButton("❚❚ Pause") { send("/control", JSONObject().put("action", "pause"), "Pausing after the current step…") }
             }
             if (status != "stopped") QuietButton("■ Stop", tint = p.danger) { send("/control", JSONObject().put("action", "stop"), "Stopping after the current step…") }
+            if (pr.strOrNull("repository") != null && status in setOf("paused", "blocked", "stopped", "done", "awaiting_approval", "needs_environment")) {
+                QuietButton("↻ Re-check repository") { send("/control", JSONObject().put("action", "recheck"), "Checking the repository…") }
+            }
             if (status != "uncertain") QuietButton("✎ Feedback", onClick = feedback)
             QuietButton("⚙ Configure", onClick = configure)
         }
@@ -533,11 +536,16 @@ private fun NeedsYou(pr: JSONObject, send: (String, JSONObject, String) -> Unit)
                 style = MaterialTheme.typography.bodySmall, color = p.muted)
         }
     }
+    pr.optJSONObject("repo_check")?.takeIf { check ->
+        !check.optBoolean("ok") || pr.str("status") == "checking_repo" ||
+            pr.optJSONArray("approvals").objs().any { it.str("kind") == "add_workflow" && it.str("status") == "pending" }
+    }?.let { check -> Panel(Modifier.fillMaxWidth(), accent = if (check.optBoolean("ok")) p.warning else p.danger) { RepositoryCheckView(check) } }
     pr.optJSONArray("approvals").objs().filter { it.str("status") == "pending" }.forEach { a ->
         Panel(Modifier.fillMaxWidth(), accent = p.warning) {
             SectionLabel(when (a.str("kind")) {
                 "create_repo" -> "Create repository"; "use_repo" -> "Use repository"; "start_task" -> "Start task"
-                "merge" -> "Merge"; "environment" -> "Codex environment"; "failover" -> "Provider failover"; else -> "Decision"
+                "merge" -> "Merge"; "environment" -> "Codex environment"; "failover" -> "Provider failover"
+                "add_workflow" -> "Add CI workflow"; else -> "Decision"
             })
             Text(a.str("text"), style = MaterialTheme.typography.bodyMedium)
             if (a.str("kind") == "environment") {
@@ -1250,6 +1258,7 @@ private fun ProjectSettingsTab(model: WorkspaceModel, pr: JSONObject, send: (Str
                     .put("max_hours", (hours.toDoubleOrNull() ?: 8.0).coerceIn(0.5, 72.0)).put("autonomy", autonomy), "Limits updated.")
             }
         }
+        pr.optJSONObject("repo_check")?.let { check -> Panel(Modifier.fillMaxWidth()) { RepositoryCheckView(check) } }
         TeamSettings(model, pr) { send("/policy", it, "Team policy update queued.") }
         PolicyEditor(model, pr.optJSONObject("config") ?: JSONObject(), pr.optJSONObject("effective"), project = true) { body ->
             send("/policy", body, "Policy saved. Changed models apply from the next turn.")

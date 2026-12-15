@@ -76,14 +76,18 @@ internal fun PolicyEditor(model: WorkspaceModel, config: JSONObject, effective: 
         val prov = seat.nstr("provider") ?: return if (project) "Inherits the team and global defaults" else "Default team seat"
         if (seat.nstr("provider_source") == "project") return "Inherits the team and global defaults once saved"
         val from = when (seat.nstr("provider_source")) { "team" -> "team"; "global" -> "global"; else -> "default" }
-        return "Inherits ${Providers.label(prov)} · ${seat.nstr("model") ?: "provider default"} ($from)"
+        val expected = seat.nstr("expected_model")?.takeIf { it != seat.nstr("model") }?.let { " → $it" }.orEmpty()
+        return "Inherits ${Providers.label(prov)} · ${seat.nstr("model") ?: "provider default"}$expected ($from)"
     }
 
     Panel(Modifier.fillMaxWidth()) {
         SectionLabel(if (project) "Agents for this project" else "Default agents")
         Roles.all.forEach { role ->
+            val current = effective?.optJSONObject("agents")?.optJSONObject(role)
             SeatEditor(model, role, seats[role], inherited(role), providers,
-                problems.filter { it.nstr("role") == role }.map { it.str("message") }) { seats[role] = it }
+                problems.filter { it.nstr("role") == role }.map { it.str("message") },
+                expected = current?.takeIf { it.nstr("provider") == seats[role]?.nstr("provider") && it.nstr("model") == seats[role]?.nstr("model") }
+                    ?.nstr("expected_model")) { seats[role] = it }
         }
         Text("Each provider has its own model list and effort levels. Switching a role's provider restores that provider's earlier choice. " +
             "Claude applies the requested effort; Codex Cloud uses its own default effort. A changed model on a running project starts that agent's next turn in a new thread with a summary of the work so far.",

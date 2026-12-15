@@ -60,6 +60,25 @@ internal fun NewProjectScreen(model: WorkspaceModel, created: (String) -> Unit, 
     }
     val existing = mode != "new" && mode != "brainstorm"
     val seats = remember { mutableStateMapOf<String, JSONObject>() }
+    var repoReport by remember { mutableStateOf<JSONObject?>(null) }
+    var repoError by remember { mutableStateOf("") }
+    var checking by remember { mutableStateOf(false) }
+    var preview by remember { mutableStateOf<JSONObject?>(null) }
+    var previewNote by remember { mutableStateOf("") }
+    LaunchedEffect(team, seats.toMap().toString()) {
+        delay(400)
+        try {
+            val config = JSONObject()
+            if (team.isNotBlank()) config.put("team", team)
+            if (seats.isNotEmpty()) config.put("agents", JSONObject(seats.toMap()))
+            preview = optionalProjectRead { model.projects("/preview/agents", config) }?.optJSONObject("agents")
+            previewNote = if (preview == null) "Update the relay to preview the agents before starting." else ""
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            preview = null
+            previewNote = describe(e)
+        }
+    }
     var providers by remember { mutableStateOf(AGENT_PROVIDERS) }
     LaunchedEffect(Unit) {
         try {
@@ -75,7 +94,25 @@ internal fun NewProjectScreen(model: WorkspaceModel, created: (String) -> Unit, 
         Choice("Mode", listOf("new" to "New project", "existing" to "Continue existing", "feature" to "Implement feature",
             "bugfix" to "Fix bug", "audit" to "Audit & optimize", "brainstorm" to "Brainstorm & design"), mode) { mode = it }
         if (existing) {
-            OutlinedTextField(repository, { repository = it.trim() }, label = { Text("Repository (owner/name)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(repository, { repository = it.trim(); repoReport = null }, label = { Text("Repository (owner/name)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+            QuietButton(if (checking) "Checking…" else "Check repository", enabled = repository.contains('/') && !checking) {
+                scope.launch {
+                    checking = true
+                    repoError = ""
+                    try {
+                        repoReport = model.projects("/github/repository?name=" + java.net.URLEncoder.encode(repository, "UTF-8"), null, "GET")
+                    } catch (e: Exception) {
+                        if (e is CancellationException) throw e
+                        repoError = describe(e)
+                    } finally {
+                        checking = false
+                    }
+                }
+            }
+            if (repoError.isNotBlank()) Text(repoError, color = palette.danger, style = MaterialTheme.typography.labelSmall)
+            repoReport?.let { RepositoryCheckView(it) }
+            Text("The relay checks the repository again before the manager's first turn; nothing is written to it before you approve.",
+                style = MaterialTheme.typography.labelSmall, color = palette.faint)
         } else {
             OutlinedTextField(owner, { owner = it.trim() }, label = { Text("GitHub account or organization") }, singleLine = true,
                 placeholder = { Text(login.ifBlank { "token account" }) }, modifier = Modifier.fillMaxWidth())
@@ -119,6 +156,7 @@ internal fun NewProjectScreen(model: WorkspaceModel, created: (String) -> Unit, 
             Text("Each provider lists its own models and effort levels. Escalation, budgets and context limits follow your defaults and the policy preset; change them later in the project's Settings.",
                 style = MaterialTheme.typography.labelSmall, color = palette.faint)
         }
+        Panel(Modifier.fillMaxWidth()) { EffectiveAgentsView(preview, previewNote) }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedTextField(iterations, { iterations = it.filter(Char::isDigit).take(2) }, label = { Text("Max iterations") }, singleLine = true, modifier = Modifier.weight(1f))
             OutlinedTextField(hours, { hours = it.filter { c -> c.isDigit() || c == '.' }.take(4) }, label = { Text("Max hours") }, singleLine = true, modifier = Modifier.weight(1f))
