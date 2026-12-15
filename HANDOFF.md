@@ -31,6 +31,17 @@ Reconciled against the backend:
 - added the failover approval label, and starting/legacy flags for agents;
 - added per-provider turn budgets in Policy.
 
+Existing-repository onboarding (owner report: `xStayCurious/pegs-and-jokers` failed with "GitHub 404: Not Found"):
+- Cause: the task loop read `.github/workflows/build.yml` (only relay-created repositories have it), required the
+  default branch to be `main`, and required the repository's visibility to match the new-project switch.
+- Fix: `server/repo_check.py` runs a read-only check before planning; the repository's own CI is adopted, or an
+  owner-approved `agentrelay.yml` is added (a PR on protected branches); the default branch is used throughout. Errors
+  name the GitHub operation. Re-check repository or Resume recovers existing projects without recreating them.
+  Tests: `server/test_repo_onboarding.py`.
+- The Claude manager used `claude-opus-5-5` because no seat or team sets a model: `claude -p` without `--model` uses
+  Claude Code's default for the signed-in account. Seats now show `expected_model`, and new projects preview it.
+- Not verified live: the owner's token permissions and pegs-and-jokers' workflows are unknown here.
+
 Provider-specific model configuration (owner report on the d1e40a4 APK: a Claude role still listed Codex models):
 - Cause: global and project settings and the new-project screen used the Codex-only Direct catalog for every role.
 - Backend: one catalog per provider. Claude's comes from the CLI's `initialize` control request (models, resolved IDs,

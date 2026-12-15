@@ -10,7 +10,19 @@ Stored projects migrate in place: names, task titles, and "not recorded" for usa
 
 **Already upgraded to an earlier commit of this branch?** Run steps 0, 1 and 2, then `sudo systemctl restart
 agentrelay-role@claude.service`, then step 4. The Claude CLI and its sign-in (step 3) stay as they are. The role files
-carry Claude model discovery; without them the app lists only Claude's documented aliases.
+carry Claude model discovery; without them the app lists only Claude's documented aliases. Step 4 also installs PyYAML
+in the relay image, which the repository check uses to read workflow triggers.
+
+**Existing repositories:** the Projects token needs, for each repository the relay works in:
+- Contents: Read and write;
+- Pull requests: Read and write;
+- Issues: Read and write;
+- Actions: Read;
+- Metadata: Read.
+
+Adding the AgentRelay workflow also needs Workflows: Read and write; skip it if you add workflows yourself. A
+fine-grained token sees only the repositories listed under its Repository access. After the upgrade, open a blocked
+existing-repository project and tap **Re-check repository**.
 
 ## 0. Let the live project reach a quiet point
 

@@ -148,6 +148,34 @@ sends `models: null, efforts: null`, which also clears the project's legacy sing
  "team": "my-team", "failover": "ask"}
 ```
 
+## Existing repositories
+
+A project created with `repository` starts in `checking_repo`, before any manager turn:
+- Read-only checks: the token (`GET /user`), identity, visibility, archive state and the account's role (`GET /repos/{r}`),
+  the default branch head, the file tree (build detection: android, node, python, generic), and every active workflow
+  in `.github/workflows` with its triggers.
+- The CI gate is the first workflow that runs on push to `agent/**` branches or on pull requests into the default
+  branch; its artifacts are optional. Without one, an `add_workflow` approval proposes
+  `.github/workflows/agentrelay.yml` (status `adding_ci` once approved). A protected branch gets a pull request instead.
+- `project.repo_check`: `{ok, problems: [{code, operation, message, fix, blocking}], warnings, login, full_name, private,
+  default_branch, permissions, build, markers, files, top, workflows: [{path, state, events, push, pull_request,
+  paths_filtered, eligible, reason}], workflow, suggested_workflow: {path, build, summary, content}}`.
+  Problem codes: `token_invalid`, `token_forbidden`, `repo_inaccessible`, `repo_moved`, `archived`, `no_write_role`,
+  `branch_missing`, `tree_too_large`, `actions_unreadable`, `github_unreachable`.
+- `project.base_branch` (work, PRs and merges target it) and `project.ci` `{path, source, artifact}`.
+- `POST /projects/{id}/control {"action": "recheck"}` repeats the check from paused, blocked, stopped, done, awaiting
+  approval or needs-environment; it keeps tasks, sessions and usage. Resume does the same for projects with no CI record.
+- `GET /projects/github/repository?name=owner/repo` runs the same check before a project exists.
+- Every GitHub failure reads `GitHub {status} on {METHOD} {path}: {message}`, plus the permission GitHub reports the
+  token lacks.
+
+## Agent preview: `POST /projects/preview/agents`
+
+The body is a policy (`team`, `agents`, …). The answer is `{agents, team, issues, escalation}`. Each seat carries
+`expected_model`: what the requested model, or the provider default when none is set, resolves to in the provider's own
+list for this relay's account. It also carries `last_confirmed`, the model a completed turn reported. `effective` seats
+carry both as well.
+
 ## Agent instances: `GET /projects/{id}/agents`
 
 These are real, recorded agent sessions only. Provider-internal subagents are never listed.
