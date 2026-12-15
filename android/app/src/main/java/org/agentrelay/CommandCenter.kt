@@ -557,51 +557,31 @@ private fun AgentsTab(pr: JSONObject, activity: JSONObject?, inspect: (Agent) ->
     val p = palette
     val agents = agentsOf(pr)
     var showPast by rememberSaveable { mutableStateOf(false) }
-    val tasks = pr.optJSONArray("tasks").objs()
-    // Hierarchy: project → manager thread(s) → tasks → task agents. Built only from known threads.
-    val managers = agents.filter { it.role == "manager" }.sortedByDescending { if (it.current) 1 else 0 }
-    val shownManagers = if (showPast) managers else managers.filter { it.current || it.tone == Tone.Active }.ifEmpty { managers.take(1) }
-    val byTask = agents.filter { it.role != "manager" }.groupBy { it.task }
+    var network by rememberSaveable { mutableStateOf(true) }
+    val visible = agents.filter { showPast || it.current || it.tone == Tone.Active }
+    val branches = visible.groupBy { it.parent?.takeIf { parent -> visible.any { it.id == parent } } }
+    val visited = mutableSetOf<String>()
     val rows = ArrayList<TreeRow>()
-    rows += TreeRow(0, emptyList(), null, null, pr.str("title"))
-    val taskIds = tasks.map { it.str("id") }.filter { byTask[it] != null }
-    val rootChildren = shownManagers.size.coerceAtLeast(1)
-    shownManagers.forEachIndexed { i, m ->
-        val lastManager = i == rootChildren - 1
-        rows += TreeRow(1, listOf(lastManager), m, null, "")
-        if (m.current || shownManagers.size == 1) {
-            taskIds.forEachIndexed { j, tid ->
-                val lastTask = j == taskIds.size - 1
-                val title = tasks.first { it.str("id") == tid }.str("title")
-                rows += TreeRow(2, listOf(lastManager, lastTask), null, tid, title)
-                val list = byTask[tid].orEmpty().filter { showPast || it.current || it.tone == Tone.Active }.ifEmpty { byTask[tid].orEmpty().takeLast(1) }
-                list.forEachIndexed { k, a -> rows += TreeRow(3, listOf(lastManager, lastTask, k == list.size - 1), a, tid, "") }
-            }
+    fun add(a: Agent, ancestors: List<Boolean>) {
+        if (!visited.add(a.id)) return
+        rows += TreeRow(ancestors.size, ancestors, a, a.task, "")
+        branches[a.id].orEmpty().forEachIndexed { index, child ->
+            add(child, ancestors + (index == branches[a.id].orEmpty().lastIndex))
         }
     }
-    if (shownManagers.isEmpty()) {
-        byTask.values.flatten().forEach { a -> rows += TreeRow(1, listOf(false), a, a.task, "") }
-    }
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(dens.pad + 2.dp), verticalArrangement = Arrangement.spacedBy(dens.gap)) {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            Roles.all.forEach { r ->
-                Row(verticalAlignment = Alignment.CenterVertically) { RoleMark(r, 16.dp); Text(" " + Roles.label(r), style = MaterialTheme.typography.labelSmall, color = p.muted) }
-            }
+    branches[null].orEmpty().forEach { add(it, emptyList()) }
+    visible.forEach { add(it, emptyList()) }
+    Column(Modifier.fillMaxSize().padding(horizontal = dens.pad, vertical = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            FilterPill("Network", network) { network = true }
+            FilterPill("Tree", !network) { network = false }
+            FilterPill(if (showPast) "All sessions" else "Current sessions", showPast) { showPast = !showPast }
         }
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            FilterPill("Current", !showPast) { showPast = false }
-            FilterPill("All threads (${agents.size})", showPast) { showPast = true }
-        }
-        Panel(Modifier.fillMaxWidth().animateContentSize(), padding = 6.dp) {
-            if (agents.isEmpty()) Text("No agents yet. The manager starts when the project runs.", style = MaterialTheme.typography.bodySmall, color = p.muted,
-                modifier = Modifier.padding(6.dp))
+        if (network) AgentNetwork(pr, visible, inspect, Modifier.weight(1f))
+        else Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
+            if (rows.isEmpty()) Text("No agent sessions recorded yet.", color = p.muted)
             rows.forEach { row -> TreeLine(row, pr) { row.agent?.let(inspect) } }
-        }
-        Panel(Modifier.fillMaxWidth(), raised = true) {
-            Text("What is shown", style = MaterialTheme.typography.labelLarge)
-            Text("Each node is a Codex Cloud thread that AgentRelay started and recorded. Codex may run its own internal steps or " +
-                "subagents inside a thread; the provider does not expose them, so they are not shown. Nodes marked “not recorded” come " +
-                "from data saved before agent tracking existed.", style = MaterialTheme.typography.bodySmall, color = p.muted)
         }
     }
 }
@@ -706,28 +686,33 @@ private fun AgentDetail(pr: JSONObject, activity: JSONObject?, a: Agent, open: (
             Spacer(Modifier.width(10.dp))
             Column(Modifier.weight(1f)) {
                 Text(Roles.label(a.role) + " agent", style = MaterialTheme.typography.titleMedium)
-                Text(Providers.label("codex"), style = MaterialTheme.typography.labelMedium, color = Providers.color("codex"))
+                Text(Providers.label(a.provider), style = MaterialTheme.typography.labelMedium, color = Providers.color(a.provider))
             }
             Pill(toneLabel(a.tone), toneColor(a.tone))
         }
         Panel(Modifier.fillMaxWidth()) {
             KeyValue("Requested model", modelLabel(a.model, a.source), mono = true)
             KeyValue("Model source", a.source)
-            KeyValue("Confirmed model", a.confirmed ?: "Not reported by Codex", valueColor = if (a.confirmed == null) p.faint else p.success, mono = a.confirmed != null)
-            KeyValue("Reasoning effort", a.effort?.let { "$it requested · not applied (Codex Cloud CLI has no effort setting)" } ?: "Provider default")
+            KeyValue("Confirmed model", a.confirmed ?: "Not reported", valueColor = if (a.confirmed == null) p.faint else p.success, mono = a.confirmed != null)
+            KeyValue("Reasoning effort", a.effort?.let {
+                when (a.effortApplied) {
+                    true -> "$it · applied"
+                    false -> "$it · not applied"
+                    null -> "$it requested · application unconfirmed"
+                }
+            } ?: "Provider default")
             KeyValue("Thread", if (a.starting) "starting…" else a.id, mono = true)
             a.created?.let { KeyValue("Started", ago((it * 1000).toLong())) }
-            a.turns?.let { KeyValue("Turns", "$it · ${duration(a.seconds ?: 0.0)}") }
+            a.turns?.let { KeyValue("Turns", it.toString()) }
+            a.seconds?.let { KeyValue("Execution time", duration(it)) }
             KeyValue("Tokens", a.tokens?.let { "${compactNumber(it)} (provider-reported thread total)" } ?: "Not reported")
         }
         SectionLabel("Instructions")
-        Text(when (a.role) {
-            "manager" -> "Plans the project, asks clarifying questions, maintains the backlog and reviews progress after merges, as JSON decisions."
-            "worker" -> "Implements one task from pinned source files and returns new files or exact edits; never pushes, merges or deploys."
-            "troubleshooter" -> "Receives CI diagnostics or review notes and corrects the same task branch."
-            "reviewer" -> "Reviews the verified diff against the acceptance criteria before the merge policy applies."
-            else -> ""
-        }, style = MaterialTheme.typography.bodySmall, color = p.muted)
+        Text(a.instructions ?: "No agent-specific instructions recorded.", style = MaterialTheme.typography.bodySmall, color = p.muted)
+        all.firstOrNull { it.id == a.parent && it.id != a.id }?.let { parent ->
+            SectionLabel("Parent agent")
+            AgentLine(parent, pr) { open(parent) }
+        }
         if (tasks.isNotEmpty()) {
             SectionLabel("Task history")
             tasks.forEach { id -> pr.optJSONArray("tasks").objs().firstOrNull { it.str("id") == id }?.let { TaskNode(id, it.str("title"), pr) } }

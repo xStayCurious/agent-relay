@@ -85,7 +85,8 @@ internal data class Agent(
     val model: String?, val source: String, val effort: String?, val confirmed: String?,
     val turns: Int?, val seconds: Double?, val tokens: Long?, val tone: Tone,
     val created: Double?, val last: Double?, val recorded: Boolean, val starting: Boolean = false,
-    val current: Boolean = true,
+    val current: Boolean = true, val provider: String = "codex",
+    val effortApplied: Boolean? = null, val instructions: String? = null,
 )
 
 /** Agents genuinely known to AgentRelay: recorded threads, plus sessions referenced by older data and the live turn. */
@@ -116,6 +117,8 @@ internal fun agentsOf(project: JSONObject): List<Agent> {
             t.strOrNull("effort"), t.strOrNull("confirmed"), t.optInt("turns"), t.dbl("seconds"),
             totals?.let { it.optLong("input_tokens") + it.optLong("output_tokens") }, tone(id, role, task),
             t.dbl("created"), t.dbl("last"), recorded = true, current = current,
+            provider = t.strOrNull("provider") ?: "codex",
+            effortApplied = t.opt("effort_applied") as? Boolean, instructions = t.strOrNull("instructions"),
         )
     }
     val known = out.map { it.id }.toSet()
@@ -126,16 +129,16 @@ internal fun agentsOf(project: JSONObject): List<Agent> {
     tasks.values.forEach { task ->
         val s = task.strOrNull("session")
         if (s != null && s !in known && out.none { it.id == s }) {
-            out += Agent(s, "worker", task.str("id"), manager, null, "not recorded", null, null, null, null, null,
+            out += Agent(s, "worker", task.str("id"), null, null, "not recorded", null, null, null, null, null,
                 tone(s, "worker", task.str("id")), null, null, recorded = false)
         }
     }
     if (active != null && (active.strOrNull("thread") == null || out.none { it.id == active.str("thread") })) {
         out += Agent(
             active.strOrNull("thread") ?: "starting", active.str("role"), active.strOrNull("task"),
-            if (active.str("role") == "manager") null else manager, active.strOrNull("requested_model"),
+            null, active.strOrNull("requested_model"),
             active.strOrNull("model_source") ?: "provider default", active.strOrNull("requested_effort"), null,
-            null, null, null, Tone.Active, active.dbl("started"), null, recorded = false, starting = true,
+            null, null, null, Tone.Active, active.dbl("started"), null, recorded = false, starting = true, provider = active.strOrNull("provider") ?: "codex",
         )
     }
     return out
