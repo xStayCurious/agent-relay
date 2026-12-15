@@ -31,6 +31,18 @@ Reconciled against the backend:
 - added the failover approval label, and starting/legacy flags for agents;
 - added per-provider turn budgets in Policy.
 
+Provider-specific model configuration (owner report on the d1e40a4 APK: a Claude role still listed Codex models):
+- Cause: global and project settings and the new-project screen used the Codex-only Direct catalog for every role.
+- Backend: one catalog per provider. Claude's comes from the CLI's `initialize` control request (models, resolved IDs,
+  per-model efforts; no model call), Codex's from `model/list`; stale and documented-alias fallbacks are labelled.
+  Settings, teams, policies and new projects refuse cross-provider models and unlisted Claude efforts (422); dispatch
+  blocks a stale stored mismatch instead of sending it; a provider-rejected model blocks without substitution.
+  Global `agents` now outrank the default team (a project-picked team still outranks them). Tests:
+  `server/test_provider_models.py`.
+- Android: `ModelPicker.kt` (`SeatEditor`, `ProviderModelPicker`) in global defaults, project settings, reusable teams
+  and new projects; escalation names its provider. Direct Claude profiles were already provider-correct (model set in Claude).
+- Not verified on a device or against live providers.
+
 The Claude role now runs with self-update and telemetry off. The Pi procedure is [deploy/multi-provider-upgrade.md](deploy/multi-provider-upgrade.md): Claude CLI 2.1.347 for ARM64 from npm, hash-pinned, plus a DNS and memory drop-in.
 
 Next:

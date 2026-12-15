@@ -8,6 +8,10 @@ This upgrades a Pi that already runs Projects (see [projects-autopilot.md](proje
 
 Stored projects migrate in place: names, task titles, and "not recorded" for usage from before tracking. Run every block in one shell on the Pi.
 
+**Already upgraded to an earlier commit of this branch?** Run steps 0, 1 and 2, then `sudo systemctl restart
+agentrelay-role@claude.service`, then step 4. The Claude CLI and its sign-in (step 3) stay as they are. The role files
+carry Claude model discovery; without them the app lists only Claude's documented aliases.
+
 ## 0. Let the live project reach a quiet point
 
 In the app, tap **Pause** on the running project and wait until it shows **Paused**. A relay restart during a Codex
@@ -120,7 +124,11 @@ that the socket is owned by UID 10001 and that the role answers with its own UID
 
 Install the APK from the same commit. Then check in the app:
 - **Resources tab:** Claude shows as **CLI on relay host**, with health `ok` or no quota yet.
-- **Settings tab:** shows the development teams.
+- **Settings tab:** shows the development teams. Under **Agents**, set a role to Claude and tap **Choose**: the list
+  says "discovered by the Claude role" and shows only Claude models (Codex models appear only under Codex).
+- **Saved Codex-era settings:** a role that shows **Needs correction** pairs a model with the wrong provider. Choose a
+  model from that provider, or switch the provider back, and save. Projects with such a role pause as **Blocked** rather
+  than sending it.
 - **Paused project:** resume it. It keeps its Codex team, its threads, and any token history marked "not recorded".
 
 ## 5. First mixed-provider project (recommended settings)
@@ -130,8 +138,8 @@ Install the APK from the same commit. Then check in the app:
    - Autonomy: **Approve every task**.
    - Limits: 6 iterations, 3 hours.
 2. **Team:** **Codex builds, Claude reviews** (`codex-claude-review`). This is the smallest Claude seat: Claude only reads the verified diff and approves or requests changes. In the Settings tab, set **Reviewer before merge** on; the Rapid preset leaves it off.
-3. **Claude reviewer** (**Edit project role overrides** → Reviewer):
-   - Model `sonnet`, effort `medium`.
+3. **Claude reviewer** (Settings tab → **Agents** → Reviewer → Claude):
+   - Model `sonnet` from the Claude list, effort `medium`.
    - Fallback **Codex**.
    - Failover **Ask before failover**.
 4. **Resource budgets** (Settings tab):

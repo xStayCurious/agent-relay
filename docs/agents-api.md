@@ -39,16 +39,45 @@ Conventions:
 - `health.state` is `ok`, `exhausted`, `signed_out`, `unavailable` or `unknown`. Health is the relay's in-memory view since its last start; it changes only on a real provider answer or refusal, and `unknown` means a pause window has passed and the next turn re-checks.
 - `GET /projects/usage` also gains `providers: {codex: quota, claude: quota}` in the same shape.
 
-## Model catalogs: `GET /projects/providers/{provider}/models`
+## Model catalogs: `GET /projects/providers/{provider}/models[?refresh=true]`
+
+Each provider has its own catalog; one provider's models are never listed under the other.
 
 ```json
-{"models": [{"id": "sonnet", "title": "Sonnet (latest)", "kind": "alias", "efforts": ["low","medium","high","xhigh","max"],
-             "default_effort": null, "is_default": false}],
- "source": "documented_aliases"}
+{"provider": "claude", "source": "discovered", "fetched_at": 1765800000.0, "stale": false, "error": null,
+ "account": {"subscription": "max", "api_provider": "firstParty"},
+ "effort_supported": true, "manual_entry": true, "next_cursor": null,
+ "default_note": "Model left unset: the provider's own default is used and named after the first turn.",
+ "models": [{"id": "opus", "title": "Opus", "description": "For complex work and everyday tasks",
+             "resolved": "claude-opus-5-5", "family": "Opus", "efforts": ["low","medium","high","xhigh","max"],
+             "default_effort": null, "is_default": false, "provider": "claude", "source": "discovered",
+             "tier": "capable", "verified": {"at": 1765800100.0, "confirmed": "claude-opus-5-5"}}]}
 ```
 
-- For Codex, `source` is `"provider"` (the `model/list` catalog).
-- For Claude, `source` is `"documented_aliases"`: the CLI has no listing command. A full model ID is also accepted as manual entry.
+- Codex: discovered by the Codex role's `model/list`. Claude: discovered by the Claude role through the CLI's
+  `initialize` control request (the list the Agent SDK's `supportedModels()` returns, with per-model effort levels);
+  no model request is made.
+- Row `source`: `discovered`, `documented_alias` (Claude's documented aliases, served only when Claude discovery has never
+  succeeded; efforts empty, meaning unknown), or `verified` (a model that completed a turn but is not in the current list).
+  A model ID the owner types in is "manual" in the app until a turn verifies it.
+- `stale: true` with `error`: the role did not answer, and the last discovered list is served. Lists are cached for ten minutes.
+- `tier` is the owner's own tag; the relay never ranks models or estimates cost.
+  `POST /projects/providers/{provider}/tags {"model": "id", "tier": "economical"|"standard"|"capable"|null}` sets it and
+  returns the catalog.
+- `verified.confirmed` is the model the provider reported running (Claude: `system/init`; Codex: only on reroute).
+
+## Validation
+
+- `GET /projects/settings`, each team in `GET /projects/teams` (`issues: {team_id: [...]}`) and `effective` (detail)
+  carry `issues: [{role, field: "model"|"fallback"|"effort"|"escalation", provider, model, message}]`.
+- `POST /projects/settings`, `PUT /projects/teams`, `POST /projects/{id}/policy` and `POST /projects` answer `422` with the
+  message of a new issue: a model that belongs to the other provider (known from its catalog, or a `gpt-`/`o3-`/`codex-`
+  name on Claude, a `claude-` name on Codex), or a Claude effort the model does not list. Unknown manual IDs are accepted.
+- An issue already stored (configured before validation) does not block other saves; dispatch refuses it, pausing the
+  project as `blocked` with the message, until the owner corrects the role.
+- A model the provider rejects at run time blocks the project with "No other model was substituted"; it does not count
+  against provider health. An escalation model incompatible with a role's provider is skipped for that role, with a warning.
+- Seats gain `effort_status`: `default` (none requested), `applied` (Claude) or `unsupported` (Codex Cloud records it only).
 
 ## Teams
 
@@ -103,10 +132,12 @@ until the owner changes `team` or `agents`.
 
 `POST /projects` and `POST /projects/{id}/policy` accept these keys in `config`, in addition to the existing ones:
 - `team`: a team ID;
-- `agents`: `{role: AgentSpec}`, which overrides the team;
+- `agents`: `{role: AgentSpec}`, which overrides the team. Globally (`POST /projects/settings`), `agents` overrides the
+  default team; a team a project picks outranks the global seats;
 - `failover`.
 
-The existing `models` and `efforts` stay valid and map onto `agents[role].model` and `agents[role].effort`.
+The existing `models` and `efforts` stay valid as Codex seats. The app now writes `agents` with an explicit provider and
+sends `models: null, efforts: null`, which also clears the project's legacy single `model`.
 
 `effective` (in detail and activity) gains `agents`:
 
