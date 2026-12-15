@@ -37,7 +37,7 @@ private fun networkLevels(agents: List<Agent>, collapsed: Set<String>): Map<Int,
 }
 
 @Composable
-internal fun AgentNetwork(project: JSONObject, agents: List<Agent>, inspect: (Agent) -> Unit, modifier: Modifier = Modifier) {
+internal fun AgentNetwork(project: JSONObject, agents: List<Agent>, snapshot: JSONObject?, inspect: (Agent) -> Unit, modifier: Modifier = Modifier) {
     val p = palette
     val tasks = project.optJSONArray("tasks").objs().associateBy { it.str("id") }
     var zoom by rememberSaveable { mutableFloatStateOf(1f) }
@@ -63,19 +63,29 @@ internal fun AgentNetwork(project: JSONObject, agents: List<Agent>, inspect: (Ag
             Text("No agent sessions recorded yet.", color = p.muted, style = MaterialTheme.typography.bodySmall)
             return@Column
         }
-        Text("Solid: delegation  ·  Dashed: task dependency", style = MaterialTheme.typography.labelSmall, color = p.muted)
+        Text("Solid: delegation  ·  Dashed: dependency  ·  Purple: replacement", style = MaterialTheme.typography.labelSmall, color = p.muted)
         BoxWithConstraints(Modifier.fillMaxWidth().weight(1f).border(1.dp, p.border, RoundedCornerShape(8.dp))) {
             val canvasWidth = maxOf(maxWidth, tile * maxColumns)
             val xInset = (canvasWidth - tile * maxColumns) / 2
             Box(Modifier.fillMaxSize().horizontalScroll(horizontal).verticalScroll(vertical)) {
                 Box(Modifier.width(canvasWidth).height(height * ((levels.keys.maxOrNull() ?: 0) + 1))) {
+                    val roleColor = roleColor("manager")
                     Canvas(Modifier.matchParentSize()) {
                         fun anchor(point: Offset, bottom: Boolean) = Offset(
                             xInset.toPx() + tile.toPx() * (point.x + 0.5f),
                             height.toPx() * (point.y + if (bottom) 0.84f else 0.12f),
                         )
+                        snapshot?.optJSONArray("edges").objs().forEach { edge ->
+                            val from = locations[edge.str("from")]
+                            val to = locations[edge.str("to")]
+                            if (from != null && to != null) {
+                                val delegated = edge.str("kind") == "delegated"
+                                drawLine(if (delegated) p.accent else roleColor, anchor(from, true), anchor(to, false),
+                                    strokeWidth = 1.5.dp.toPx())
+                            }
+                        }
                         nodes.forEach { (a, point) ->
-                            locations[a.parent]?.let { parent ->
+                            if (snapshot == null) locations[a.parent]?.let { parent ->
                                 drawLine(p.accent, anchor(parent, true), anchor(point, false), strokeWidth = 1.5.dp.toPx())
                             }
                             if (a.current) tasks[a.task]?.optJSONArray("depends_on").strs().forEach { task ->
@@ -104,7 +114,7 @@ internal fun AgentNetwork(project: JSONObject, agents: List<Agent>, inspect: (Ag
                         ) {
                             Text(Roles.label(a.role) + " · " + Providers.label(a.provider), color = p.text,
                                 fontSize = (12 * zoom).sp)
-                            Text(tasks[a.task]?.strOrNull("title") ?: toneLabel(a.tone), color = p.muted,
+                            Text(tasks[a.task]?.let(::taskTitle) ?: toneLabel(a.tone), color = p.muted,
                                 fontSize = (11 * zoom).sp, maxLines = 2, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
                             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                                 Text(toneLabel(a.tone), color = color, fontSize = (10 * zoom).sp)

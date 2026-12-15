@@ -43,6 +43,16 @@ internal fun WorkspaceApp(shared: String = "", consumeShared: () -> Unit = {}) {
         "dark" -> true
         else -> isSystemInDarkTheme()
     }
+    val view = androidx.compose.ui.platform.LocalView.current
+    val window = (context as? android.app.Activity)?.window
+    SideEffect {
+        if (window != null) {
+            androidx.core.view.WindowInsetsControllerCompat(window, view).apply {
+                isAppearanceLightStatusBars = !dark
+                isAppearanceLightNavigationBars = !dark
+            }
+        }
+    }
     AgentRelayTheme(dark, model.density) {
         Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) { Shell(model) }
     }
@@ -74,9 +84,9 @@ private fun Shell(model: WorkspaceModel) {
             Column(Modifier.fillMaxSize()) {
                 val convo = model.currentConvo
                 val title = when (screen) {
-                    "projects" -> "Projects"
+                    "projects" -> "AgentRelay"
                     "newproject" -> "New project"
-                    "project" -> "Project"
+                    "project" -> "AgentRelay"
                     "profiles" -> "Agent profiles"
                     "discover" -> "Discover conversations"
                     "history" -> "Local history (read-only)"

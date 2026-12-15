@@ -87,10 +87,40 @@ internal data class Agent(
     val created: Double?, val last: Double?, val recorded: Boolean, val starting: Boolean = false,
     val current: Boolean = true, val provider: String = "codex",
     val effortApplied: Boolean? = null, val instructions: String? = null,
+    val session: String? = id, val execution: String? = null,
+    val history: List<String> = emptyList(), val replacedBy: String? = null,
+
 )
 
 /** Agents genuinely known to AgentRelay: recorded threads, plus sessions referenced by older data and the live turn. */
-internal fun agentsOf(project: JSONObject): List<Agent> {
+internal fun agentsOf(project: JSONObject, snapshot: JSONObject? = null): List<Agent> {
+    if (snapshot != null) return snapshot.optJSONArray("agents").objs().mapNotNull { record ->
+        val id = record.strOrNull("id") ?: return@mapNotNull null
+        val usage = record.optJSONObject("usage")
+        val inputs = usage?.dbl("input_tokens")
+        val outputs = usage?.dbl("output_tokens")
+        val state = record.str("state")
+        Agent(
+            id, record.str("role"), record.strOrNull("task"), record.strOrNull("parent"),
+            record.strOrNull("requested_model"), record.strOrNull("model_source") ?: "not recorded",
+            record.strOrNull("requested_effort"), record.strOrNull("confirmed_model"),
+            record.dbl("turns")?.toInt(), record.dbl("seconds"),
+            if (inputs != null && outputs != null) (inputs + outputs).toLong() else null,
+            when (state) {
+                "running" -> Tone.Active
+                "waiting" -> Tone.Waiting
+                "failed" -> Tone.Blocked
+                "historical" -> if (record.strOrNull("replaced_by") == null) Tone.Done else Tone.Idle
+                else -> Tone.Idle
+            },
+            record.dbl("created"), record.dbl("last"), recorded = true, current = state != "historical",
+            provider = record.str("provider"), effortApplied = record.opt("effort_applied") as? Boolean,
+            instructions = record.strOrNull("instructions"), session = record.strOrNull("session"),
+            execution = record.strOrNull("execution"), history = record.optJSONArray("tasks").strs(),
+            replacedBy = record.strOrNull("replaced_by"),
+        )
+    }
+
     val threads = project.optJSONObject("threads") ?: JSONObject()
     val tasks = project.optJSONArray("tasks").objs().associateBy { it.str("id") }
     val active = project.optJSONObject("active")
@@ -191,4 +221,11 @@ internal fun kindLabel(kind: String) = when (kind) {
     "uncertain" -> "Uncertain"; "stopped" -> "Stopped"; "resumed" -> "Resumed"; "resolved" -> "Resolved"
     "environment" -> "Environment"; "done" -> "Done"
     else -> kind.replaceFirstChar { it.uppercase() }
+}
+
+internal fun taskTitle(task: JSONObject): String {
+    val title = task.str("title")
+    val id = Regex.escape(task.str("id"))
+    return title.replaceFirst(Regex("^$id(?:\\s*[:·.—-]\\s*|\\s+)", RegexOption.IGNORE_CASE), "")
+        .ifBlank { title }
 }

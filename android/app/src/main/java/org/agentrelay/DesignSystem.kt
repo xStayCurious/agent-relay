@@ -49,7 +49,7 @@ internal data class RelayPalette(
 private val DarkPalette = RelayPalette(
     bg = Color(0xFF0B0C0F), surface = Color(0xFF111317), raised = Color(0xFF171A1F), overlay = Color(0xFF1E2229),
     border = Color(0xFF23272E), borderStrong = Color(0xFF30353D),
-    text = Color(0xFFE7E8EB), muted = Color(0xFF9097A1), faint = Color(0xFF5E646D), accent = Color(0xFF7B82F5),
+    text = Color(0xFFE7E8EB), muted = Color(0xFFB4BBC5), faint = Color(0xFFA0A8B4), accent = Color(0xFF9FA7FF),
     success = Color(0xFF4CC38A), warning = Color(0xFFE5A83B), danger = Color(0xFFEF5F5F), info = Color(0xFF59A8F8),
     idle = Color(0xFF6B717A), dark = true,
 )
@@ -57,9 +57,9 @@ private val DarkPalette = RelayPalette(
 private val LightPalette = RelayPalette(
     bg = Color(0xFFF7F7F8), surface = Color(0xFFFFFFFF), raised = Color(0xFFF2F3F5), overlay = Color(0xFFE9EBEE),
     border = Color(0xFFE3E5E9), borderStrong = Color(0xFFD0D4DA),
-    text = Color(0xFF16181C), muted = Color(0xFF5D636C), faint = Color(0xFF9AA0A8), accent = Color(0xFF5560E8),
-    success = Color(0xFF1F9D60), warning = Color(0xFFB7791F), danger = Color(0xFFD64545), info = Color(0xFF2F7FD8),
-    idle = Color(0xFF8A9099), dark = false,
+    text = Color(0xFF16181C), muted = Color(0xFF5D636C), faint = Color(0xFF656D79), accent = Color(0xFF5560E8),
+    success = Color(0xFF15754A), warning = Color(0xFF875612), danger = Color(0xFFB42D37), info = Color(0xFF2464A8),
+    idle = Color(0xFF656D79), dark = false,
 )
 
 internal data class RelayDensity(val pad: Dp, val gap: Dp, val row: Dp, val compact: Boolean)
@@ -76,7 +76,7 @@ internal val Mono = FontFamily.Monospace
 internal fun AgentRelayTheme(dark: Boolean, density: String, content: @Composable () -> Unit) {
     val p = if (dark) DarkPalette else LightPalette
     val scheme = if (dark) darkColorScheme(
-        primary = p.accent, onPrimary = Color.White, primaryContainer = Color(0xFF2A2E5C), onPrimaryContainer = p.text,
+        primary = p.accent, onPrimary = p.bg, primaryContainer = Color(0xFF2A2E5C), onPrimaryContainer = p.text,
         secondary = p.muted, tertiary = p.info, background = p.bg, onBackground = p.text, surface = p.surface, onSurface = p.text,
         surfaceVariant = p.raised, onSurfaceVariant = p.muted, surfaceContainer = p.surface, surfaceContainerHigh = p.raised,
         surfaceContainerHighest = p.overlay, surfaceContainerLow = p.surface, surfaceContainerLowest = p.bg,
@@ -132,13 +132,13 @@ internal object Roles {
         "troubleshooter" -> if (dark) Color(0xFFF2A65A) else Color(0xFFC46A16)
         "reviewer" -> if (dark) Color(0xFF4FD1C5) else Color(0xFF13968A)
         "owner" -> if (dark) Color(0xFFF07EB0) else Color(0xFFC93F7E)
-        else -> Color(0xFF8A9099)
+        else -> Color(0xFF656D79)
     }
 }
 
 internal object Providers {
     fun label(p: String) = when (p) { "codex" -> "Codex Cloud"; "claude" -> "Claude"; else -> p }
-    fun color(p: String): Color = when (p) { "codex" -> Color(0xFF3FB68B); "claude" -> Color(0xFFD9825B); else -> Color(0xFF8A9099) }
+    fun color(p: String): Color = when (p) { "codex" -> Color(0xFF3FB68B); "claude" -> Color(0xFFD9825B); else -> Color(0xFF656D79) }
 }
 
 @Composable

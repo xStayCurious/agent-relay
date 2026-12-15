@@ -61,7 +61,6 @@ internal class WorkspaceModel(app: Context, private val scope: CoroutineScope) {
     private val saved = store.load()
     private val hidden = saved.hidden.toMutableSet()
     private val tracking = HashSet<String>()
-
     private val discoveryStore = DiscoveryStore(app)
     private val discoveryCache = discoveryStore.load()
 
@@ -115,8 +114,8 @@ internal class WorkspaceModel(app: Context, private val scope: CoroutineScope) {
         request(URI("https://${conn.host}/direct/$path"), conn.relayKey, body?.toString(), conn.ownerKey)
 
     /** Projects autopilot API on the same relay (owner-authorized). */
-    suspend fun projects(path: String = "", body: JSONObject? = null): JSONObject =
-        request(URI("https://${conn.host}/projects$path"), conn.relayKey, body?.toString(), conn.ownerKey)
+    suspend fun projects(path: String = "", body: JSONObject? = null, method: String = "POST"): JSONObject =
+        request(URI("https://${conn.host}/projects$path"), conn.relayKey, body?.toString(), conn.ownerKey, method)
 
     suspend fun load() {
         val r = api("profiles")

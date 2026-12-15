@@ -1,6 +1,7 @@
 package org.agentrelay
 
 import android.os.Bundle
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.*
@@ -25,6 +26,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
         if (savedInstanceState == null) take(intent)
         setContent { WorkspaceApp(shared.value) { shared.value = "" } }
     }
@@ -295,10 +297,10 @@ private suspend fun post(uri: URI, key: String, body: String, owner: String? = n
 
 internal class RelayHttpError(val status: Int, message: String) : IOException(message)
 
-internal suspend fun request(uri: URI, key: String, body: String?, owner: String?): JSONObject =
+internal suspend fun request(uri: URI, key: String, body: String?, owner: String?, method: String = "POST"): JSONObject =
     withContext(Dispatchers.IO) {
         var result: JSONObject? = null
-        exchange(uri, key, body, owner) { result = JSONObject(it) }
+        exchange(uri, key, body, owner, method) { result = JSONObject(it) }
         result ?: throw IOException("Relay response was empty.")
     }
 
@@ -331,7 +333,7 @@ private suspend fun follow(endpoint: URI, token: String, intent: RequestIntent, 
     }
 }
 
-private suspend fun exchange(uri: URI, key: String, body: String?, owner: String? = null, consume: suspend (String) -> Unit) {
+private suspend fun exchange(uri: URI, key: String, body: String?, owner: String? = null, method: String = "POST", consume: suspend (String) -> Unit) {
     val connection = uri.toURL().openConnection() as HttpsURLConnection
     try {
         connection.instanceFollowRedirects = false
@@ -340,7 +342,7 @@ private suspend fun exchange(uri: URI, key: String, body: String?, owner: String
         connection.setRequestProperty("Authorization", "Bearer $key")
         if (owner != null) connection.setRequestProperty("X-AgentRelay-Owner-Key", owner)
         if (body != null) {
-            connection.requestMethod = "POST"
+            connection.requestMethod = method
             connection.doOutput = true
             connection.setRequestProperty("Content-Type", "application/json")
             connection.outputStream.use { it.write(body.toByteArray()) }
