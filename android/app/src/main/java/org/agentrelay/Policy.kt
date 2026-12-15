@@ -14,10 +14,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import org.json.JSONArray
 import org.json.JSONObject
 
-private val EFFORTS = listOf("none", "minimal", "low", "medium", "high", "xhigh")
-private val MODEL_ID = Regex("[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 
 private fun JSONObject?.nstr(key: String): String? = this?.takeIf { it.has(key) && !it.isNull(key) }?.optString(key)?.ifBlank { null }
 
@@ -26,12 +25,34 @@ private fun JSONObject?.nstr(key: String): String? = this?.takeIf { it.has(key) 
  * provider default or the policy preset. Saves one partial policy body.
  */
 @Composable
-internal fun PolicyEditor(model: WorkspaceModel, config: JSONObject, effective: JSONObject?, project: Boolean, save: (JSONObject) -> Unit) {
+internal fun PolicyEditor(model: WorkspaceModel, config: JSONObject, effective: JSONObject?, project: Boolean,
+                          issues: JSONArray? = effective?.optJSONArray("issues"), save: (JSONObject) -> Unit) {
     val p = palette
-    val models = remember(config.toString()) { mutableStateMapOf<String, String?>().apply { Roles.all.forEach { put(it, config.optJSONObject("models").nstr(it)) } } }
-    val efforts = remember(config.toString()) { mutableStateMapOf<String, String?>().apply { Roles.all.forEach { put(it, config.optJSONObject("efforts").nstr(it)) } } }
+    // One seat per role (provider, model, effort, fallback). Codex-era models/efforts become explicit Codex seats.
+    val seats = remember(config.toString()) {
+        mutableStateMapOf<String, JSONObject?>().apply {
+            Roles.all.forEach { role ->
+                val agent = config.optJSONObject("agents")?.optJSONObject(role)
+                val legacyModel = config.optJSONObject("models").nstr(role)
+                val legacyEffort = config.optJSONObject("efforts").nstr(role)
+                put(role, agent?.let { JSONObject(it.toString()) } ?: if (legacyModel != null || legacyEffort != null)
+                    JSONObject().put("provider", "codex").apply { legacyModel?.let { put("model", it) }; legacyEffort?.let { put("effort", it) } }
+                else null)
+            }
+        }
+    }
+    var providers by remember { mutableStateOf(AGENT_PROVIDERS) }
+    LaunchedEffect(Unit) {
+        try {
+            optionalProjectRead { model.projects("/providers", null, "GET") }?.optJSONArray("providers").objs()
+                .filter { it.optBoolean("enabled") }.map { it.str("id") }.takeIf { it.isNotEmpty() }?.let { providers = it }
+        } catch (e: Exception) { if (e is kotlinx.coroutines.CancellationException) throw e }
+    }
+    val problems = issues.objs()
     val esc = config.optJSONObject("escalation")
     var escModel by remember(config.toString()) { mutableStateOf(esc.nstr("model")) }
+    var escProvider by remember(config.toString()) { mutableStateOf(esc.nstr("provider")) }
+    val escMemory = remember { mutableMapOf<String, String?>() }
     var escAfter by remember(config.toString()) { mutableStateOf(esc?.optInt("after", 2)?.toString() ?: "2") }
     val b = config.optJSONObject("budgets")
     var maxTurns by remember(config.toString()) { mutableStateOf(b.nstr("max_turns") ?: "") }
@@ -48,50 +69,25 @@ internal fun PolicyEditor(model: WorkspaceModel, config: JSONObject, effective: 
     var chars by remember(config.toString()) { mutableStateOf((ctx ?: eff)?.optInt("max_source_chars", 16000)?.toString() ?: "16000") }
     var managerReview by remember(config.toString()) { mutableStateOf(config.nstr("manager_review") ?: "inherit") }
     var review by remember(config.toString()) { mutableStateOf(if (config.has("review") && !config.isNull("review")) config.optBoolean("review").toString() else "inherit") }
-    var picking by remember { mutableStateOf<String?>(null) }
+    var picking by remember { mutableStateOf(false) }
 
     fun inherited(role: String): String {
-        val m = effective?.optJSONObject("models").nstr(role)
-        val src = effective?.optJSONObject("sources").nstr(role)
-        return when {
-            !project -> "Provider default"
-            src == "global" && m != null -> "Inherits $m (global)"
-            else -> "Provider default"
-        }
+        val seat = effective?.optJSONObject("agents")?.optJSONObject(role)
+        val prov = seat.nstr("provider") ?: return if (project) "Inherits the team and global defaults" else "Default team seat"
+        if (seat.nstr("provider_source") == "project") return "Inherits the team and global defaults once saved"
+        val from = when (seat.nstr("provider_source")) { "team" -> "team"; "global" -> "global"; else -> "default" }
+        return "Inherits ${Providers.label(prov)} · ${seat.nstr("model") ?: "provider default"} ($from)"
     }
 
     Panel(Modifier.fillMaxWidth()) {
-        SectionLabel(if (project) "Agent models for this project" else "Default agent models")
+        SectionLabel(if (project) "Agents for this project" else "Default agents")
         Roles.all.forEach { role ->
-            Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(6.dp)).clickable { picking = role }.padding(vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically) {
-                RoleMark(role)
-                Spacer(Modifier.width(8.dp))
-                Column(Modifier.weight(1f)) {
-                    Text(Roles.label(role), style = MaterialTheme.typography.labelLarge)
-                    Text(models[role] ?: inherited(role), style = MaterialTheme.typography.labelSmall.copy(fontFamily = Mono),
-                        color = if (models[role] != null) p.text else p.faint, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-                Text("Change", style = MaterialTheme.typography.labelSmall, color = p.accent)
-            }
+            SeatEditor(model, role, seats[role], inherited(role), providers,
+                problems.filter { it.nstr("role") == role }.map { it.str("message") }) { seats[role] = it }
         }
-        Text("Codex applies a model when an agent's thread starts. Changing it on a running project starts that agent's next turn in a new thread with a summary of the work so far.",
+        Text("Each provider has its own model list and effort levels. Switching a role's provider restores that provider's earlier choice. " +
+            "Claude applies the requested effort; Codex Cloud uses its own default effort. A changed model on a running project starts that agent's next turn in a new thread with a summary of the work so far.",
             style = MaterialTheme.typography.labelSmall, color = p.faint)
-    }
-
-    Panel(Modifier.fillMaxWidth()) {
-        SectionLabel("Reasoning effort")
-        Roles.all.forEach { role ->
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(Roles.label(role), style = MaterialTheme.typography.labelMedium, modifier = Modifier.width(104.dp), color = roleColor(role))
-                Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    FilterPill("default", efforts[role] == null) { efforts[role] = null }
-                    EFFORTS.forEach { e -> FilterPill(e, efforts[role] == e) { efforts[role] = e } }
-                }
-            }
-        }
-        Text("Recorded as requested, not applied: the installed Codex CLI rejects reasoning-effort settings for Cloud threads, so Codex uses its default. The activity view marks every turn accordingly.",
-            style = MaterialTheme.typography.labelSmall, color = p.warning)
     }
 
     Panel(Modifier.fillMaxWidth()) {
@@ -103,11 +99,26 @@ internal fun PolicyEditor(model: WorkspaceModel, config: JSONObject, effective: 
             Spacer(Modifier.width(6.dp))
             Text("failures on a task, switch developer and troubleshooter to", style = MaterialTheme.typography.labelMedium, color = p.muted, modifier = Modifier.weight(1f))
         }
-        Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(6.dp)).clickable { picking = "escalation" }.padding(vertical = 4.dp)) {
-            Text(escModel ?: "No escalation", style = MaterialTheme.typography.labelLarge.copy(fontFamily = Mono), color = if (escModel != null) p.text else p.faint, modifier = Modifier.weight(1f))
-            Text("Change", style = MaterialTheme.typography.labelSmall, color = p.accent)
+        FilterRow(listOf("") + (providers + listOfNotNull(escProvider)).distinct(), escProvider.orEmpty(),
+            { if (it.isEmpty()) "No escalation" else Providers.label(it) }, { if (it.isEmpty()) p.accent else Providers.color(it) }) { next ->
+            escProvider?.let { escMemory[it] = escModel }
+            escProvider = next.ifEmpty { null }
+            escModel = escProvider?.let { escMemory[it] }
         }
-        Text("Failures are unusable replies, failed CI runs and review rejections.", style = MaterialTheme.typography.labelSmall, color = p.faint)
+        if (escProvider == null && escModel != null) Text("Saved escalation model $escModel has no provider; choose the provider it belongs to.",
+            style = MaterialTheme.typography.labelSmall, color = p.warning)
+        escProvider?.let { ep ->
+            Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(6.dp)).clickable { picking = true }.padding(vertical = 4.dp)) {
+                Text(escModel ?: "Choose a ${Providers.label(ep)} model", style = MaterialTheme.typography.labelLarge.copy(fontFamily = Mono),
+                    color = if (escModel != null) p.text else p.faint, modifier = Modifier.weight(1f))
+                Text("Choose", style = MaterialTheme.typography.labelSmall, color = p.accent)
+            }
+        }
+        problems.filter { it.nstr("field") == "escalation" }.forEach {
+            Text(it.str("message"), style = MaterialTheme.typography.labelSmall, color = p.danger)
+        }
+        Text("Failures are unusable replies, failed CI runs and review rejections. Escalation switches the developer and troubleshooter to this provider and model; its effort is the provider default.",
+            style = MaterialTheme.typography.labelSmall, color = p.faint)
     }
 
     Panel(Modifier.fillMaxWidth()) {
@@ -165,9 +176,13 @@ internal fun PolicyEditor(model: WorkspaceModel, config: JSONObject, effective: 
     PrimaryButton(if (project) "Save project policy" else "Save defaults") {
         problem = ""
         val body = JSONObject()
-        body.put("models", JSONObject().apply { Roles.all.forEach { put(it, models[it] ?: JSONObject.NULL) } })
-        body.put("efforts", JSONObject().apply { Roles.all.forEach { put(it, efforts[it] ?: JSONObject.NULL) } })
-        body.put("escalation", escModel?.let { JSONObject().put("model", it).put("after", (escAfter.toIntOrNull() ?: 2).coerceIn(1, 10)) } ?: JSONObject.NULL)
+        if (escProvider != null && escModel == null) { problem = "Choose an escalation model, or turn escalation off."; return@PrimaryButton }
+        val agents = JSONObject().apply { Roles.all.forEach { r -> seats[r]?.takeIf { it.length() > 0 }?.let { put(r, it) } } }
+        body.put("agents", if (agents.length() == 0) JSONObject.NULL else agents)
+        body.put("models", JSONObject.NULL)  // Codex-era per-role models now live in the seats above
+        body.put("efforts", JSONObject.NULL)
+        body.put("escalation", escModel?.let { m -> JSONObject().put("model", m).put("after", (escAfter.toIntOrNull() ?: 2).coerceIn(1, 10))
+            .apply { escProvider?.let { put("provider", it) } } } ?: JSONObject.NULL)
         val budgets = JSONObject()
         maxTurns.toIntOrNull()?.let { budgets.put("max_turns", it.coerceIn(1, 1000)) }
         maxTokens.toLongOrNull()?.let { budgets.put("max_tokens", it.coerceIn(1000, 10_000_000_000)) }
@@ -187,16 +202,12 @@ internal fun PolicyEditor(model: WorkspaceModel, config: JSONObject, effective: 
         save(body)
     }
 
-    picking?.let { target ->
-        ModelChooser(
-            model,
-            title = if (target == "escalation") "Escalation model" else "${Roles.label(target)} model",
-            current = if (target == "escalation") escModel else models[target],
-            emptyLabel = if (target == "escalation") "No escalation" else if (project) "Inherit (global default or provider default)" else "Provider default",
-            onDismiss = { picking = null },
-        ) { chosen ->
-            if (target == "escalation") escModel = chosen else models[target] = chosen
-            picking = null
+    val ep = escProvider
+    if (picking && ep != null) {
+        ProviderModelPicker(model, ep, "Escalation model", escModel, "No escalation", onDismiss = { picking = false }) { chosen ->
+            escModel = chosen
+            if (chosen == null) escProvider = null
+            picking = false
         }
     }
 }
@@ -205,65 +216,4 @@ internal fun PolicyEditor(model: WorkspaceModel, config: JSONObject, effective: 
 private fun NumberField(label: String, value: String, modifier: Modifier, decimal: Boolean = false, onChange: (String) -> Unit) {
     OutlinedTextField(value, { v -> onChange(v.filter { it.isDigit() || (decimal && it == '.') }.take(12)) },
         label = { Text(label, maxLines = 1) }, singleLine = true, modifier = modifier)
-}
-
-/** Searchable model picker over the Pi's discovered catalog, with a manual ID fallback. */
-@Composable
-internal fun ModelChooser(model: WorkspaceModel, title: String, current: String?, emptyLabel: String,
-                          onDismiss: () -> Unit, onPick: (String?) -> Unit) {
-    val p = palette
-    var query by remember { mutableStateOf("") }
-    var loading by remember { mutableStateOf(model.catalog.isEmpty()) }
-    LaunchedEffect(Unit) {
-        if (System.currentTimeMillis() - model.catalogFetched > 10 * 60 * 1000 || model.catalog.isEmpty()) model.refreshCatalog()
-        loading = false
-    }
-    val q = query.trim()
-    val catalog = model.catalog
-    val ids = (catalog.map { it.id } + model.verifiedModels).distinct()
-    val byId = catalog.associateBy { it.id }
-    val shown = ids.filter { q.isEmpty() || it.contains(q, true) || (byId[it]?.title?.contains(q, true) == true) }
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = p.surface,
-        title = { Text(title) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                OutlinedTextField(query, { query = it }, singleLine = true, placeholder = { Text("Search or type a model ID") }, modifier = Modifier.fillMaxWidth())
-                Text(when {
-                    loading -> "Updating catalog from the Pi…"
-                    model.catalogError.isNotBlank() -> "Catalog unavailable: ${model.catalogError}"
-                    else -> "${catalog.size} discovered on the Pi · Cloud availability unverified until used"
-                }, style = MaterialTheme.typography.labelSmall, color = p.faint)
-                LazyColumn(Modifier.heightIn(max = 340.dp)) {
-                    item {
-                        Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(6.dp)).clickable { onPick(null) }.padding(8.dp)) {
-                            Text((if (current == null) "✓ " else "") + emptyLabel, style = MaterialTheme.typography.labelLarge)
-                        }
-                    }
-                    items(shown, key = { it }) { id ->
-                        val m = byId[id]
-                        Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(6.dp)).clickable { onPick(id) }.padding(8.dp)) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text((if (id == current) "✓ " else "") + id, style = MaterialTheme.typography.labelLarge.copy(fontFamily = Mono), modifier = Modifier.weight(1f))
-                                if (id in model.verifiedModels) Pill("Cloud-verified", p.success)
-                                if (m?.isDefault == true) Pill("default", p.accent)
-                            }
-                            if (m != null && m.title.isNotBlank() && m.title != id) Text(m.title, style = MaterialTheme.typography.labelSmall, color = p.muted)
-                            if (m != null && m.efforts.isNotEmpty()) {
-                                Text("efforts: " + m.efforts.joinToString(" ") + (m.defaultEffort?.let { " · default $it" } ?: ""),
-                                    style = MaterialTheme.typography.labelSmall, color = p.faint)
-                            }
-                        }
-                    }
-                    if (q.isNotEmpty() && q !in ids && MODEL_ID.matches(q)) item {
-                        Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(6.dp)).clickable { onPick(q) }.padding(8.dp)) {
-                            Text("Use “$q” as a manual model ID", style = MaterialTheme.typography.labelLarge, color = p.accent)
-                        }
-                    }
-                }
-            }
-        },
-        confirmButton = { TextButton(onClick = onDismiss) { Text("Close") } },
-    )
 }

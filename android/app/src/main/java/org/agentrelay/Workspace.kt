@@ -632,7 +632,7 @@ private fun SettingsScreen(model: WorkspaceModel, openProfiles: () -> Unit, open
             }
             val d = defaults
             if (d == null) Text("Loading project defaults… (needs a relay with Projects model policies)", style = MaterialTheme.typography.labelSmall)
-            else PolicyEditor(model, d.optJSONObject("settings") ?: org.json.JSONObject(), null, project = false) { body ->
+            else PolicyEditor(model, d.optJSONObject("settings") ?: org.json.JSONObject(), null, project = false, issues = d.optJSONArray("issues")) { body ->
                 settingsScope.launch {
                     saved = try {
                         defaults = model.projects("/settings", body)

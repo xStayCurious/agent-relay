@@ -59,8 +59,14 @@ internal fun NewProjectScreen(model: WorkspaceModel, created: (String) -> Unit, 
 
     }
     val existing = mode != "new" && mode != "brainstorm"
-    val roleModels = remember { mutableStateMapOf<String, String?>() }
-    var picking by remember { mutableStateOf<String?>(null) }
+    val seats = remember { mutableStateMapOf<String, JSONObject>() }
+    var providers by remember { mutableStateOf(AGENT_PROVIDERS) }
+    LaunchedEffect(Unit) {
+        try {
+            optionalProjectRead { model.projects("/providers", null, "GET") }?.optJSONArray("providers").objs()
+                .filter { it.optBoolean("enabled") }.map { it.str("id") }.takeIf { it.isNotEmpty() }?.let { providers = it }
+        } catch (e: Exception) { if (e is CancellationException) throw e }
+    }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(dens.pad + 4.dp), verticalArrangement = Arrangement.spacedBy(dens.gap)) {
         Text("New project", style = MaterialTheme.typography.headlineSmall)
         OutlinedTextField(idea, { idea = it }, label = { Text("Idea or objective") }, minLines = 4, modifier = Modifier.fillMaxWidth(),
@@ -103,17 +109,14 @@ internal fun NewProjectScreen(model: WorkspaceModel, created: (String) -> Unit, 
                 id to (t.str("name") + if (t.str("status") == "experimental") " · Experimental" else "")
             }, team) { team = it }
         }
-        if (teams.isEmpty()) Panel(Modifier.fillMaxWidth()) {
-            SectionLabel("Agent models")
+        Panel(Modifier.fillMaxWidth()) {
+            SectionLabel("Agents (optional overrides)")
             Roles.all.forEach { role ->
-                Row(Modifier.fillMaxWidth().clickable { picking = role }.padding(vertical = 3.dp), verticalAlignment = Alignment.CenterVertically) {
-                    RoleMark(role)
-                    Text("  " + Roles.label(role), style = MaterialTheme.typography.labelLarge, modifier = Modifier.weight(1f))
-                    Text(roleModels[role] ?: "Global default", style = MaterialTheme.typography.labelSmall.copy(fontFamily = Mono),
-                        color = if (roleModels[role] != null) palette.text else palette.faint)
+                SeatEditor(model, role, seats[role], if (team.isBlank()) "Global defaults" else "From the selected team", providers) {
+                    if (it == null || it.length() == 0) seats.remove(role) else seats[role] = it
                 }
             }
-            Text("Escalation, budgets and context limits follow your defaults and the policy preset; change them later in the project's Settings.",
+            Text("Each provider lists its own models and effort levels. Escalation, budgets and context limits follow your defaults and the policy preset; change them later in the project's Settings.",
                 style = MaterialTheme.typography.labelSmall, color = palette.faint)
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -135,12 +138,10 @@ internal fun NewProjectScreen(model: WorkspaceModel, created: (String) -> Unit, 
                                 .put("max_hours", (hours.toDoubleOrNull() ?: 8.0).coerceIn(0.5, 72.0))
                                 .put("private", private)
                             if (existing) body.put("repository", repository) else if (owner.isNotBlank()) body.put("github_owner", owner)
-                            if (team.isNotBlank()) body.put("config", JSONObject().put("team", team))
-                            else if (teams.isEmpty() && roleModels.values.any { it != null }) {
-                                body.put("config", JSONObject().put("models", JSONObject().apply {
-                                    Roles.all.forEach { put(it, roleModels[it] ?: JSONObject.NULL) }
-                                }))
-                            }
+                            val config = JSONObject()
+                            if (team.isNotBlank()) config.put("team", team)
+                            if (seats.isNotEmpty()) config.put("agents", JSONObject(seats.toMap()))
+                            if (config.length() > 0) body.put("config", config)
                             created(model.projects("", body).str("id"))
                         } catch (e: Exception) {
                             if (e is CancellationException) throw e
@@ -152,12 +153,6 @@ internal fun NewProjectScreen(model: WorkspaceModel, created: (String) -> Unit, 
                 },
             ) { Text(if (busy) "Starting…" else "Start project") }
             OutlinedButton(onClick = cancel) { Text("Cancel") }
-        }
-    }
-    picking?.let { role ->
-        ModelChooser(model, "${Roles.label(role)} model", roleModels[role], "Global default", onDismiss = { picking = null }) {
-            roleModels[role] = it
-            picking = null
         }
     }
 }

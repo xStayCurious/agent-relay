@@ -338,7 +338,11 @@ private suspend fun exchange(uri: URI, key: String, body: String?, owner: String
     try {
         connection.instanceFollowRedirects = false
         connection.connectTimeout = 10000
-        connection.readTimeout = if (uri.path == "/plans" && body != null) 255000 else 15000
+        connection.readTimeout = when {
+            uri.path == "/plans" && body != null -> 255000
+            uri.path.endsWith("/models") -> 35000  // model discovery waits for the provider role's CLI
+            else -> 15000
+        }
         connection.setRequestProperty("Authorization", "Bearer $key")
         if (owner != null) connection.setRequestProperty("X-AgentRelay-Owner-Key", owner)
         if (body != null) {

@@ -75,6 +75,26 @@ internal class WorkspaceModel(app: Context, private val scope: CoroutineScope) {
     var verifiedModels by mutableStateOf(discoveryCache.verified)
         private set
 
+    /** Project-agent model catalogs from the relay, one per provider, never mixed. */
+    val providerCatalogs = mutableStateMapOf<String, JSONObject>()
+    val providerCatalogErrors = mutableStateMapOf<String, String>()
+
+    suspend fun loadProviderCatalog(provider: String, refresh: Boolean = false) {
+        try {
+            providerCatalogs[provider] = projects("/providers/$provider/models" + if (refresh) "?refresh=true" else "", null, "GET")
+            providerCatalogErrors.remove(provider)
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            providerCatalogErrors[provider] = if (e is RelayHttpError && (e.status == 404 || e.status == 405))
+                "This relay does not serve per-provider model lists yet; update the relay." else describe(e)
+        }
+    }
+
+    /** Owner tier tag for a model; the relay answers with the updated catalog. */
+    suspend fun tagModel(provider: String, id: String, tier: String?) {
+        providerCatalogs[provider] = projects("/providers/$provider/tags", JSONObject().put("model", id).put("tier", tier ?: JSONObject.NULL))
+    }
+
     /** Local Codex thread whose read-only history is open. */
     var viewing by mutableStateOf<Discovered?>(null)
     private var catalogRequested = false
