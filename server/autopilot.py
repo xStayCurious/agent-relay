@@ -1922,7 +1922,14 @@ class Autopilot:
 
         @router.put("/teams")
         async def put_teams(http: Request):
-            body = await parse(http, Teams)
+            try:  # GET returns display fields; accept them back so a client can round-trip the list
+                raw = json.loads(await bounded_body(http))
+                for item in raw.get("teams") or []:
+                    if isinstance(item, dict):
+                        item.pop("builtin", None), item.pop("status", None)
+                body = Teams.model_validate(raw)
+            except (ValueError, AttributeError, ValidationError) as exc:
+                raise HTTPException(422, "Invalid teams") from exc
             ids = [t.id for t in body.teams]
             builtin = {t["id"] for t in BUILTIN_TEAMS}
             if len(set(ids)) != len(ids) or builtin & set(ids):

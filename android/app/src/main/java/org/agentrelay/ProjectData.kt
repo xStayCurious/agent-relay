@@ -113,7 +113,8 @@ internal fun agentsOf(project: JSONObject, snapshot: JSONObject? = null): List<A
                 "historical" -> if (record.strOrNull("replaced_by") == null) Tone.Done else Tone.Idle
                 else -> Tone.Idle
             },
-            record.dbl("created"), record.dbl("last"), recorded = true, current = state != "historical",
+            record.dbl("created"), record.dbl("last"), recorded = record.str("reason") != "legacy",
+            starting = id.startsWith("pending:"), current = state != "historical",
             provider = record.str("provider"), effortApplied = record.opt("effort_applied") as? Boolean,
             instructions = record.strOrNull("instructions"), session = record.strOrNull("session"),
             execution = record.strOrNull("execution"), history = record.optJSONArray("tasks").strs(),

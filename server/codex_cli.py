@@ -125,6 +125,13 @@ class CodexCLI:
         if mode != "chatgpt":
             raise CLIError("Only official local ChatGPT sign-in is supported")
 
+    def environment(self):
+        env = {"HOME": str(self.home), "CODEX_HOME": str(self.home / ".codex"), "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}
+        if self.executable.name == "claude":
+            # A root-owned pinned binary must not try to update itself; skip telemetry and error reporting.
+            env |= {"DISABLE_AUTOUPDATER": "1", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"}
+        return env
+
     async def run(self, args, *, prompt=None, on_event=None, include_stderr=False, preflight=False,
                   allow_failure=False, stdio_rpc=None):
         if not self.enabled:
@@ -154,8 +161,7 @@ class CodexCLI:
             async with asyncio.timeout(min(self.timeout, 10) if preflight else self.timeout):
                 process = await asyncio.create_subprocess_exec(
                     self.executable, *args, cwd=self.cwd, start_new_session=True,
-                    env={"HOME": str(self.home), "CODEX_HOME": str(self.home / ".codex"),
-                         "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
+                    env=self.environment(),
                     stdin=asyncio.subprocess.PIPE if prompt is not None or stdio_rpc else asyncio.subprocess.DEVNULL,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.STDOUT if include_stderr else asyncio.subprocess.PIPE,

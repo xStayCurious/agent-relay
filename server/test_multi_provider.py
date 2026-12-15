@@ -191,7 +191,12 @@ def test_claude_project_turn_runs_the_cli_without_tools(tmp_path, monkeypatch):
         f"print(json.dumps({{'type': 'result', 'subtype': 'success', 'is_error': False, 'result': 'ok', "
         f"'session_id': {SESSION!r}, 'usage': {{'input_tokens': 3, 'output_tokens': 2}}, "
         "'modelUsage': {'claude-x': {'outputTokens': 2}}}))\n")
-    out = asyncio.run(project_turn(fake_cli(tmp_path, script), None, "sonnet", "low", "Review this"))
+    cli = fake_cli(tmp_path, script.replace("assert 'ANTHROPIC_API_KEY' not in os.environ\n",
+        "assert 'ANTHROPIC_API_KEY' not in os.environ and os.environ['DISABLE_AUTOUPDATER'] == '1'\n"))
+    claude = tmp_path / "claude"
+    cli.executable.rename(claude)
+    from dataclasses import replace
+    out = asyncio.run(project_turn(replace(cli, executable=claude), None, "sonnet", "low", "Review this"))
     assert out["text"] == "ok" and out["session"] == SESSION and out["usage"]["input_tokens"] == 3
 
 
@@ -221,3 +226,20 @@ def test_projects_on_different_providers_run_concurrently(tmp_path):
         _, second = start(client, {"manager_review": "end", "team": "claude"})
         wait_for(lambda: claude.calls and first()["tasks"][0]["status"] != "todo")
         assert claude_done.is_set()
+
+
+def test_team_list_round_trips_from_get(tmp_path):
+    path = str(tmp_path / "relay.db")
+    with TestClient(create_app(path, KEY, owner_key=OWNER, autopilot=Autopilot(path, FakeCodex(), FakeGitHub()))) as client:
+        mine = {"id": "team-a1", "name": "Mine", "failover": "automatic",
+                "agents": {"worker": {"provider": "claude", "model": "sonnet", "effort": "medium",
+                                      "fallback": {"provider": "codex"}}}}
+        saved = client.put("/projects/teams", headers=OWNER_AUTH, json={"teams": [mine], "default": "codex"}).json()
+        custom = [t for t in saved["teams"] if not t["builtin"]]
+        assert custom[0]["status"] == "experimental"
+        # The Android client sends GET's entries (with builtin/status) back when it adds a team.
+        again = client.put("/projects/teams", headers=OWNER_AUTH, json={"teams": custom + [mine | {"id": "team-b2"}],
+                                                                        "default": "team-a1"})
+        assert again.status_code == 200 and again.json()["default"] == "team-a1"
+        assert client.put("/projects/teams", headers=OWNER_AUTH, json={"teams": [mine | {"agents": {
+            "specialist": {"provider": "codex"}}}]}).status_code == 422

@@ -23,8 +23,18 @@ Done (backend, tested with fakes; no live provider run):
   - concurrency;
   - a CLI argv test.
 
+Integrated (December 15): Codex's PR #26 (`2843e8c`, Android only) is merged into the canonical branch.
+
+Reconciled against the backend:
+- dropped the unscheduled `specialist` seat and the per-role turn and token fields, which the backend rejects;
+- the team list now round-trips from GET to PUT;
+- added the failover approval label, and starting/legacy flags for agents;
+- added per-provider turn budgets in Policy.
+
+The Claude role now runs with self-update and telemetry off. The Pi procedure is [deploy/multi-provider-upgrade.md](deploy/multi-provider-upgrade.md): Claude CLI 2.1.347 for ARM64 from npm, hash-pinned, plus a DNS and memory drop-in.
+
 Next:
-1. Merge Codex's Android branch when it is ready, then produce one APK from the canonical branch.
+1. The owner runs the upgrade and the first mixed pilot. This is the gate before parallel tasks within a project.
 2. The owner runs the first mixed pilot. Use the `codex-claude-review` team on a disposable repository: it is the smallest Claude seat. Then try `claude-codex-review`.
 3. Run tasks in parallel inside one project. This needs per-task flight and active records, base-moved handling, and file ownership. Not started.
 4. Claude Cloud via GitHub completion reports stays out of scope: there is no result channel, see FEASIBILITY.md.

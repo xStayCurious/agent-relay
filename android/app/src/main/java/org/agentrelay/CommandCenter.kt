@@ -537,7 +537,7 @@ private fun NeedsYou(pr: JSONObject, send: (String, JSONObject, String) -> Unit)
         Panel(Modifier.fillMaxWidth(), accent = p.warning) {
             SectionLabel(when (a.str("kind")) {
                 "create_repo" -> "Create repository"; "use_repo" -> "Use repository"; "start_task" -> "Start task"
-                "merge" -> "Merge"; "environment" -> "Codex environment"; else -> "Decision"
+                "merge" -> "Merge"; "environment" -> "Codex environment"; "failover" -> "Provider failover"; else -> "Decision"
             })
             Text(a.str("text"), style = MaterialTheme.typography.bodyMedium)
             if (a.str("kind") == "environment") {

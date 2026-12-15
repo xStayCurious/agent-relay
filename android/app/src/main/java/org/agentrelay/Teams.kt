@@ -76,7 +76,7 @@ internal fun TeamSettings(model: WorkspaceModel, project: JSONObject, submit: (J
     val selected = teams[team.ifBlank { default }]
     val effective = project.optJSONObject("effective")?.optJSONObject("agents")
     val assigned = selected?.optJSONObject("agents")
-    listOf("manager", "worker", "troubleshooter", "reviewer", "specialist").forEach { role ->
+    listOf("manager", "worker", "troubleshooter", "reviewer").forEach { role ->
         val spec = assigned?.optJSONObject(role) ?: effective?.optJSONObject(role)
         val provider = spec?.strOrNull("provider")
         if (spec != null && provider != null && spec.opt("enabled") != false) {
@@ -153,7 +153,7 @@ private fun TeamEditor(model: WorkspaceModel, seed: JSONObject, providers: List<
         text = {
             Column(Modifier.heightIn(max = 520.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (!project) OutlinedTextField(name, { name = it.take(60) }, label = { Text("Team name") }, singleLine = true)
-                FilterRow(listOf("manager", "worker", "troubleshooter", "reviewer", "specialist"), role, Roles::label, { p.accent }) { role = it }
+                FilterRow(listOf("manager", "worker", "troubleshooter", "reviewer"), role, Roles::label, { p.accent }) { role = it }
                 val choices = providers.filter { it.optBoolean("enabled") && role in it.optJSONArray("roles").strs() }
                 FilterRow(listOf("") + choices.map { it.str("id") }, provider.orEmpty(),
                     { if (it.isBlank()) "Inherit" else Providers.label(it) }, { p.accent }) { choice ->
@@ -161,7 +161,7 @@ private fun TeamEditor(model: WorkspaceModel, seed: JSONObject, providers: List<
                     else specs[role] = JSONObject(spec.toString()).put("provider", choice).apply { remove("model"); remove("effort") }
                 }
                 if (provider != null) {
-                    if (provider == "claude" && role != "reviewer") Text("Experimental · Claude ${Roles.label(role).lowercase()}",
+                    if (provider == "claude") Text("Experimental · Claude ${Roles.label(role).lowercase()}",
                         color = p.warning, style = MaterialTheme.typography.labelSmall)
                     if (capabilities?.optBoolean("model") == true) {
                         val models = catalog?.optJSONArray("models").objs().associateBy { it.str("id") }
@@ -180,10 +180,6 @@ private fun TeamEditor(model: WorkspaceModel, seed: JSONObject, providers: List<
                         { if (it.isBlank()) "No fallback" else "${Providers.label(it)} fallback" }, { p.accent }) {
                         set("fallback", if (it.isBlank()) null else JSONObject().put("provider", it))
                     }
-                    OutlinedTextField(spec.str("max_turns"), { set("max_turns", it.toIntOrNull()?.takeIf { n -> n > 0 }) },
-                        label = { Text("Role turn limit") }, singleLine = true)
-                    OutlinedTextField(spec.str("max_tokens"), { set("max_tokens", it.toLongOrNull()?.takeIf { n -> n > 0 }) },
-                        label = { Text("Role token budget") }, singleLine = true)
                 }
                 if (!project) FilterRow(listOf("off", "ask", "automatic"), failover,
                     { when (it) { "off" -> "Pause"; "ask" -> "Ask to fail over"; else -> "Auto failover" } }, { p.accent }) { failover = it }

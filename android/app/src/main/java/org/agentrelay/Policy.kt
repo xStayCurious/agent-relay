@@ -38,6 +38,9 @@ internal fun PolicyEditor(model: WorkspaceModel, config: JSONObject, effective: 
     var maxTokens by remember(config.toString()) { mutableStateOf(b.nstr("max_tokens") ?: "") }
     var maxHours by remember(config.toString()) { mutableStateOf(b.nstr("max_turn_hours") ?: "") }
     var quota by remember(config.toString()) { mutableStateOf(b.nstr("quota_pause_percent") ?: "") }
+    val pb = b?.optJSONObject("providers")
+    var codexTurns by remember(config.toString()) { mutableStateOf(pb?.optJSONObject("codex").nstr("max_turns") ?: "") }
+    var claudeTurns by remember(config.toString()) { mutableStateOf(pb?.optJSONObject("claude").nstr("max_turns") ?: "") }
     val ctx = config.optJSONObject("context")
     var customContext by remember(config.toString()) { mutableStateOf(ctx != null) }
     val eff = effective?.optJSONObject("context")
@@ -117,8 +120,13 @@ internal fun PolicyEditor(model: WorkspaceModel, config: JSONObject, effective: 
             NumberField("Max agent hours", maxHours, Modifier.weight(1f), decimal = true) { maxHours = it }
             NumberField("Pause at quota %", quota, Modifier.weight(1f)) { quota = it }
         }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            NumberField("Codex turns", codexTurns, Modifier.weight(1f)) { codexTurns = it }
+            NumberField("Claude turns", claudeTurns, Modifier.weight(1f)) { claudeTurns = it }
+        }
         Text((if (project) "Blank inherits the global budgets. " else "Blank means no budget. ") +
-            "Reaching any budget pauses the project. Token budgets count only usage Codex reports.",
+            "Reaching a project budget pauses the project. Reaching a provider budget makes that provider unavailable, " +
+            "so its roles fail over or pause. Token budgets count only provider-reported usage.",
             style = MaterialTheme.typography.labelSmall, color = p.faint)
     }
 
@@ -165,6 +173,12 @@ internal fun PolicyEditor(model: WorkspaceModel, config: JSONObject, effective: 
         maxTokens.toLongOrNull()?.let { budgets.put("max_tokens", it.coerceIn(1000, 10_000_000_000)) }
         maxHours.toDoubleOrNull()?.takeIf { it > 0 }?.let { budgets.put("max_turn_hours", it.coerceAtMost(500.0)) }
         quota.toIntOrNull()?.let { budgets.put("quota_pause_percent", it.coerceIn(1, 100)) }
+        val perProvider = JSONObject()
+        codexTurns.toIntOrNull()?.let { perProvider.put("codex", JSONObject().put("max_turns", it.coerceIn(1, 1000))) }
+        claudeTurns.toIntOrNull()?.let { perProvider.put("claude", JSONObject().put("max_turns", it.coerceIn(1, 1000))) }
+        pb?.optJSONObject("codex")?.opt("max_tokens")?.let { if (perProvider.has("codex")) perProvider.getJSONObject("codex").put("max_tokens", it) }
+        pb?.optJSONObject("claude")?.opt("max_tokens")?.let { if (perProvider.has("claude")) perProvider.getJSONObject("claude").put("max_tokens", it) }
+        if (perProvider.length() > 0) budgets.put("providers", perProvider)
         body.put("budgets", if (budgets.length() == 0) JSONObject.NULL else budgets)
         body.put("context", if (customContext) JSONObject().put("max_files", (files.toIntOrNull() ?: 8).coerceIn(0, 30))
             .put("max_source_chars", (chars.toIntOrNull() ?: 16000).coerceIn(0, 28000)) else JSONObject.NULL)
