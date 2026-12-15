@@ -44,7 +44,10 @@ POLICIES = {
 }
 BUILDS = ("android", "python", "node", "generic")
 ROLES = ("manager", "worker", "troubleshooter", "reviewer")
-MODEL_ID = r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}"
+PROVIDERS = ("codex", "claude")
+MODEL_ID = r"[A-Za-z0-9][A-Za-z0-9_.:\[\]-]{0,127}"
+CLAUDE_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+MAX_FAILOVERS = 2
 USAGE_KEYS = ("input_tokens", "cached_input_tokens", "cache_write_input_tokens", "output_tokens", "reasoning_output_tokens")
 # Resource defaults by policy. Every field stays independently configurable globally and per project.
 PRESETS = {
@@ -68,6 +71,50 @@ CAPABILITIES = {
                             "confirms a different model.",
     "quota": "account/rateLimits/read from the Pi's signed-in Codex app-server, read-only.",
 }
+CLAUDE_CAPABILITIES = {
+    "provider": "claude", "cli": "Claude Code CLI (claude -p, checked against 2.1.347)",
+    "model_on_new_thread": True, "model_on_resume": True, "reasoning_effort": True, "confirmed_model": True,
+    "model": "Sent as --model on every turn. A resumed session can change model, so no new session is needed.",
+    "reasoning_effort_note": "Sent as --effort (low, medium, high, xhigh or max). The CLI accepts it; the result does "
+                             "not echo it back, so the UI shows it as sent, not confirmed.",
+    "usage": "Each result reports that turn's tokens. Output tokens include thinking.",
+    "confirmed_model_note": "The result's modelUsage names the models that answered; the one with the most output is shown.",
+    "quota": "Observed from rate_limit_event during turns. There is no standalone query, so it is as fresh as the last turn.",
+}
+PROVIDER_INFO = {
+    "codex": {"label": "Codex", "execution": "cloud", "delivery": ["relay", "push"],
+              "capabilities": {"model": True, "effort": False, "confirmed_model": "reroute_only", "usage": "thread_totals",
+                               "quota": "query", "resume_model_change": False},
+              "notes": [CAPABILITIES["reasoning_effort_note"], CAPABILITIES["confirmed_model_note"]]},
+    "claude": {"label": "Claude", "execution": "local_cli", "delivery": ["relay"],
+               "capabilities": {"model": True, "effort": True, "confirmed_model": "reported", "usage": "per_turn",
+                                "quota": "observed", "resume_model_change": True},
+               "notes": ["Runs the official claude -p on the Pi under the claude.ai sign-in, with every tool and MCP "
+                         "server disabled. The relay applies and verifies its edits like Codex relay delivery.",
+                         CLAUDE_CAPABILITIES["quota"]]},
+}
+# The CLI has no model listing; these aliases are named in `claude --help` and the model docs.
+CLAUDE_MODELS = [{"id": alias, "title": f"{alias.capitalize()} (latest)", "kind": "alias", "description": None,
+                  "is_default": False, "efforts": list(CLAUDE_EFFORTS), "default_effort": None}
+                 for alias in ("fable", "opus", "sonnet", "haiku")]
+
+
+def team(tid, name, status, manager, worker, troubleshooter, reviewer):
+    return {"id": tid, "name": name, "builtin": True, "status": status,
+            "agents": {"manager": {"provider": manager}, "worker": {"provider": worker},
+                       "troubleshooter": {"provider": troubleshooter}, "reviewer": {"provider": reviewer}}}
+
+
+# Experimental until a live pilot verifies Claude in that seat.
+BUILTIN_TEAMS = [
+    team("codex", "Codex only", "supported", "codex", "codex", "codex", "codex"),
+    team("codex-claude-review", "Codex builds, Claude reviews", "experimental", "codex", "codex", "codex", "claude"),
+    team("claude-codex-review", "Claude builds, Codex reviews", "experimental", "codex", "claude", "claude", "codex"),
+    team("codex-manager-claude-dev", "Codex manager, Claude developers", "experimental", "codex", "claude", "claude", "claude"),
+    team("claude-manager-codex-dev", "Claude manager, Codex developers", "experimental", "claude", "codex", "codex", "codex"),
+    team("claude", "Claude only", "experimental", "claude", "claude", "claude", "claude"),
+]
+TASK_PREFIX = re.compile(r"^\s*(?:\[?(?:t|task)\s*#?\d+\]?\s*[:.)\-–—]\s*|\[t\d+\]\s*)", re.I)
 REPO = re.compile(r"[A-Za-z0-9._-]{1,100}")
 ACCOUNT = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})")
 SAFE_PATH = re.compile(r"(?!/)(?!.*(?:^|/)\.\.(?:/|$))(?!\.git(?:/|$))[A-Za-z0-9._@+/ -]{1,200}")
@@ -284,7 +331,9 @@ class Strict(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
-Effort = Literal["none", "minimal", "low", "medium", "high", "xhigh"]
+Effort = Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+Provider = Literal["codex", "claude"]
+TEAM_ID = r"[a-z0-9][a-z0-9-]{0,39}"
 
 
 class RoleModels(Strict):
@@ -304,6 +353,32 @@ class RoleEfforts(Strict):
 class Escalation(Strict):
     after: int = Field(2, ge=1, le=10)
     model: str | None = Field(None, pattern=MODEL_ID)
+    provider: Provider | None = None
+
+
+class Fallback(Strict):
+    provider: Provider
+    model: str | None = Field(None, pattern=MODEL_ID)
+
+
+class AgentSpec(Strict):
+    provider: Provider | None = None
+    model: str | None = Field(None, pattern=MODEL_ID)
+    effort: Effort | None = None
+    instructions: str | None = Field(None, max_length=2000)
+    fallback: Fallback | None = None
+
+
+class RoleAgents(Strict):
+    manager: AgentSpec | None = None
+    worker: AgentSpec | None = None
+    troubleshooter: AgentSpec | None = None
+    reviewer: AgentSpec | None = None
+
+
+class ProviderBudget(Strict):
+    max_tokens: int | None = Field(None, ge=1000, le=10**10)
+    max_turns: int | None = Field(None, ge=1, le=1000)
 
 
 class Budgets(Strict):
@@ -311,6 +386,7 @@ class Budgets(Strict):
     max_turns: int | None = Field(None, ge=1, le=1000)
     max_turn_hours: float | None = Field(None, gt=0, le=500)
     quota_pause_percent: int | None = Field(None, ge=1, le=100)
+    providers: dict[Provider, ProviderBudget] | None = None
 
 
 class ContextLimits(Strict):
@@ -327,6 +403,25 @@ class Policy(Strict):
     context: ContextLimits | None = None
     manager_review: Literal["each_task", "milestone", "end"] | None = None
     review: bool | None = None
+    team: str | None = Field(None, pattern=TEAM_ID)
+    agents: RoleAgents | None = None
+    failover: Literal["off", "ask", "automatic"] | None = None
+
+
+class Team(Strict):
+    id: str = Field(pattern=TEAM_ID)
+    name: str = Field(min_length=1, max_length=60)
+    agents: RoleAgents
+    failover: Literal["off", "ask", "automatic"] | None = None
+
+
+class Teams(Strict):
+    teams: list[Team] = Field(default_factory=list, max_length=20)
+    default: str | None = Field(None, pattern=TEAM_ID)
+
+
+class Rename(Strict):
+    name: str = Field(min_length=1, max_length=60)
 
 
 class NewProject(Strict):
@@ -343,6 +438,7 @@ class NewProject(Strict):
     repository: str | None = Field(None, max_length=140)
     model: str | None = Field(None, max_length=128)
     config: Policy | None = None
+    name: str | None = Field(None, min_length=1, max_length=60)
 
 
 class Answers(Strict):
@@ -381,6 +477,13 @@ def extract_json(text):
     return data
 
 
+def clean_title(title, tid=None):
+    """Drop a task-ID prefix the manager repeated in the title ("t3: ...", "Task 3 - ..."); the ID is shown separately."""
+    text = str(title or "Task")
+    cleaned = TASK_PREFIX.sub("", text, count=1).strip()
+    return cleaned or text
+
+
 def clip(value, limit):
     value = "".join(c for c in str(value or "") if safe_approved_text(c))
     return value if len(value) <= limit else value[:limit - 1] + "…"
@@ -395,8 +498,10 @@ def slug(value):
 class Autopilot:
     ACTIVE = {"interviewing", "planning", "creating_repo", "running"}
 
-    def __init__(self, path, codex, github=None, *, poll=5.0, clock=time.time, backoff=1.0):
+    def __init__(self, path, codex, github=None, *, claude=None, poll=5.0, clock=time.time, backoff=1.0):
         self.path, self.codex, self.github, self.poll, self.clock = path, codex, github, poll, clock
+        self.clients = {"codex": codex, "claude": claude}
+        self.health, self.observed = {}, {}
         self.backoff = backoff
         self.worker = None
         self.wake = asyncio.Event()
@@ -410,7 +515,7 @@ class Autopilot:
             db.execute("CREATE INDEX IF NOT EXISTS autopilot_events_project ON autopilot_events(project, at)")
             db.execute("CREATE TABLE IF NOT EXISTS autopilot_commands(id INTEGER PRIMARY KEY AUTOINCREMENT, project TEXT, kind TEXT, body TEXT)")
             columns = {row[1] for row in db.execute("PRAGMA table_info(autopilot_events)")}
-            for column in ("task", "role", "severity", "detail"):
+            for column in ("task", "role", "severity", "detail", "provider", "agent"):
                 if column not in columns:
                     db.execute(f"ALTER TABLE autopilot_events ADD COLUMN {column} TEXT")
             db.execute("CREATE TABLE IF NOT EXISTS autopilot_settings(key TEXT PRIMARY KEY, data TEXT NOT NULL)")
@@ -418,10 +523,31 @@ class Autopilot:
             db.execute("CREATE INDEX IF NOT EXISTS autopilot_turns_project ON autopilot_turns(project, at)")
             for (data,) in db.execute("SELECT data FROM autopilot_projects").fetchall():
                 project = json.loads(data)
+                self.migrate(project)
+                flight = project.get("flight") or {}
+                if flight.get("provider") == "claude" and flight.get("operation") == "claude turn":
+                    # A tool-free Claude turn writes nothing: an interrupted one is simply not done.
+                    project.pop("flight")
+                    for t in project["tasks"]:
+                        if t["status"] == "working":
+                            t["status"] = "fixing" if t.get("pr") and t.get("sha") else "todo"
+                    project.pop("active", None)
                 if project.get("flight") or any(t["status"] == "working" for t in project["tasks"]):
                     project.setdefault("frozen_from", project["status"])
                     project.update(status="uncertain", reason="Interrupted operation. Check Cloud and GitHub before starting any replacement.")
-                    db.execute("UPDATE autopilot_projects SET data=? WHERE id=?", (json.dumps(project), project["id"]))
+                db.execute("UPDATE autopilot_projects SET data=? WHERE id=?", (json.dumps(project), project["id"]))
+
+    def migrate(self, project):
+        """Compatible upgrades of stored projects: names, clean task titles and honest usage coverage."""
+        project.setdefault("name", project.get("title"))
+        for t in project["tasks"]:
+            t["title"] = clean_title(t["title"], t["id"])
+        if "usage" not in project and (project.get("manager_session") or project.get("iterations")):
+            project["usage"] = {"turns": 0, "seconds": 0.0, "reported_turns": 0} | {k: 0 for k in USAGE_KEYS} | {
+                "unmeasured_before": self.clock(), "coverage": "none"}
+        elif project.get("usage"):
+            project["usage"].setdefault("coverage", "full" if project["usage"].get("reported_turns") == project["usage"].get("turns")
+                                        else "none" if not project["usage"].get("reported_turns") else "partial")
 
     def load(self, pid):
         with connect(self.path) as db:
@@ -436,7 +562,7 @@ class Autopilot:
             db.execute("INSERT OR REPLACE INTO autopilot_projects VALUES (?,?,?)",
                        (project["id"], json.dumps(project), project["updated"]))
 
-    def event(self, project, kind, text, *, task=None, role=None, severity=None):
+    def event(self, project, kind, text, *, task=None, role=None, severity=None, provider=None, agent=None):
         """Timeline entry: one-line summary plus optional technical detail, tagged by task, agent role and severity."""
         text = str(text or "")
         found = re.match(r"(t\d+)\b", text)
@@ -445,12 +571,19 @@ class Autopilot:
         if severity is None:
             lowered = text.lower()
             severity = ("error" if kind in {"error", "uncertain", "blocked"} or "failed" in lowered or "refused" in lowered
-                        else "warning" if kind in {"paused", "stopped", "review", "model"} or "limit" in lowered or "budget" in lowered
+                        else "warning" if kind in {"paused", "stopped", "review", "model", "failover", "provider"} or "limit" in lowered or "budget" in lowered
                         else "success" if kind in {"merge", "build", "repo", "done"} else "info")
         summary, _, detail = text.partition("\n")
+        active = project.get("active") or {}
+        if role and active.get("role") == role:
+            provider, agent = provider or active.get("provider"), agent or active.get("thread")
+        elif role and not provider:
+            provider = self.effective(project)["agents"].get(role, {}).get("provider") if role in ROLES else None
         with connect(self.path) as db:
-            db.execute("INSERT INTO autopilot_events(project,at,kind,text,task,role,severity,detail) VALUES (?,?,?,?,?,?,?,?)",
-                       (project["id"], self.clock(), kind, clip(summary, 400), task, role, severity, clip(detail, 1500) or None))
+            db.execute("INSERT INTO autopilot_events(project,at,kind,text,task,role,severity,detail,provider,agent) "
+                       "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                       (project["id"], self.clock(), kind, clip(summary, 400), task, role, severity, clip(detail, 1500) or None,
+                        provider, agent))
 
     def all(self):
         with connect(self.path) as db:
@@ -504,64 +637,122 @@ class Autopilot:
         self.event(project, status, reason)
 
     # provider access
-    async def ask(self, project, prompt, session=None, environment=None, model=None):
-        """One Codex Cloud turn through the isolated role; returns (text, session)."""
-        if self.codex is None:
-            raise NotSubmitted("Codex role is not enabled")
+    def client(self, provider):
+        return self.clients.get(provider)
+
+    async def ask(self, project, prompt, session=None, environment=None, model=None, *, provider="codex", effort=None):
+        """One provider turn through its isolated role; returns (outcome, session)."""
+        client = self.client(provider)
+        if client is None:
+            raise NotSubmitted(f"{provider} role is not enabled")
         if len(prompt) > PROMPT_LIMIT or not safe_approved_text(prompt):
             raise ValueError("Project context exceeds the safe prompt limit")
-        project["flight"] = {"operation": "cloud turn", "thread": session, "id": uuid4().hex}
+        project["flight"] = {"operation": "cloud turn" if provider == "codex" else "claude turn", "provider": provider, "thread": session, "id": uuid4().hex}
         self.save(project)
 
         def remember(reference):
             project["flight"]["thread"] = reference
             self.save(project)
 
-        outcome = await self.codex.project_send(environment, session, model, prompt, remember)
+        if provider == "claude":
+            outcome = await client.project_send(None, session, model, prompt, remember, effort=effort)
+        else:
+            outcome = await client.project_send(environment, session, model, prompt, remember)
         flight = project.pop("flight")
         return outcome, outcome.get("session") or flight["thread"]
 
+    def agent_for(self, project, role, task=None):
+        """The agent seat for a role: provider, model, effort and fallback after escalation and failover."""
+        policy = self.effective(project)
+        seat = dict(policy["agents"][role])
+        seat["reason"] = "assigned"
+        escalation = policy["escalation"]
+        if (task is not None and role in {"worker", "troubleshooter"} and (escalation.get("model") or escalation.get("provider"))
+                and task.get("failures", 0) >= escalation["after"]):
+            provider = escalation.get("provider") or seat["provider"]
+            seat.update(provider=provider, model=escalation.get("model"), source="escalation", reason="escalation")
+        override = (project.get("overrides") or {}).get(role)
+        if override:
+            seat.update(provider=override["provider"], model=override.get("model"), source="failover", reason="failover",
+                        provider_source="failover")
+        seat["effort_applied"] = seat["provider"] == "claude" and seat.get("effort") in CLAUDE_EFFORTS
+        return seat
+
+    def model_for(self, project, role, task=None):
+        seat = self.agent_for(project, role, task)
+        return seat["model"], seat["source"], seat["effort"]
+
     async def turn(self, project, prompt, *, role, task=None, session=None, environment=None, context=None):
-        """One agent turn with the role's model policy, budgets and usage accounting; returns (text, session)."""
-        model, source, effort = self.model_for(project, role, task)
+        """One agent turn with the role's provider, model policy, budgets and usage accounting; returns (text, session)."""
+        seat = self.agent_for(project, role, task)
+        provider, model, effort = seat["provider"], seat["model"], seat["effort"]
         threads = project.setdefault("threads", {})
+        previous = session
         if session:
-            current = threads[session]["model"] if session in threads else project.get("model")
-            if current != model:  # Cloud resume cannot change a thread's model
+            entry = threads.get(session) or {}
+            current = entry.get("model", project.get("model"))
+            if entry.get("provider", "codex") != provider:
+                self.event(project, "model", f"{role}: moving to {PROVIDER_INFO[provider]['label']} in a new session with "
+                                             f"transferred context.", task=task["id"] if task else None)
+                session = None
+            elif provider == "codex" and current != model:  # Cloud resume cannot change a thread's model
                 self.event(project, "model", f"{role}: new thread for {model or 'the provider default'} with transferred "
                                              f"context (thread {session[:8]} uses {current or 'the provider default'}).")
                 session = None
         if session is None and context is not None:
             prompt = context() + "\n\n" + prompt
-        reason = await self.budget_reason(project)
+        if seat.get("instructions"):
+            prompt = f"Owner instructions for the {role}: {seat['instructions']}\n\n{prompt}"
+        reason = await self.budget_reason(project, provider)
         if reason:
-            self.pause(project, reason)
+            if reason.startswith("provider:"):
+                await self.unavailable(project, role, seat, reason.removeprefix("provider:"), task)
+            else:
+                self.pause(project, reason)
+            return None
+        health = self.health.get(provider) or {}
+        if health.get("state") in {"exhausted", "signed_out", "unavailable"} and (health.get("resets_at") or 0) > self.clock():
+            await self.unavailable(project, role, seat, health.get("reason") or health["state"], task)
             return None
         record = {"id": uuid4().hex[:12], "role": role, "task": task["id"] if task else None, "started": self.clock(),
-                  "requested_model": model, "model_source": source, "requested_effort": effort, "effort_applied": False,
-                  "new_thread": session is None, "resumed": session, "prompt_chars": len(prompt)}
+                  "provider": provider, "execution": PROVIDER_INFO[provider]["execution"],
+                  "requested_model": model, "model_source": seat["source"], "requested_effort": effort,
+                  "effort_applied": seat["effort_applied"], "reason": seat["reason"],
+                  "new_thread": session is None, "resumed": session, "previous": previous if session is None else None,
+                  "prompt_chars": len(prompt)}
         outcome, result = None, None
         live = {"role": role, "task": task["id"] if task else None, "started": record["started"], "requested_model": model,
-                "model_source": source, "requested_effort": effort, "thread": session}
+                "model_source": seat["source"], "requested_effort": effort, "thread": session, "provider": provider}
         project["active"] = live
         if task is not None:
             task["phase"] = role
         self.save(project)
         try:
-            outcome, thread = await self.ask(project, prompt, session, environment, model if session is None else None)
+            outcome, thread = await self.ask(project, prompt, session, environment,
+                                             model if session is None or provider == "claude" else None,
+                                             provider=provider, effort=effort if seat["effort_applied"] else None)
             result = (outcome.get("text") or "", thread)
             record["outcome"] = "completed"
+            self.health[provider] = {"state": "ok", "since": self.clock(), "reason": None, "failures": 0}
         except NotSubmitted:
             project.pop("flight", None)
             record["outcome"] = "not_submitted"
-            self.retry(project, "Codex unavailable. Check the installed role and authentication.", 30)
-        except (SubmissionUncertain, DirectProblem, OSError, TimeoutError) as exc:
-            record["outcome"] = "uncertain"
-            if isinstance(exc, DirectProblem) and not exc.uncertain:
+            self.retry(project, f"{PROVIDER_INFO[provider]['label']} unavailable. Check the installed role and authentication.", 30)
+        except DirectProblem as exc:
+            definite = not exc.uncertain or provider == "claude"  # a tool-free Claude turn writes nothing anywhere
+            record["outcome"] = "rejected" if definite else "uncertain"
+            if definite:
+                project.pop("flight", None)
+                await self.problem(project, role, seat, exc.reason, task)
+            else:
+                self.pause(project, "Cloud delivery uncertain. Inspect the thread and GitHub. No automatic retry.", "uncertain")
+        except (SubmissionUncertain, OSError, TimeoutError):
+            if provider == "claude":
                 project.pop("flight", None)
                 record["outcome"] = "rejected"
-                self.pause(project, f"Check Codex {exc.reason} on the Pi, then resume.")
+                await self.problem(project, role, seat, "interrupted", task)
             else:
+                record["outcome"] = "uncertain"
                 self.pause(project, "Cloud delivery uncertain. Inspect the thread and GitHub. No automatic retry.", "uncertain")
         project.pop("active", None)
         if task is not None:
@@ -569,52 +760,156 @@ class Autopilot:
         self.account(project, record, outcome, result[1] if result else (project.get("flight") or {}).get("thread"), task)
         return result
 
-    def model_for(self, project, role, task=None):
-        policy = self.effective(project)
-        model, source = policy["models"][role], policy["sources"][role]
-        escalation = policy["escalation"]
-        if (task is not None and role in {"worker", "troubleshooter"} and escalation.get("model")
-                and task.get("failures", 0) >= escalation["after"]):
-            model, source = escalation["model"], "escalation"
-        return model, source, policy["efforts"][role]
+    async def problem(self, project, role, seat, reason, task):
+        """A definite provider failure: nothing was delivered. Retry, fail over, or ask the owner."""
+        provider, label = seat["provider"], PROVIDER_INFO[seat["provider"]]["label"]
+        health = self.health.setdefault(provider, {"state": "ok", "failures": 0})
+        health["failures"] = health.get("failures", 0) + 1
+        if reason == "quota":
+            health.update(state="exhausted", since=self.clock(), reason=f"{label} usage limit reached",
+                          resets_at=self.resets(provider) or self.clock() + 900)
+        elif reason == "sign_in":
+            health.update(state="signed_out", since=self.clock(), reason=f"{label} is signed out on the Pi",
+                          resets_at=self.clock() + 900)
+        elif reason in {"interrupted", "provider_error"} and health["failures"] < 3:
+            self.retry(project, f"{role}: {label} turn failed ({reason}); nothing was delivered. Retrying.", 60)
+            return
+        elif reason in {"interrupted", "provider_error"}:
+            health.update(state="unavailable", since=self.clock(), reason=f"{label} failed {health['failures']} turns in a row",
+                          resets_at=self.clock() + 900)
+        else:
+            self.pause(project, f"Check {label} {reason} for the {role} on the Pi or in the project's agent policy, then resume.")
+            return
+        self.event(project, "provider", f"{label}: {health['reason']}.", role=role, severity="warning")
+        await self.unavailable(project, role, seat, health["reason"], task)
+
+    async def unavailable(self, project, role, seat, why, task):
+        """Move a role to its fallback provider when the policy allows; never loop."""
+        mode = self.effective(project)["failover"]
+        fallback = seat.get("fallback")
+        count = (task or project).get("failovers", 0)
+        healthy = fallback and self.client(fallback["provider"]) is not None and (
+            (self.health.get(fallback["provider"]) or {}).get("state", "ok") == "ok")
+        label = PROVIDER_INFO[seat["provider"]]["label"]
+        if mode == "off" or not fallback or fallback["provider"] == seat["provider"] or not healthy or count >= MAX_FAILOVERS:
+            note = ("" if fallback else " No fallback is configured.") + (
+                " The fallback provider is not available." if fallback and not healthy else "") + (
+                f" Failover limit ({MAX_FAILOVERS}) reached." if count >= MAX_FAILOVERS else "")
+            self.pause(project, f"{label} unavailable for the {role}: {why}.{note} Resume after it recovers or change the team.")
+            return
+        value = {"role": role, "provider": fallback["provider"], "model": fallback.get("model"), "from": seat["provider"],
+                 "why": clip(why, 200)}
+        target = PROVIDER_INFO[fallback["provider"]]["label"]
+        if mode == "automatic":
+            self.fail_over(project, value, task)
+            project["retry_at"] = 0
+            self.save(project)
+            return
+        if self.pending(project, "failover") is None:
+            self.approval(project, "failover", f"{label} is unavailable for the {role} ({why}). Move it to {target} "
+                                               "with transferred context?", task=task["id"] if task else None, value=value)
+        project["resume_to"] = project["status"]
+        project["status"] = "awaiting_approval"
+        self.save(project)
+
+    def fail_over(self, project, value, task):
+        project.setdefault("overrides", {})[value["role"]] = {k: value[k] for k in ("provider", "model", "from", "why")} | {
+            "at": self.clock()}
+        holder = task if task is not None else project
+        holder["failovers"] = holder.get("failovers", 0) + 1
+        self.event(project, "failover", f"{value['role']}: {PROVIDER_INFO[value['from']]['label']} to "
+                                        f"{PROVIDER_INFO[value['provider']]['label']} ({value['why']}). Context is transferred "
+                                        "to a new session.", task=task["id"] if task else None, role=value["role"], severity="warning")
+
+    def resets(self, provider):
+        observed = (self.observed.get(provider) or {}).get("windows") or []
+        times = [w["resets_at"] for w in observed if w.get("status") == "rejected" and w.get("resets_at")]
+        return max(times) if times else None
 
     def account(self, project, record, outcome, thread, task):
-        """Record the turn with provider-reported usage; tokens are thread totals, so turns take differences."""
+        """Record the turn with provider-reported usage. Codex reports thread totals (turns take differences);
+        Claude reports each turn's own tokens."""
         now = self.clock()
         outcome = outcome or {}
+        provider = record.get("provider", "codex")
         record.update(ended=now, seconds=round(now - record["started"], 1), thread=thread,
-                      reply_chars=len(outcome.get("text") or ""), usage=None, thread_totals=None, confirmed_model=None)
+                      reply_chars=len(outcome.get("text") or ""), usage=None, thread_totals=None, confirmed_model=None,
+                      confirmed_by="none")
         rerouted = outcome.get("rerouted")
         if isinstance(rerouted, dict) and isinstance(rerouted.get("to"), str):
             record["confirmed_model"], record["rerouted_from"] = clip(rerouted["to"], 128), clip(rerouted.get("from"), 128)
+            record["confirmed_by"] = "reroute"
             self.event(project, "model", f"{record['role']}: provider rerouted {record['rerouted_from']} to {record['confirmed_model']}.")
+        if isinstance(outcome.get("confirmed_model"), str):
+            record["confirmed_model"], record["confirmed_by"] = clip(outcome["confirmed_model"], 128), "reported"
+            record["models"] = [clip(m, 128) for m in outcome.get("models") or []][:4]
+        for key in ("version", "num_turns"):
+            if outcome.get(key) is not None:
+                record[key] = outcome[key]
+        if outcome.get("rate_limits"):
+            self.observed[provider] = {"windows": outcome["rate_limits"][:6], "observed_at": now}
         threads = project.setdefault("threads", {})
         if thread and record["outcome"] == "completed":
+            fresh = thread not in threads
             entry = threads.setdefault(thread, {"model": record["requested_model"], "totals": None})
             if record["new_thread"]:
                 entry["model"] = record["requested_model"]
-            entry.setdefault("created", record["started"])
-            entry.setdefault("parent", project.get("manager_session") if record["role"] != "manager" else None)
+            if fresh:
+                entry.update(created=record["started"], provider=provider, execution=record["execution"],
+                             reason=record["reason"] if not record.get("previous") or record["reason"] != "assigned" else "replaced",
+                             previous=record.get("previous"),
+                             parent=project.get("manager_session") if record["role"] != "manager" else None, tasks=[])
+                if record.get("previous") in threads:
+                    threads[record["previous"]]["replaced_by"] = thread
+                if record["task"]:
+                    project.setdefault("assignments", []).append(
+                        {"task": record["task"], "agent": thread, "provider": provider, "role": record["role"],
+                         "at": now, "reason": entry["reason"]})
+                    del project["assignments"][:-200]
+                self.event(project, "agent", f"{record['role']}: new {PROVIDER_INFO[provider]['label']} session"
+                                             + (f" for {record['task']}" if record["task"] else "") + f" ({entry['reason']}).",
+                           task=record["task"], role=record["role"], severity="info")
+            if record["task"] and record["task"] not in entry.setdefault("tasks", []):
+                entry["tasks"].append(record["task"])
             entry.update(role=record["role"], task=record["task"], last=now, model_source=record["model_source"],
-                         effort=record["requested_effort"], confirmed=record["confirmed_model"] or entry.get("confirmed"),
-                         turns=entry.get("turns", 0) + 1, seconds=round(entry.get("seconds", 0) + record["seconds"], 1))
+                         requested_model=record["requested_model"],
+                         effort=record["requested_effort"], effort_applied=record["effort_applied"],
+                         confirmed=record["confirmed_model"] or entry.get("confirmed"),
+                         confirmed_by=record["confirmed_by"] if record["confirmed_model"] else entry.get("confirmed_by", "none"),
+                         turns=entry.get("turns", 0) + 1, seconds=round(entry.get("seconds", 0) + record["seconds"], 1),
+                         outcome="completed")
             totals = outcome.get("usage")
-            if isinstance(totals, dict):
+            if isinstance(totals, dict) and outcome.get("usage_kind") == "per_turn":
+                record["usage"] = {k: totals.get(k) if isinstance(totals.get(k), int) else None for k in USAGE_KEYS}
+                summed = entry.get("totals") or {}
+                record["thread_totals"] = entry["totals"] = {k: int(summed.get(k) or 0) + int(record["usage"][k] or 0)
+                                                             for k in USAGE_KEYS}
+                entry["usage_kind"] = "per_turn"
+            elif isinstance(totals, dict):
                 totals = {k: int(totals.get(k) or 0) for k in USAGE_KEYS}
                 before = entry.get("totals") or {}
                 record["usage"] = {k: max(0, totals[k] - int(before.get(k) or 0)) for k in USAGE_KEYS}
                 record["thread_totals"] = entry["totals"] = totals
+                entry["usage_kind"] = "thread_totals"
             while len(threads) > 60:
                 threads.pop(next(iter(threads)))
-        usage = project.setdefault("usage", {"turns": 0, "seconds": 0.0, "reported_turns": 0} | {k: 0 for k in USAGE_KEYS})
-        usage["turns"] += 1
-        usage["seconds"] = round(usage["seconds"] + record["seconds"], 1)
-        if record["usage"]:
-            usage["reported_turns"] += 1
-            for k in USAGE_KEYS:
-                usage[k] += record["usage"][k]
-        agent = {k: record.get(k) for k in ("role", "requested_model", "model_source", "requested_effort",
-                                            "confirmed_model", "thread", "outcome", "ended", "seconds", "usage")}
+        elif thread in threads:
+            threads[thread]["outcome"] = record["outcome"]
+        zero = {"turns": 0, "seconds": 0.0, "reported_turns": 0} | {k: 0 for k in USAGE_KEYS}
+        usage = project.setdefault("usage", dict(zero))
+        mine = usage.setdefault("by_provider", {}).setdefault(provider, dict(zero))
+        for bucket in (usage, mine):
+            bucket["turns"] += 1
+            bucket["seconds"] = round(bucket["seconds"] + record["seconds"], 1)
+            if record["usage"]:
+                bucket["reported_turns"] += 1
+                for k in USAGE_KEYS:
+                    bucket[k] += int(record["usage"][k] or 0)
+        usage["coverage"] = ("full" if usage["reported_turns"] == usage["turns"] and not usage.get("unmeasured_before")
+                             else "none" if not usage["reported_turns"] else "partial")
+        agent = {k: record.get(k) for k in ("role", "provider", "requested_model", "model_source", "requested_effort",
+                                            "effort_applied", "confirmed_model", "confirmed_by", "thread", "outcome",
+                                            "ended", "seconds", "usage")}
         if task is not None:
             task["agent"] = agent
         else:
@@ -623,7 +918,8 @@ class Autopilot:
         with connect(self.path) as db:
             db.execute("INSERT INTO autopilot_turns VALUES (?,?,?)", (project["id"], now, json.dumps(record)))
 
-    async def budget_reason(self, project):
+    async def budget_reason(self, project, provider="codex"):
+        """Project budgets pause the project; provider budgets and quota make that provider unavailable."""
         budgets, usage = self.effective(project)["budgets"], project.get("usage") or {}
         tokens = usage.get("input_tokens", 0) + usage.get("output_tokens", 0)
         if budgets.get("max_turns") and usage.get("turns", 0) >= budgets["max_turns"]:
@@ -631,12 +927,18 @@ class Autopilot:
         if budgets.get("max_tokens") and tokens >= budgets["max_tokens"]:
             return f"Token budget reached ({tokens:,} provider-reported tokens). Raise it to continue."
         if budgets.get("max_turn_hours") and usage.get("seconds", 0) >= budgets["max_turn_hours"] * 3600:
-            return f"Agent time budget reached ({usage['seconds'] / 3600:.1f} h of Cloud turns). Raise it to continue."
+            return f"Agent time budget reached ({usage['seconds'] / 3600:.1f} h of agent turns). Raise it to continue."
+        label = PROVIDER_INFO[provider]["label"]
+        mine = (budgets.get("providers") or {}).get(provider) or {}
+        spent = (usage.get("by_provider") or {}).get(provider) or {}
+        if mine.get("max_turns") and spent.get("turns", 0) >= mine["max_turns"]:
+            return f"provider:{label} turn budget reached ({spent['turns']} turns)"
+        if mine.get("max_tokens") and spent.get("input_tokens", 0) + spent.get("output_tokens", 0) >= mine["max_tokens"]:
+            return f"provider:{label} token budget reached"
         if budgets.get("quota_pause_percent"):
-            limits = await self.limits()
-            used = self.quota_used(limits)
+            used = self.quota_used(await self.limits(provider=provider))
             if used is not None and used >= budgets["quota_pause_percent"]:
-                return (f"Codex subscription usage is at {used}% of a limit window (pause at "
+                return (f"{label} subscription usage is at {used}% of a limit window (pause at "
                         f"{budgets['quota_pause_percent']}%). Resume after it resets or raise the threshold.")
         return None
 
@@ -645,11 +947,18 @@ class Autopilot:
         if not limits.get("available"):
             return None
         snaps = [limits.get("primary")] + list(limits.get("by_limit") or [])
-        values = [w["used_percent"] for s in snaps if s for w in s.get("windows", [])]
+        values = [w["used_percent"] for s in snaps if s for w in s.get("windows", []) if w.get("used_percent") is not None]
         return max(values) if values else None
 
-    async def limits(self, refresh=False):
-        """Official subscription usage windows, cached for five minutes."""
+    async def limits(self, refresh=False, provider="codex"):
+        """Official subscription usage windows: Codex is queried (cached five minutes); Claude is observed in turns."""
+        if provider == "claude":
+            seen = self.observed.get("claude")
+            if not seen:
+                return {"available": False, "reason": "No Claude turn has reported rate limits yet.", "checked_at": None}
+            return {"available": True, "checked_at": seen["observed_at"], "source": "observed",
+                    "primary": {"name": "claude", "plan": None, "reached": None, "credits": None, "windows": seen["windows"]},
+                    "by_limit": [], "usage_allowed": not any(w.get("status") == "rejected" for w in seen["windows"])}
         if self.quota and not refresh and self.clock() - self.quota[0] < 300:
             return self.quota[1]
         discover = getattr(self.codex, "discover", None)
@@ -658,6 +967,12 @@ class Autopilot:
         else:
             try:
                 result = {"available": True} | (await discover("limits"))["limits"]
+                primary, unique = result.get("primary"), []
+                for snap in result.get("by_limit") or []:  # older roles repeat the primary limit here
+                    if snap and not any((snap.get("name") and snap.get("name") == s.get("name")) or snap.get("windows") == s.get("windows")
+                                        for s in [primary, *unique] if s):
+                        unique.append(snap)
+                result["by_limit"] = unique
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -673,25 +988,60 @@ class Autopilot:
             row = db.execute("SELECT data FROM autopilot_settings WHERE key='defaults'").fetchone()
         return json.loads(row[0]) if row else {}
 
+    def teams(self):
+        with connect(self.path) as db:
+            row = db.execute("SELECT data FROM autopilot_settings WHERE key='teams'").fetchone()
+        saved = json.loads(row[0]) if row else {}
+        custom = [t | {"builtin": False, "status": "experimental" if any(
+            (a or {}).get("provider") == "claude" for a in t["agents"].values()) else "supported"} for t in saved.get("teams", [])]
+        return {"default": saved.get("default") or "codex", "teams": BUILTIN_TEAMS + custom}
+
+    def team_of(self, team_id):
+        return next((t for t in self.teams()["teams"] if t["id"] == team_id), None)
+
     def effective(self, project):
-        """Requested policy: project setting, then global default, then policy preset or provider default."""
+        """Requested policy: project setting, then team, then global default, then policy preset or provider default."""
         own, glob = project.get("config") or {}, self.settings()
         preset = PRESETS[project["policy"]]
         legacy = project.get("model") if not own.get("models") else None
-        out = {"models": {}, "sources": {}, "efforts": {}}
+        team_id = own.get("team") or glob.get("team") or self.teams()["default"]
+        chosen = self.team_of(team_id) or self.team_of("codex")
+        out = {"models": {}, "sources": {}, "efforts": {}, "agents": {}, "team": chosen["id"]}
         for role in ROLES:
-            mine, theirs = (own.get("models") or {}).get(role), (glob.get("models") or {}).get(role)
-            if mine or legacy:
-                out["models"][role], out["sources"][role] = mine or legacy, "project"
-            elif theirs:
-                out["models"][role], out["sources"][role] = theirs, "global"
-            else:
-                out["models"][role], out["sources"][role] = None, "provider default"
-            out["efforts"][role] = (own.get("efforts") or {}).get(role) or (glob.get("efforts") or {}).get(role)
+            # Layers from most to least specific; plain models/efforts are Codex-era settings.
+            layers = [("project", (own.get("agents") or {}).get(role) or {}),
+                      ("project", {"model": (own.get("models") or {}).get(role) or legacy,
+                                   "effort": (own.get("efforts") or {}).get(role), "provider": "codex"}),
+                      ("team", (chosen["agents"] or {}).get(role) or {}),
+                      ("global", (glob.get("agents") or {}).get(role) or {}),
+                      ("global", {"model": (glob.get("models") or {}).get(role),
+                                  "effort": (glob.get("efforts") or {}).get(role), "provider": "codex"})]
+            provider, provider_source = "codex", "default"
+            for name, layer in (layers[0], layers[2], layers[3]):
+                if layer.get("provider"):
+                    provider, provider_source = layer["provider"], name
+                    break
+            seat = {"provider": provider, "provider_source": provider_source, "model": None, "source": "provider default",
+                    "effort": None, "instructions": None, "fallback": None}
+            for name, layer in layers:
+                if layer.get("provider") not in (None, provider):
+                    continue
+                if seat["model"] is None and layer.get("model"):
+                    seat["model"], seat["source"] = layer["model"], name
+                if seat["effort"] is None and layer.get("effort"):
+                    seat["effort"] = layer["effort"]
+                for key in ("instructions", "fallback"):
+                    if seat[key] is None and layer.get(key):
+                        seat[key] = layer[key]
+            seat["effort_applied"] = provider == "claude" and seat["effort"] in CLAUDE_EFFORTS
+            out["agents"][role] = seat
+            out["models"][role], out["sources"][role], out["efforts"][role] = seat["model"], seat["source"], seat["effort"]
         for key in ("escalation", "budgets", "context"):
             out[key] = own.get(key) or glob.get(key) or preset.get(key) or DEFAULTS[key]
         for key in ("manager_review", "review"):
             out[key] = own[key] if own.get(key) is not None else glob[key] if glob.get(key) is not None else preset[key]
+        out["failover"] = own.get("failover") or chosen.get("failover") or glob.get("failover") or "ask"
+        out["overrides"] = project.get("overrides") or {}
         return out
 
     # main state machine
@@ -789,7 +1139,7 @@ class Autopilot:
             return None
         if not isinstance(depends, (tuple, list)) or any(d not in [t["id"] for t in project["tasks"]] for d in depends):
             raise ValueError("Invalid task dependencies")
-        task = {"depends_on": list(depends), "id": f"t{project.get('next_task', 1)}", "title": clip(title or "Task", 120), "objective": clip(objective, 1200),
+        task = {"depends_on": list(depends), "id": f"t{project.get('next_task', 1)}", "title": clip(clean_title(title), 120), "objective": clip(objective, 1200),
                 "acceptance": clip(acceptance, 600), "milestone": milestone if isinstance(milestone, int) else 1,
                 "status": "todo", "attempts": 0, "ci_attempts": 0, "session": None, "branch": None, "pr": None,
                 "sha": None, "issue": None, "summary": "", "started": None}
@@ -946,6 +1296,11 @@ class Autopilot:
         if fixing:
             prompt += f"The CI build failed. Correct the failure. Diagnostics: {task['ci_notes']}\n"
         push = project.get("delivery") == "push"
+        role = "troubleshooter" if fixing else "worker"
+        if push and self.agent_for(project, role, task)["provider"] != "codex":
+            self.pause(project, f"The {role} uses Claude, which cannot push from Cloud. Switch the project to relay delivery "
+                                "or give this role a Codex agent.", "blocked")
+            return
         if push:
             prompt += (f"Use the configured repository only. Commit exactly once on top of {previous}, "
                        f"include this exact standalone commit message line: {marker}\n"
@@ -978,7 +1333,7 @@ class Autopilot:
         task["attempts"] += 1
         project["iterations"] += 1
         self.event(project, "task", f"{task['id']} started: {task['title']}")
-        result = await self.turn(project, prompt, role="troubleshooter" if fixing else "worker", task=task,
+        result = await self.turn(project, prompt, role=role, task=task,
                                  session=task["session"] if fixing else None,
                                  environment=project.get("environment") if push else None,
                                  context=(lambda: "Earlier attempt on this task, transferred from another thread: "
@@ -1029,12 +1384,18 @@ class Autopilot:
             closes = f"\n\nCloses #{task['issue']}" if task["issue"] else ""
             pr = await gh.call("POST", f"/repos/{repo}/pulls", {
                 "title": task["title"], "head": branch, "base": "main",
-                "body": f"{task['summary']}\n\nAgentRelay task {task['id']}, Codex Cloud thread {task['session']}.{closes}"})
+                "body": f"{task['summary']}\n\nAgentRelay task {task['id']}, "
+                        f"{self.session_label(project, task['session'])} {task['session']}.{closes}"})
             task["pr"] = pr["number"]
         project.pop("flight")
         task.update(status="ci", ci_since=self.clock())
         self.save(project)
         self.event(project, "pr", f"{task['id']}: https://github.com/{repo}/pull/{task['pr']} at {sha}")
+
+    @staticmethod
+    def session_label(project, session):
+        provider = ((project.get("threads") or {}).get(session) or {}).get("provider", "codex")
+        return "Codex Cloud thread" if provider == "codex" else "Claude Code session (relay-applied edits)"
 
     async def changes(self, report, tree, paths, repo):
         """Validate a relay-delivery reply into {path: content}; raises ValueError on anything unsafe."""
@@ -1312,6 +1673,14 @@ class Autopilot:
                 task["status"] = "skipped"
             if project["status"] == "awaiting_approval":
                 project["status"] = "running"
+        elif item["kind"] == "failover":
+            if approve and item.get("value"):
+                self.fail_over(project, item["value"], task)
+                project["status"] = project.pop("resume_to", None) or "running"
+                if project["status"] not in self.ACTIVE:
+                    project["status"] = "running"
+            else:
+                self.pause(project, "Failover declined. Resume after the provider recovers or change the team.")
         elif item["kind"] == "merge" and task is not None:
             task["status"] = "merging" if approve else "skipped"
             if project["status"] == "awaiting_approval":
@@ -1373,6 +1742,8 @@ class Autopilot:
                 config[key] = value
         if "models" in body:
             project.pop("model", None)  # an explicit role policy replaces the legacy single model
+        if {"agents", "team"} & body.keys() and project.pop("overrides", None):
+            self.event(project, "policy", "Earlier failover assignments were cleared by the new team policy.")
         self.event(project, "policy", "Model and resource policy updated: " + ", ".join(sorted(body)) +
                    ". Changed models take effect at the next turn; a resumed thread switches to a new one with transferred context.")
 
@@ -1396,6 +1767,11 @@ class Autopilot:
         project["error"], project["retry_at"] = "", 0
         self.event(project, "resolved", f"Owner chose {action} after: {flight.get('operation', 'interrupted operation')}")
 
+    def apply_rename(self, project, body):
+        old = project.get("name") or project["title"]
+        project["name"] = project["title"] = body["name"]
+        self.event(project, "rename", f"Renamed from {old} to {body['name']}.")
+
     def apply_feedback(self, project, body):
         task = self.add_task(project, "Owner feedback: " + body["text"].split("\n")[0][:80], body["text"],
                              "The owner's feedback is addressed and the build stays green.", front=True)
@@ -1411,7 +1787,7 @@ class Autopilot:
         counts = {}
         for t in project["tasks"]:
             counts[t["status"]] = counts.get(t["status"], 0) + 1
-        return {k: project.get(k) for k in ("id", "title", "status", "reason", "repository", "policy", "autonomy",
+        return {k: project.get(k) for k in ("id", "title", "name", "status", "reason", "repository", "policy", "autonomy",
                                              "iterations", "max_iterations", "updated", "error")} | {
             "tasks": counts, "pending_approvals": sum(a["status"] == "pending" for a in project.get("approvals", [])),
             "usage": project.get("usage"),
@@ -1459,10 +1835,13 @@ class Autopilot:
             now = self.clock()
             project = body.model_dump(exclude={"config"}) | {
                 "config": body.config.model_dump(exclude_unset=True) if body.config else {},
-                "id": uuid4().hex[:12], "title": clip(body.idea.split("\n")[0], 60), "status": "interviewing",
+                "id": uuid4().hex[:12], "title": body.name or clip(body.idea.split("\n")[0], 60), "status": "interviewing",
                 "repository": repository, "environment": None, "manager_session": None, "questions": [], "answers": "",
                 "plan": None, "tasks": [], "approvals": [], "builds": [], "iterations": 0, "started_at": now,
                 "created": now, "reason": "", "error": ""}
+            project["name"] = project["title"]
+            if body.name is not None and not safe_approved_text(body.name):
+                raise HTTPException(422, "Invalid project name")
             if body.mode in {"existing", "feature", "bugfix", "audit"} and not repository:
                 raise HTTPException(422, "This mode needs an existing owner/repository")
             self.save(project)
@@ -1472,7 +1851,61 @@ class Autopilot:
 
         @router.get("/settings")
         def get_settings():
-            return {"settings": self.settings(), "presets": PRESETS, "defaults": DEFAULTS, "capabilities": CAPABILITIES}
+            return {"settings": self.settings(), "presets": PRESETS, "defaults": DEFAULTS, "capabilities": CAPABILITIES,
+                    "teams": self.teams()}
+
+        @router.get("/providers")
+        async def providers():
+            rows = []
+            for name in PROVIDERS:
+                limits = await self.limits(provider=name) if self.client(name) is not None else {
+                    "available": False, "reason": f"The {PROVIDER_INFO[name]['label']} role is not enabled on this relay."}
+                health = self.health.get(name) or {}
+                state = health.get("state") or ("ok" if self.client(name) is not None else "unavailable")
+                if state != "ok" and (health.get("resets_at") or 0) <= self.clock() and health.get("state"):
+                    state = "unknown"  # the pause window passed; the next turn re-checks
+                rows.append({"id": name, "label": PROVIDER_INFO[name]["label"], "enabled": self.client(name) is not None,
+                             "execution": PROVIDER_INFO[name]["execution"], "roles": list(ROLES),
+                             "delivery": PROVIDER_INFO[name]["delivery"], "capabilities": PROVIDER_INFO[name]["capabilities"],
+                             "notes": PROVIDER_INFO[name]["notes"], "quota": quota_view(limits),
+                             "health": {"state": state, "since": health.get("since"), "reason": health.get("reason"),
+                                        "resets_at": health.get("resets_at")}})
+            return {"providers": rows}
+
+        @router.get("/providers/{provider}/models")
+        async def provider_models(provider: Provider, cursor: str | None = None):
+            if provider == "claude":
+                return {"models": CLAUDE_MODELS, "next_cursor": None, "source": "documented_aliases"}
+            discover = getattr(self.codex, "discover", None)
+            if discover is None:
+                raise HTTPException(503, "The Codex role is not enabled on this relay")
+            try:
+                result = await discover("models", cursor=cursor)
+            except Exception:
+                raise HTTPException(503, "The Codex model catalog is unavailable") from None
+            return {"models": [m | {"kind": "model"} for m in result.get("models", [])],
+                    "next_cursor": result.get("next_cursor"), "source": "provider"}
+
+        @router.get("/teams")
+        def get_teams():
+            return self.teams()
+
+        @router.put("/teams")
+        async def put_teams(http: Request):
+            body = await parse(http, Teams)
+            ids = [t.id for t in body.teams]
+            builtin = {t["id"] for t in BUILTIN_TEAMS}
+            if len(set(ids)) != len(ids) or builtin & set(ids):
+                raise HTTPException(422, "Team IDs must be unique and differ from the built-in teams")
+            if body.default and body.default not in builtin | set(ids):
+                raise HTTPException(422, "Unknown default team")
+            if any(t.agents.model_dump(exclude_none=True).get(r, {}).get("instructions") and not safe_approved_text(
+                    t.agents.model_dump(exclude_none=True)[r]["instructions"]) for t in body.teams for r in ROLES):
+                raise HTTPException(422, "Invalid instructions")
+            data = {"teams": [t.model_dump(exclude_none=True) for t in body.teams], "default": body.default}
+            with connect(self.path) as db:
+                db.execute("INSERT OR REPLACE INTO autopilot_settings VALUES ('teams', ?)", (json.dumps(data),))
+            return self.teams()
 
         @router.post("/settings")
         async def put_settings(http: Request):
@@ -1494,7 +1927,9 @@ class Autopilot:
                 for key, value in (project.get("usage") or {}).items():
                     if key in totals:
                         totals[key] += value
-            return {"limits": await self.limits(refresh), "totals": totals, "capabilities": CAPABILITIES}
+            return {"limits": await self.limits(refresh), "totals": totals, "capabilities": CAPABILITIES,
+                    "providers": {name: quota_view(await self.limits(refresh, provider=name))
+                                  for name in PROVIDERS if self.client(name) is not None}}
 
         @router.get("/{pid}/activity")
         def activity(pid: str, limit: int = 100):
@@ -1504,7 +1939,20 @@ class Autopilot:
                     "SELECT data FROM autopilot_turns WHERE project=? ORDER BY at DESC LIMIT ?", (pid, max(1, min(limit, 300))))]
             return {"turns": turns, "usage": project.get("usage"), "agents": project.get("agents", {}),
                     "threads": project.get("threads", {}), "active": project.get("active"),
-                    "effective": self.effective(project), "capabilities": CAPABILITIES}
+                    "effective": self.effective(project), "capabilities": CAPABILITIES,
+                    "provider_capabilities": {"codex": CAPABILITIES, "claude": CLAUDE_CAPABILITIES}}
+
+        @router.get("/{pid}/agents")
+        def agents(pid: str):
+            return agent_graph(self.load(pid), self.clock())
+
+        @router.post("/{pid}/rename", status_code=202)
+        async def rename(pid: str, http: Request):
+            body = await parse(http, Rename)
+            name = " ".join(body.name.split())
+            if not name or not safe_approved_text(name):
+                raise HTTPException(422, "Invalid project name")
+            return queue(pid, "rename", {"name": name})
 
         @router.post("/{pid}/policy", status_code=202)
         async def policy(pid: str, http: Request):
@@ -1518,8 +1966,9 @@ class Autopilot:
             project = self.load(pid)
             with connect(self.path) as db:
                 events = [{"at": at, "kind": kind, "text": text, "task": task, "role": role, "severity": severity or "info",
-                           "detail": detail} for at, kind, text, task, role, severity, detail in db.execute(
-                    "SELECT at,kind,text,task,role,severity,detail FROM autopilot_events WHERE project=? "
+                           "detail": detail, "provider": provider, "agent": agent}
+                          for at, kind, text, task, role, severity, detail, provider, agent in db.execute(
+                    "SELECT at,kind,text,task,role,severity,detail,provider,agent FROM autopilot_events WHERE project=? "
                     "ORDER BY at DESC LIMIT 300", (pid,))]
             return project | {"events": events, "effective": self.effective(project)}
 
@@ -1568,6 +2017,97 @@ class Autopilot:
             return queue(pid, "feedback", body.model_dump())
 
         return router
+
+
+def quota_view(limits):
+    """Flatten usage windows for display, once each; None means not reported."""
+    if not limits.get("available"):
+        return {"available": False, "reason": limits.get("reason"), "checked_at": limits.get("checked_at")}
+    windows, seen = [], set()
+    for snap in [limits.get("primary")] + list(limits.get("by_limit") or []):
+        for w in (snap or {}).get("windows") or []:
+            key = (snap.get("name"), w.get("window"), w.get("window_minutes"), w.get("resets_at"))
+            if key not in seen:
+                seen.add(key)
+                windows.append({"limit": snap.get("name"), "window": w.get("window"), "used_percent": w.get("used_percent"),
+                                "window_minutes": w.get("window_minutes"), "resets_at": w.get("resets_at"),
+                                "status": w.get("status")})
+    return {"available": True, "checked_at": limits.get("checked_at"), "source": limits.get("source", "query"),
+            "plan": (limits.get("primary") or {}).get("plan"), "usage_allowed": limits.get("usage_allowed"),
+            "windows": windows}
+
+
+def agent_graph(project, now):
+    """Recorded agent sessions as a hierarchy. Only sessions AgentRelay ran are listed."""
+    threads = project.get("threads") or {}
+    tasks = {t["id"]: t for t in project["tasks"]}
+    active = project.get("active") or {}
+    finished = project["status"] in {"done", "stopped"}
+    agents, edges = [], []
+    latest = {}
+    for sid, e in threads.items():
+        key = (e.get("role"), e.get("task") if e.get("role") in {"worker", "troubleshooter", "reviewer"} else None)
+        if key not in latest or (e.get("last") or 0) >= (threads[latest[key]].get("last") or 0):
+            latest[key] = sid
+
+    def state(sid, e):
+        if active.get("thread") == sid:
+            return "running"
+        if e.get("outcome") in {"rejected", "uncertain"}:
+            return "failed"
+        task = tasks.get(e.get("task"))
+        role_key = (e.get("role"), e.get("task") if e.get("role") in {"worker", "troubleshooter", "reviewer"} else None)
+        if finished or e.get("replaced_by") or latest.get(role_key) != sid or (task and task["status"] in {"done", "skipped", "failed"}):
+            return "historical"
+        if (task and task["status"] in {"ci", "merging", "review"}) or project["status"] in {"awaiting_approval", "answering"}:
+            return "waiting"
+        return "idle"
+
+    for sid, e in threads.items():
+        usage = e.get("totals")
+        agents.append({"id": sid, "role": e.get("role"), "provider": e.get("provider", "codex"),
+                       "execution": e.get("execution", "cloud"), "state": state(sid, e), "session": sid,
+                       "parent": e.get("parent") if e.get("parent") in threads else None, "children": [],
+                       "task": e.get("task"), "tasks": e.get("tasks") or ([e["task"]] if e.get("task") else []),
+                       "requested_model": e.get("requested_model", e.get("model")), "model_source": e.get("model_source"),
+                       "confirmed_model": e.get("confirmed"), "confirmed_by": e.get("confirmed_by", "reroute" if e.get("confirmed") else "none"),
+                       "requested_effort": e.get("effort"), "effort_applied": bool(e.get("effort_applied")),
+                       "created": e.get("created"), "last": e.get("last"), "turns": e.get("turns", 0), "seconds": e.get("seconds", 0),
+                       "usage": usage, "usage_kind": e.get("usage_kind") if usage else None,
+                       "reason": e.get("reason", "assigned"), "replaced_by": e.get("replaced_by")})
+    legacy = {project.get("manager_session"): ("manager", None)} | {t.get("session"): ("worker", t["id"]) for t in project["tasks"]}
+    for sid, (role, task) in legacy.items():
+        if sid and sid not in threads:
+            agents.append({"id": sid, "role": role, "provider": "codex", "execution": "cloud", "session": sid,
+                           "state": "historical" if task and tasks[task]["status"] in {"done", "skipped"} or finished else "idle",
+                           "parent": project.get("manager_session") if role != "manager" and project.get("manager_session") != sid else None,
+                           "children": [], "task": task, "tasks": [task] if task else [], "requested_model": None,
+                           "model_source": None, "confirmed_model": None, "confirmed_by": "none", "requested_effort": None,
+                           "effort_applied": False, "created": None, "last": None, "turns": None, "seconds": None,
+                           "usage": None, "usage_kind": None, "reason": "legacy", "replaced_by": None})
+    if active and active.get("thread") is None:  # a new session is starting; it has no provider ID yet
+        agents.append({"id": "pending:" + active["role"], "role": active["role"], "provider": active.get("provider", "codex"),
+                       "execution": PROVIDER_INFO[active.get("provider", "codex")]["execution"], "session": None,
+                       "state": "running", "parent": project.get("manager_session") if active["role"] != "manager" else None,
+                       "children": [], "task": active.get("task"), "tasks": [active["task"]] if active.get("task") else [],
+                       "requested_model": active.get("requested_model"), "model_source": active.get("model_source"),
+                       "confirmed_model": None, "confirmed_by": "none", "requested_effort": active.get("requested_effort"),
+                       "effort_applied": False, "created": active.get("started"), "last": now, "turns": 0,
+                       "seconds": round(now - active["started"], 1), "usage": None, "usage_kind": None,
+                       "reason": "assigned", "replaced_by": None})
+    ids = {a["id"] for a in agents}
+    by_id = {a["id"]: a for a in agents}
+    for a in agents:
+        if a["parent"] in ids:
+            by_id[a["parent"]]["children"].append(a["id"])
+            edges.append({"from": a["parent"], "to": a["id"], "kind": "delegated", "task": a["task"], "at": a["created"]})
+        previous = (threads.get(a["id"]) or {}).get("previous")
+        if previous in ids:
+            kind = {"failover": "failover", "escalation": "escalation"}.get(a["reason"], "replaced")
+            edges.append({"from": previous, "to": a["id"], "kind": kind, "task": a["task"], "at": a["created"]})
+    return {"agents": agents, "edges": edges, "assignments": project.get("assignments") or [],
+            "active": [a["id"] for a in agents if a["state"] == "running"],
+            "overrides": project.get("overrides") or {}}
 
 
 def github_from_token(token):

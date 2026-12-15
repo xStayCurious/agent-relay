@@ -150,7 +150,7 @@ def options(env=None):
         paths, probes = role_wiring(providers, {provider: uids[provider] for provider in providers})
         clients = {name: DirectClient(sock) for name, sock in paths.items()}
         token = credential(env, "RELAY_PROJECTS_GITHUB_TOKEN", file_only=True)
-        kwargs["autopilot"] = Autopilot(path, clients.get("codex"), github_from_token(token))
+        kwargs["autopilot"] = Autopilot(path, clients.get("codex"), github_from_token(token), claude=clients.get("claude"))
         kwargs.update(direct=Direct(path, profiles, clients),
                       probes=probes)
         return path, key, kwargs

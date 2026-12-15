@@ -14,6 +14,7 @@ from pathlib import Path
 from codex_cli import (CLIError, LOCAL_SOURCES, CodexCLI, CodexCloud, DirectProblem,
                        diagnostic_hints, direct_reason, thread_id)
 from direct import OPTION, clean_text, session_reference
+from claude_local import project_turn
 from dispatch_contract import (safe_approved_text, ExternalRef, NotSubmitted, Reconciliation, ReconciliationStatus,
                                SubmissionUncertain, validate_reference)
 from manager import CodexManager, Plan
@@ -118,10 +119,11 @@ class DirectClient:
             return await exchange(self.path, {"method": "direct_discover", "operation": operation,
                                               "cursor": cursor, "query": query, "thread": thread})
 
-    async def project_send(self, environment, session, model, prompt, remember):
-        return await exchange(self.path, {"method": "project_send", "environment": environment,
-                                          "session": session, "model": model, "prompt": prompt},
-                              on_reference=lambda ref: remember(ref.identifier))
+    async def project_send(self, environment, session, model, prompt, remember, effort=None):
+        request = {"method": "project_send", "environment": environment, "session": session, "model": model, "prompt": prompt}
+        if effort is not None:
+            request["effort"] = effort
+        return await exchange(self.path, request, on_reference=lambda ref: remember(ref.identifier))
 
     async def send(self, environment, session, model, prompt, remember):
         return await exchange(self.path, {"method": "direct_send", "environment": environment,
@@ -227,8 +229,16 @@ def rate_limits(result):
     if not isinstance(result, dict):
         raise CLIError("App-server returned no rate limits")
     others = result.get("rateLimitsByLimitId") if isinstance(result.get("rateLimitsByLimitId"), dict) else {}
-    return {"primary": snapshot(result.get("rateLimits")),
-            "by_limit": [s for s in (snapshot(v) for _, v in sorted(others.items())[:8]) if s],
+    primary = snapshot(result.get("rateLimits"))
+    seen, by_limit = [primary] if primary else [], []
+    for _, value in sorted(others.items())[:8]:
+        item = snapshot(value)
+        # The by-ID map repeats the primary limit; keep each distinct limit once.
+        if item and not any((item["name"] and item["name"] == s["name"]) or (item["windows"] == s["windows"] and item["windows"]) for s in seen):
+            seen.append(item)
+            by_limit.append(item)
+    return {"primary": primary,
+            "by_limit": by_limit,
             "usage_allowed": result.get("ordinaryUsageAllowed") if isinstance(result.get("ordinaryUsageAllowed"), bool) else None}
 
 
@@ -342,7 +352,7 @@ def service(role, config):
                 async with discovery_lock, asyncio.timeout(24):
                     writer.write(frame({"value": await discover_codex(cli, data)}))
                 return
-            project = method == "project_send" and role == "codex"
+            project = method == "project_send" and role in {"codex", "claude"}
             lane = project_lock if project else lock
             if lane.locked() or not enabled:
                 raise NotSubmitted("Role is unavailable")
@@ -357,6 +367,12 @@ def service(role, config):
                         prompt = data.get("prompt")
                         if not safe_approved_text(prompt) or not prompt.strip() or len(prompt) > (32768 if project else 4000):
                             raise NotSubmitted("Invalid prompt")
+                        if role == "claude" and project:
+                            await check_direct_account("claude", cli)
+                            value = await project_turn(replace(cli, timeout=1800), data.get("session"),
+                                                       data.get("model"), data.get("effort"), prompt)
+                            writer.write(frame({"value": value}))
+                            return
                         session = session_reference(role, data.get("session"))
                         if role == "claude":
                             value = await send_claude(cli, session, prompt)

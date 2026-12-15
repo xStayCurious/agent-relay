@@ -1,6 +1,7 @@
 # Multi-provider agents: backend contract (v1)
 
-Status: **draft for frontend work**, owned by Claude (backend). Codex (Android) builds against it.
+Status: **v1, implemented at the backend** on `feat/20-canonical-projects` (see `server/test_multi_provider.py`).
+Owned by Claude (backend). Codex (Android) builds against it.
 Every route is under the relay's owner key, like the rest of `/projects`. All additions are
 additive: existing fields keep their meaning, so the current APK keeps working.
 
@@ -8,14 +9,14 @@ Conventions:
 - `null` means **not known or not reported**. `0` means a real reported zero. The frontend must not show `null` as zero.
 - Times are Unix seconds (float). Durations are seconds.
 - `provider` is `"codex"` or `"claude"`.
-- `role` is one of `manager`, `worker` (shown as Developer), `troubleshooter`, `reviewer` or `specialist`.
+- `role` is one of `manager`, `worker` (shown as Developer), `troubleshooter` or `reviewer`. A `specialist` seat is reserved and not scheduled yet.
 
 ## Providers: `GET /projects/providers`
 
 ```json
 {"providers": [
   {"id": "codex", "label": "Codex", "enabled": true, "execution": "cloud",
-   "roles": ["manager", "worker", "troubleshooter", "reviewer", "specialist"],
+   "roles": ["manager", "worker", "troubleshooter", "reviewer"],
    "delivery": ["relay", "push"],
    "capabilities": {"model": true, "effort": false, "confirmed_model": "reroute_only",
                     "usage": "thread_totals", "quota": "query", "resume_model_change": false},
@@ -24,7 +25,7 @@ Conventions:
      {"limit": "codex", "window": "primary", "used_percent": 42, "window_minutes": 300, "resets_at": 1765710000}]},
    "health": {"state": "ok", "since": null, "reason": null}},
   {"id": "claude", "label": "Claude", "enabled": true, "execution": "local_cli",
-   "roles": ["manager", "worker", "troubleshooter", "reviewer", "specialist"], "delivery": ["relay"],
+   "roles": ["manager", "worker", "troubleshooter", "reviewer"], "delivery": ["relay"],
    "capabilities": {"model": true, "effort": true, "confirmed_model": "reported",
                     "usage": "per_turn", "quota": "observed", "resume_model_change": true},
    "notes": ["Runs claude -p on the Pi with no tools. Quota is what the last turn reported."],
@@ -35,7 +36,8 @@ Conventions:
 
 - `execution`: `cloud` means a provider-hosted Cloud thread. `local_cli` means the official CLI runs on the Pi under its role account. Label these differently in the UI.
 - `quota.windows[]` has no duplicates. `used_percent` is 0–100 or `null`. For Claude, `status` is `allowed`, `allowed_warning` or `rejected`, and `observed_at` shows when it was seen.
-- `health.state` is `ok`, `exhausted`, `signed_out`, `unavailable` or `unknown`.
+- `health.state` is `ok`, `exhausted`, `signed_out`, `unavailable` or `unknown`. Health is the relay's in-memory view since its last start; it changes only on a real provider answer or refusal, and `unknown` means a pause window has passed and the next turn re-checks.
+- `GET /projects/usage` also gains `providers: {codex: quota, claude: quota}` in the same shape.
 
 ## Model catalogs: `GET /projects/providers/{provider}/models`
 
@@ -62,8 +64,7 @@ Conventions:
   {"id": "claude", "name": "Claude only", "builtin": true, "status": "experimental", "agents": {}},
   {"id": "my-team", "name": "My team", "builtin": false, "status": "experimental",
    "agents": {"worker": {"provider": "claude", "model": "sonnet", "effort": "medium",
-                         "instructions": "Prefer small diffs.", "fallback": {"provider": "codex", "model": null},
-                         "max_turns": 40, "max_tokens": null}},
+                         "instructions": "Prefer small diffs.", "fallback": {"provider": "codex", "model": null}}},
    "failover": "ask"}
  ]}
 ```
@@ -71,9 +72,11 @@ Conventions:
 `AgentSpec` fields, all optional:
 - `provider`, `model`, `effort`;
 - `instructions` (at most 2000 characters);
-- `fallback` `{provider, model}`;
-- `max_turns`, `max_tokens`;
-- `enabled` (`false` disables the specialist slot).
+- `fallback` `{provider, model}`.
+
+Per-provider budgets are under the existing `budgets`: `"budgets": {"providers": {"claude": {"max_tokens": 2000000, "max_turns": 50}}}`.
+Reaching one makes that provider unavailable for the project, so the failover policy applies.
+`escalation` gains an optional `provider`, for example a Claude troubleshooter after two Codex failures.
 
 Builtin teams:
 - `codex`
@@ -83,12 +86,18 @@ Builtin teams:
 - `claude-manager-codex-dev`
 - `claude`
 
-`status` is `experimental` for any team where Claude manages or writes code, until the first live pilot passes.
+`status` is `experimental` for every team that seats Claude, until the first live pilot passes. Custom teams are
+`experimental` when they seat Claude, otherwise `supported`. `PUT /projects/teams` replaces the custom list; IDs must not
+reuse a builtin ID. `GET /projects/settings` also returns `teams`. A global default team can be set with
+`POST /projects/settings {"team": "id"}`, or via `default` in `PUT /projects/teams`.
 
 `failover` is one of:
 - `off`: pause;
 - `ask` (the default): an owner approval of kind `failover`;
-- `automatic`: reassign to the fallback, with transferred context, at most twice per task.
+- `automatic`: reassign to the fallback, with transferred context, at most twice per task (or per project for manager turns).
+
+An approved or automatic failover is stored in `effective.overrides[role]` `{provider, model, from, why, at}` and lasts
+until the owner changes `team` or `agents`.
 
 ## Project policy
 
@@ -140,7 +149,9 @@ These are real, recorded agent sessions only. Provider-internal subagents are ne
   - `none`: no confirmation; show the requested model or the provider default.
 - `reason`: `assigned`, `escalation`, `failover`, `model_change` (a new session with transferred context) or `legacy` (from before this contract, limited data).
 - `edges.kind`: `delegated` (manager to agent for a task), `failover`, `escalation` or `replaced`.
-- `active` is a list, ready for concurrency. Today at most one entry per provider lane.
+- `active` is a list, ready for concurrency. Today the engine runs one turn at a time, so it has at most one entry.
+- An agent with `id` starting `pending:` is a session that is starting and has no provider ID yet.
+- `overrides` repeats the current failover assignments.
 
 ## Activity and events
 
@@ -152,7 +163,8 @@ New event kinds: `agent` (created), `delegate`, `failover`, `provider` (health c
 
 ## Project fields
 
-- `name`: a short editable label. `POST /projects/{id}/rename` with `{"name": "…"}` (1–60 characters) returns 202. The repository name is unchanged.
+- `name`: a short editable label, also accepted on `POST /projects`. `POST /projects/{id}/rename` with `{"name": "…"}` (1–60 characters) returns 202, and `title` follows it. The repository name is unchanged.
+- New approval kind `failover`, with `value` `{role, provider, model, from, why}`. Approve or reject it like any other approval.
 - Task `title` no longer repeats the task ID. Show `id` separately.
 - `usage` gains:
   - `coverage`: `none`, `partial` or `full`, comparing turns with reported tokens against all turns;
