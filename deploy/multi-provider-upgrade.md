@@ -25,12 +25,19 @@ against its budget, so a project paused at its time limit can continue. Set **Ag
 Settings to cap provider execution separately. If a Claude role is held for a model mismatch, change its model in
 Settings or tap **Resume** to accept the model that ran.
 
+**Projects blocked by "GitHub 403 on GET …/check-runs … checks=read":** rebuild the relay (step 1, then step 4); no
+APK or token change is needed. At start the relay resumes each project blocked only by that error. The failed run
+counts once, its failure details come from the Actions jobs and logs, and the fixing turn starts from them. Earlier
+tasks, merged work and sessions are kept.
+
 **Existing repositories:** the Projects token needs, for each repository the relay works in:
 - Contents: Read and write;
 - Pull requests: Read and write;
 - Issues: Read and write;
-- Actions: Read;
+- Actions: Read (CI runs, jobs, logs and artifacts);
 - Metadata: Read.
+
+No Checks permission is needed; fine-grained tokens cannot have one.
 
 Adding the AgentRelay workflow also needs Workflows: Read and write; skip it if you add workflows yourself. A
 fine-grained token sees only the repositories listed under its Repository access. After the upgrade, open a blocked

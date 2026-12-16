@@ -253,3 +253,129 @@ def test_claude_running_another_model_holds_the_role(tmp_path):
         wait_for(lambda: project()["status"] in {"done", "blocked"})
         assert len(claude.calls) > turns
     assert same_model("claude-opus-9[1m]", "Claude-Opus-9") and same_model("claude-x-20260101", "claude-x")
+
+
+# ---- CI diagnostics with fine-grained tokens ------------------------------------------------------
+
+LOG = ("2026-12-16T10:00:00.0000000Z ##[group]Run ./gradlew assembleDebug\n"
+       "2026-12-16T10:00:01.0000000Z > Task :app:compileDebugKotlin\n"
+       "2026-12-16T10:00:02.0000000Z e: Board.kt:12:5 Unresolved reference: peg\n"
+       "2026-12-16T10:00:03.0000000Z ##[error]Process completed with exit code 1.\n")
+RUN = {"id": 77, "run_attempt": 2}
+JOBS = {"jobs": [{"id": 5, "name": "build", "conclusion": "failure", "head_sha": "a" * 40,
+                  "steps": [{"name": "Checkout", "conclusion": "success"}, {"name": "Build", "conclusion": "failure"}]},
+                 {"id": 6, "name": "lint", "conclusion": "success", "head_sha": "a" * 40}]}
+CHECKS_403 = GitHubError(403, "GitHub 403 on GET /repos/owner/pegs/commits/a/check-runs: Resource not accessible by "
+                              "personal access token", "GET", "http")
+
+
+def diagnostics(responses, log=LOG):
+    """A client whose API answers come from a path → outcome map; job logs redirect to signed storage."""
+    gh, seen = GitHub("token"), []
+
+    def call(method, path, body=None, redirect=False):
+        seen.append(path)
+        outcome = next(v for k, v in responses.items() if k in path)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+    gh._call = call
+    gh._download = lambda url: log if not isinstance(log, Exception) else (_ for _ in ()).throw(log)
+    return gh, seen
+
+
+def test_ci_notes_come_from_actions_jobs_and_logs_without_checks():
+    gh, seen = diagnostics({"/attempts/2/jobs": JOBS, "/jobs/5/logs": {"location": "https://logs.example/5"},
+                            "/check-runs": CHECKS_403})
+    notes = asyncio.run(gh.failure_notes("owner/pegs", "a" * 40, RUN))
+    assert "Job build failure at step Build." in notes and "Board.kt:12:5 Unresolved reference: peg" in notes
+    assert "Process completed with exit code 1." in notes and "lint" not in notes
+    assert not any("check-runs" in p for p in seen) and "unavailable" not in notes
+
+
+def test_ci_notes_degrade_without_raising_or_implying_success():
+    gh, seen = diagnostics({"/attempts/2/jobs": JOBS, "/jobs/5/logs": GitHubError(410, "GitHub 410", "GET", "http"),
+                            "/check-runs": CHECKS_403}, log=None)
+    notes = asyncio.run(gh.failure_notes("owner/pegs", "a" * 40, RUN))
+    assert "Job build failure at step Build." in notes and "log of build (410)" in notes
+    assert "No failure details could be read" in notes and "pass" not in notes.lower()
+    assert "owner/pegs" in gh.no_checks  # the expected fine-grained 403 is remembered, not reported as a fault
+    seen.clear()
+    asyncio.run(gh.failure_notes("owner/pegs", "a" * 40, RUN))
+    assert not any("check-runs" in p for p in seen)
+    gh, _ = diagnostics({"/jobs": GitHubError(0, "x", "GET", "timeout"), "/check-runs": CHECKS_403})
+    assert "job list (timeout)" in asyncio.run(gh.failure_notes("owner/pegs", "a" * 40, RUN))
+
+
+def test_job_logs_are_fetched_from_the_redirect_without_the_token(monkeypatch):
+    import autopilot
+    sent = []
+
+    class Opener:
+        def open(self, request, timeout):
+            sent.append(request)
+            return io.BytesIO(("x" * (autopilot.LOG_TAIL_BYTES + 10) + LOG).encode())
+    monkeypatch.setattr(autopilot, "build_opener", lambda *a: Opener())
+    gh, _ = client(http(302, {"Location": "https://pipelines.example/log?sig=1"}))
+    text = asyncio.run(gh.job_log("owner/pegs", 5))
+    assert text.endswith("exit code 1.\n") and len(text) <= autopilot.LOG_TAIL_BYTES
+    assert sent[0].full_url.startswith("https://pipelines.example/") and not sent[0].has_header("Authorization")
+    assert gh.opener.calls == ["GET"]
+    gh, _ = client(http(302, {"Location": "http://pipelines.example/log"}))
+    try:
+        asyncio.run(gh.job_log("owner/pegs", 5))
+        assert False
+    except GitHubError as exc:
+        assert "not HTTPS" in str(exc)
+
+
+class FailOnceGitHub(RepoGitHub):
+    """The first build of t1 fails."""
+    async def commit_files(self, repo, branch, base, message, files, *, expected):
+        sha = await super().commit_files(repo, branch, base, message, files, expected=expected)
+        if branch.startswith("agent/t1") and not getattr(self, "failed_once", False):
+            self.failed_once = True
+            self.runs_by_sha[sha][0]["conclusion"] = "failure"
+        return sha
+
+
+class OldRelayGitHub(FailOnceGitHub):
+    """Fails CI notes the way the earlier relay did with a fine-grained token."""
+    async def failure_notes(self, repo, sha, run=None):
+        raise GitHubError(403, f"GitHub 403 on GET /repos/{repo}/commits/{sha}/check-runs: Resource not accessible "
+                               "by personal access token (the token needs: checks=read)", "GET", "http")
+
+
+def test_projects_blocked_by_the_checks_api_resume_on_upgrade_without_repeating_work(tmp_path):
+    old = OldRelayGitHub()
+    client, _, codex = relay(tmp_path, old)
+    with client:
+        pid, project = create(client)
+        wait_for(lambda: project()["status"] == "awaiting_approval")
+        a = next(a for a in project()["approvals"] if a["status"] == "pending")
+        client.post(f"/projects/{pid}/approvals/{a['id']}", headers=OWNER_AUTH, json={"decision": "approve"})
+        wait_for(lambda: project()["status"] == "blocked")
+        blocked = project()
+        assert "check-runs" in blocked["reason"]
+        assert next(t for t in blocked["tasks"] if t["id"] == "t1")["ci_attempts"] == 1
+        client.post(f"/projects/{pid}/control", headers=OWNER_AUTH, json={"action": "resume"})  # the owner tried Resume
+        wait_for(lambda: sum(e["kind"] == "blocked" for e in project()["events"]) == 2)
+        turns = len(developer_turns(codex))
+    import sqlite3
+    with sqlite3.connect(tmp_path / "relay.db") as db:  # the earlier relay counted the run at every block
+        data = json.loads(db.execute("SELECT data FROM autopilot_projects WHERE id=?", (pid,)).fetchone()[0])
+        t1 = next(t for t in data["tasks"] if t["id"] == "t1")
+        t1["ci_attempts"], t1["failures"] = 2, 2
+        t1.pop("ci_counted")
+        db.execute("UPDATE autopilot_projects SET data=? WHERE id=?", (json.dumps(data), pid))
+    new = FailOnceGitHub()
+    new.__dict__.update({k: v for k, v in old.__dict__.items()})  # the same repository state on GitHub
+    client, _, codex2 = relay(tmp_path, new)
+    with client:
+        project = lambda: client.get(f"/projects/{pid}", headers=OWNER_AUTH).json()
+        wait_for(lambda: project()["status"] == "done")
+        final = project()
+        t1 = next(t for t in final["tasks"] if t["id"] == "t1")
+        assert t1["ci_attempts"] == 1  # the failed run was counted once across the upgrade
+        assert any("Resumed automatically: CI diagnostics" in e["text"] for e in final["events"])
+        assert len(developer_turns(codex2)) == 2 - turns  # only the work that had not run yet

@@ -68,9 +68,12 @@ these repository permissions:
 | Pull requests | Read and write | Opening and merging task PRs |
 | Issues | Read and write | One tracking issue per task |
 | Workflows | Read and write | Writing `.github/workflows/build.yml` when the repository is created |
-| Actions | Read | Build runs, logs and artifacts |
+| Actions | Read | Build runs, jobs, logs and artifacts: CI verification and failure details |
 
-Metadata is added automatically. The relay never deletes repositories, force-pushes, releases or deploys.
+Metadata is added automatically. **Checks** is not needed (fine-grained tokens cannot be granted it), nor is
+Commit statuses: the relay verifies CI and reads failure details through the Actions API. If a token could read check-run
+annotations, the relay adds them to failure details; without them nothing is lost, and a missing detail is never
+read as a passing build. The relay never deletes repositories, force-pushes, releases or deploys.
 
 Builds on private repositories use your GitHub Actions minutes. Keep your Actions spending limit at $0 unless you
 choose otherwise.

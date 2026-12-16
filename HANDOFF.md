@@ -1,5 +1,12 @@
 # Resume here
 
+## Fine-grained token CI diagnostics · PR #24 (December 16, 2026)
+
+CI failure details now come from the Actions jobs and logs APIs. The Checks API, which fine-grained tokens cannot be
+granted, is optional and degrades quietly. Pass or fail still comes only from the exact-SHA workflow run. Projects
+blocked by the old `check-runs` 403 resume at relay start, and the failed run is counted once. This is a backend-only
+change with no new APK, tested in `server/test_resilience.py`.
+
 ## Pegs and Jokers resilience · PR #24 (December 15, 2026)
 
 Fixes from physical testing, tested with fakes (`server/test_resilience.py`, full suite green); no live run:

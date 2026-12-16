@@ -18,7 +18,7 @@ from contextlib import suppress
 from datetime import datetime
 from typing import Literal
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 from urllib.request import HTTPRedirectHandler, Request as UrlRequest, build_opener
 from uuid import uuid4
 
@@ -185,6 +185,24 @@ HINTS = {401: " (the token is invalid or expired)", 404: " (not found, or not vi
          409: " (conflict: an empty repository or a moved branch)", 422: " (GitHub refused the request)"}
 
 
+REDIRECTS = (301, 302, 303, 307, 308)
+LOG_TAIL_BYTES, LOG_MAX_BYTES = 256 * 1024, 16 * 1024 * 1024
+TIMESTAMP = re.compile(r"^\ufeff?\d{4}-\d\d-\d\dT[\d:.]+Z ?")
+ERROR_LINE = re.compile(r"##\[error\]|^e: |\b(error|failed|failure|exception|traceback|assert(ion)?error)\b", re.I)
+
+
+def log_excerpt(text, limit=1200):
+    """The lines of a job log that explain a failure: GitHub's ##[error] lines first, then the last lines that read as
+    errors, else the log's tail. Secrets in Actions logs are already masked by GitHub."""
+    lines = [TIMESTAMP.sub("", line).rstrip() for line in text.splitlines()]
+    lines = [line for line in lines if line.strip() and not line.startswith(("##[group]", "##[endgroup]"))]
+    marked = [line.replace("##[error]", "").strip() for line in lines if "##[error]" in line]
+    context = [line.strip() for line in lines if ERROR_LINE.search(line) and "##[error]" not in line][-12:]
+    picked = list(dict.fromkeys(context + marked)) or [line.strip() for line in lines[-15:]]
+    excerpt = "\n".join(picked)
+    return excerpt[-limit:] if len(excerpt) > limit else excerpt
+
+
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
         return None
@@ -200,8 +218,9 @@ class GitHub:
         self.opener = build_opener(NoRedirect)
         self.sleep, self.blobs, self.blob_bytes = asyncio.sleep, OrderedDict(), 0
         self.retries = 0  # reads that succeeded after an automatic retry, for diagnostics
+        self.no_checks = set()  # repositories whose token cannot read the optional Checks API (fine-grained PATs)
 
-    def _call(self, method, path, body=None):
+    def _call(self, method, path, body=None, redirect=False):
         request = UrlRequest("https://api.github.com" + path, method=method,
                              data=None if body is None else json.dumps(body).encode())
         request.add_header("Authorization", f"Bearer {self.token}")
@@ -215,6 +234,8 @@ class GitHub:
                 data = response.read(4 * 1024 * 1024)
                 return json.loads(data) if data else {}
         except HTTPError as exc:
+            if redirect and exc.code in REDIRECTS and exc.headers and exc.headers.get("Location"):
+                return {"location": exc.headers["Location"]}  # followed by _download, without the token
             try:
                 message = json.loads(exc.read(64 * 1024)).get("message", "")
             except (ValueError, AttributeError):
@@ -236,13 +257,40 @@ class GitHub:
                 kind = "server"
                 wait = int(headers["Retry-After"]) if str(headers.get("Retry-After") or "").isdigit() else None
             hint = (f" (rate limited; GitHub asks to wait {wait} s)" if kind == "rate_limit" else
-                    f" (the token needs: {needs})" if needs and exc.code == 403 else HINTS.get(exc.code, ""))
+                    f" (needs {needs}, which fine-grained tokens cannot be granted)" if needs and "checks" in needs.lower()
+                    else f" (the token needs: {needs})" if needs and exc.code == 403 else HINTS.get(exc.code, ""))
             raise GitHubError(exc.code, f"GitHub {exc.code} on {operation}: {str(message)[:300]}{hint}", operation,
                               kind, wait) from None
         except (URLError, TimeoutError, OSError) as exc:
             kind, detail = network_kind(exc)
             operation = f"{method} {path.split('?')[0]}"
             raise GitHubError(0, f"GitHub unreachable on {operation}: {kind} failure, {detail[:160]}", operation, kind) from None
+
+    def _download(self, url):
+        """The tail of a short-lived log download. GitHub's API answers with a redirect to signed storage; that URL
+        is fetched with no Authorization header, so the token never leaves api.github.com."""
+        if urlparse(url).scheme != "https":
+            raise GitHubError(0, "GitHub log redirect was not HTTPS", "GET job log", "http")
+        request = UrlRequest(url, headers={"User-Agent": "agentrelay"})
+        try:
+            with build_opener().open(request, timeout=30) as response:
+                tail, total = b"", 0
+                while total < LOG_MAX_BYTES and (chunk := response.read(64 * 1024)):
+                    total += len(chunk)
+                    tail = (tail + chunk)[-LOG_TAIL_BYTES:]
+                return tail.decode("utf-8", "replace")
+        except HTTPError as exc:
+            raise GitHubError(exc.code, f"GitHub log download failed with {exc.code}", "GET job log",
+                              "server" if exc.code >= 500 else "http") from None
+        except (URLError, TimeoutError, OSError) as exc:
+            kind, detail = network_kind(exc)
+            raise GitHubError(0, f"GitHub log download: {kind} failure, {detail[:160]}", "GET job log", kind) from None
+
+    async def job_log(self, repo, job_id):
+        found = await asyncio.to_thread(self._call, "GET", f"/repos/{repo}/actions/jobs/{job_id}/logs", None, True)
+        if not isinstance(found, dict) or not found.get("location"):
+            raise GitHubError(0, "GitHub returned no log location", "GET job log", "http")
+        return await asyncio.to_thread(self._download, found["location"])
 
     async def call(self, method, path, body=None):
         """Reads (GET) retry transient failures with bounded exponential backoff and jitter, honouring GitHub's
@@ -383,17 +431,55 @@ class GitHub:
     async def artifacts(self, repo, run_id):
         return (await self.call("GET", f"/repos/{repo}/actions/runs/{run_id}/artifacts")).get("artifacts", [])
 
-    async def failure_notes(self, repo, sha):
-        notes = []
-        checks = (await self.call("GET", f"/repos/{repo}/commits/{sha}/check-runs?per_page=20")).get("check_runs", [])
-        for check in checks:
-            if check.get("conclusion") not in {"failure", "timed_out"}:
+    async def failure_notes(self, repo, sha, run=None):
+        """Why a CI run failed, for the fixing agent. The Actions API (jobs, steps, logs; Actions: Read, which
+        fine-grained tokens have) is the primary source; check-run annotations are optional because fine-grained
+        tokens cannot be granted Checks. Diagnostics never decide pass or fail and never raise: the run's own
+        conclusion does that, and a missing detail is reported as missing."""
+        notes, gaps, explained = [], [], False
+        jobs = []
+        if run:
+            try:
+                jobs = (await self.call("GET", f"/repos/{repo}/actions/runs/{run['id']}/attempts/"
+                                               f"{run.get('run_attempt') or 1}/jobs?per_page=100")).get("jobs", [])
+            except GitHubError as exc:
+                gaps.append(f"job list ({exc.status or exc.kind})")
+        failed = [j for j in jobs if j.get("conclusion") in {"failure", "timed_out", "cancelled"}
+                  and j.get("head_sha", sha) == sha]
+        for job in failed[:3]:
+            steps = [st.get("name") for st in job.get("steps") or [] if st.get("conclusion") in {"failure", "timed_out"}]
+            notes.append(f"Job {job.get('name')} {job.get('conclusion')}"
+                         + (f" at step {', '.join(map(str, steps[:3]))}" if steps else "") + ".")
+            try:
+                excerpt = log_excerpt(await self.job_log(repo, job["id"]))
+            except GitHubError as exc:
+                gaps.append(f"log of {job.get('name')} ({exc.status or exc.kind})")
                 continue
-            notes.append(f"Check {check.get('name')} failed.")
-            for note in await self.call("GET", f"/repos/{repo}/check-runs/{check['id']}/annotations?per_page=20"):
-                if note.get("annotation_level") == "failure":
-                    notes.append(f"{note.get('path')}:{note.get('start_line')} {str(note.get('message'))[:300]}")
-        return "\n".join(notes)[:1500] or "CI failed without annotations; check the workflow log."
+            if excerpt:
+                notes.append(excerpt)
+                explained = True
+        if not explained and repo.lower() not in self.no_checks:
+            try:
+                checks = (await self.call("GET", f"/repos/{repo}/commits/{sha}/check-runs?per_page=20")).get("check_runs", [])
+                for check in checks:
+                    if check.get("conclusion") not in {"failure", "timed_out"} or check.get("head_sha", sha) != sha:
+                        continue
+                    if not failed:
+                        notes.append(f"Check {check.get('name')} failed.")
+                    for note in await self.call("GET", f"/repos/{repo}/check-runs/{check['id']}/annotations?per_page=20"):
+                        if note.get("annotation_level") == "failure":
+                            notes.append(f"{note.get('path')}:{note.get('start_line')} {str(note.get('message'))[:300]}")
+                            explained = True
+            except GitHubError as exc:
+                if exc.status in (401, 403, 404):
+                    self.no_checks.add(repo.lower())  # expected for fine-grained tokens; not asked again
+                else:
+                    gaps.append(f"check annotations ({exc.status or exc.kind})")
+        if gaps:
+            notes.append("Some CI details were unavailable: " + ", ".join(gaps) + ".")
+        if not explained:
+            notes.append("No failure details could be read; open the workflow run on GitHub for the full log.")
+        return "\n".join(notes)[:1500]
 
 
 def ci_of(project):
@@ -649,6 +735,7 @@ class Autopilot:
             db.execute("CREATE TABLE IF NOT EXISTS autopilot_settings(key TEXT PRIMARY KEY, data TEXT NOT NULL)")
             db.execute("CREATE TABLE IF NOT EXISTS autopilot_turns(project TEXT, at REAL, data TEXT NOT NULL)")
             db.execute("CREATE INDEX IF NOT EXISTS autopilot_turns_project ON autopilot_turns(project, at)")
+            unblocked = []
             for (data,) in db.execute("SELECT data FROM autopilot_projects").fetchall():
                 project = json.loads(data)
                 self.migrate(project)
@@ -660,10 +747,37 @@ class Autopilot:
                         if t["status"] == "working":
                             t["status"] = "fixing" if t.get("pr") and t.get("sha") else "todo"
                     project.pop("active", None)
+                if self.checks_blocked(project, db):
+                    unblocked.append(project)
                 if project.get("flight") or any(t["status"] == "working" for t in project["tasks"]):
                     project.setdefault("frozen_from", project["status"])
                     project.update(status="uncertain", reason="Interrupted operation. Check Cloud and GitHub before starting any replacement.")
                 db.execute("UPDATE autopilot_projects SET data=? WHERE id=?", (json.dumps(project), project["id"]))
+        for project in unblocked:
+            self.event(project, "github", "Resumed automatically: CI diagnostics now use the Actions API, which "
+                                          "fine-grained tokens can read; the Checks API is optional. Completed work "
+                                          "is kept and the failed run is not counted twice.")
+
+    @staticmethod
+    def checks_blocked(project, db):
+        """A project blocked only because an older relay required the Checks API for CI failure notes, which
+        fine-grained tokens cannot be granted. That relay counted the failed run each time before the notes failed
+        (once per block, including after a manual Resume), so those counts are taken back; the step repeats, counts
+        the run once, and reads the notes from the Actions API."""
+        reason = str(project.get("reason") or "")
+        if (project.get("status") != "blocked" or "/check-runs" not in reason or "GitHub 403" not in reason
+                or project.get("flight") or not ci_of(project)):
+            return False
+        for task in project["tasks"]:
+            if task["status"] == "ci" and task.get("sha"):
+                blocks = db.execute("SELECT COUNT(*) FROM autopilot_events WHERE project=? AND kind='blocked' "
+                                    "AND text LIKE ?", (project["id"], f"%/commits/{task['sha']}/check-runs%")).fetchone()[0]
+                blocks = max(1, blocks)
+                task["ci_attempts"] = max(0, task.get("ci_attempts", 0) - blocks)
+                task["failures"] = max(0, task.get("failures", 0) - blocks)
+                task.pop("ci_counted", None)
+        project.update(status="running", reason="", error="", retry_at=0)
+        return True
 
     def migrate(self, project):
         """Compatible upgrades of stored projects: names, clean task titles and honest usage coverage."""
@@ -2150,9 +2264,12 @@ class Autopilot:
         if run["conclusion"] not in {"failure", "timed_out"}:
             self.pause(project, "Build did not complete successfully. Check GitHub Actions.", "blocked")
             return
-        task["ci_attempts"] += 1
-        task["failures"] = task.get("failures", 0) + 1
-        notes = await self.github.failure_notes(project["repository"], task["sha"])
+        counted = [run["id"], run.get("run_attempt") or 1]
+        if task.get("ci_counted") != counted:  # a step repeated after an interruption counts the same run once
+            task["ci_attempts"] += 1
+            task["failures"] = task.get("failures", 0) + 1
+            task["ci_counted"] = counted
+        notes = await self.github.failure_notes(project["repository"], task["sha"], run)
         self.event(project, "ci", f"{task['id']}: CI failed (attempt {task['ci_attempts']}).\n{notes}")
         if task["ci_attempts"] >= MAX_CI_ATTEMPTS:
             task["status"] = "failed"

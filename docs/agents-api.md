@@ -226,6 +226,30 @@ X-RateLimit-Reset), `server` (500–504) and `http`. Only the first six are tran
   commit whose message carries the task marker and an open pull request for the branch, so nothing is duplicated
   and no new agent turn runs.
 
+**CI evidence and failure details** use only the Actions API, which fine-grained tokens can read with Actions: Read:
+- pass or fail: the run for the exact head SHA, branch, workflow path and repository (`actions/runs?head_sha=`), and
+  its artifacts;
+- failure details: the run attempt's jobs and failed steps, plus an excerpt of each failed job's log. The log
+  redirect is followed without the token.
+- Check-run annotations (Checks API) are optional, because fine-grained tokens cannot be granted Checks. They are
+  tried only when the logs explain nothing, and a 401, 403 or 404 there is remembered per repository.
+- Diagnostics never raise and never decide the result. Missing parts are listed as "Some CI details were
+  unavailable: …". A failed run is counted once per run ID and attempt (`task.ci_counted`).
+- At start, projects blocked by the earlier Checks requirement resume automatically.
+
+Endpoint audit for fine-grained tokens:
+- Every endpoint the relay calls maps to a fine-grained permission:
+  - Administration (repository creation);
+  - Contents (refs, trees, blobs, commits, compare, contents, merge);
+  - Pull requests;
+  - Issues;
+  - Actions (workflows, runs, jobs, logs, artifacts);
+  - Workflows (writing workflow files);
+  - Metadata.
+- Checks is the only one with no fine-grained permission, and it is optional.
+- Commit statuses and branch-protection reads are not used: protection is detected when a direct workflow commit is
+  refused.
+
 **`activity`** (summary and detail): `{kind, label, detail, next_at}`. Kinds:
 - `owner`: the only kind that means "Waiting on you"; `detail` says what is needed;
 - `blocked`, `paused`, `stopped`, `done`;

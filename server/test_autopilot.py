@@ -114,7 +114,7 @@ class FakeGitHub(GitHub):
         return [{"id": 9, "name": "app-debug", "size_in_bytes": 10, "expired":False,
                  "workflow_run":{"id":run_id,"head_sha":f"{run_id-1:040x}", "repository_id":11}}]
 
-    async def failure_notes(self, repo, sha):
+    async def failure_notes(self, repo, sha, run=None):
         return "Main.kt:1 Unresolved reference"
 
 
