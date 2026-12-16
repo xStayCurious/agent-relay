@@ -1,5 +1,20 @@
 # Resume here
 
+## Self-development roadmap · Phase 1 permanent signing (December 16, 2026)
+
+Owner direction: permanent signing, then an in-app update center, a deployment supervisor and AgentRelay Studio
+(phases 2–4). The long-term roadmap is kept in [docs/roadmap.md](docs/roadmap.md).
+
+Phase 1 is done on `feat/20-canonical-projects`:
+- `android/release/{sign,verify,compare}.sh` and `.github/workflows/android-release.yml`. Unsigned build, then
+  signing in the `android-release` environment, then publishing to GitHub Releases as `android-b<code>`.
+- Version codes are the last tag plus one, starting at 100.
+- Debug builds are now `org.agentrelay.dev` ("AgentRelay Dev").
+- CI verification uses a throwaway key on every push: 100 → 101 compatible; a foreign key, a downgrade, a pin
+  mismatch and a debug APK are refused.
+- Real-key releases wait for the owner's setup in [docs/android-signing.md](docs/android-signing.md). No live
+  install has been verified yet.
+
 ## Fine-grained token CI diagnostics · PR #24 (December 16, 2026)
 
 CI failure details now come from the Actions jobs and logs APIs. The Checks API, which fine-grained tokens cannot be
