@@ -2,13 +2,17 @@ name: Android release
 # Builds, signs and publishes a permanently signed APK as a GitHub Release tagged android-b<versionCode>.
 # Signing runs only in the android-release environment, which the owner restricts to protected branches and guards
 # with a required reviewer; agent branches and pull requests can never reach its secrets.
+# A release starts from a commit that changes android/release/VERSION on an allowed branch (manual runs need the
+# workflow on the default branch, which it reaches only when the owner merges), or from a manual run there.
 on:
+  push:
+    branches: [main, feat/20-canonical-projects]
+    paths: [android/release/VERSION]
   workflow_dispatch:
     inputs:
       version_name:
         description: Version shown to users (major.minor.patch)
-        required: true
-        default: 0.9.0
+        required: false
 permissions:
   contents: read
 concurrency:
@@ -30,11 +34,17 @@ jobs:
       - name: Next version code
         id: version
         env:
-          NAME: ${{ inputs.version_name }}
+          INPUT: ${{ inputs.version_name }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
+          NAME=${INPUT:-$(tr -d ' \r\n' < android/release/VERSION)}
           [[ "$NAME" =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]] || { echo "::error::version_name must look like 1.2.3"; exit 1; }
           last=$(git tag --list 'android-b*' | sed 's/^android-b//' | grep -E '^[0-9]+$' | sort -n | tail -1 || true)
           code=$(( ${last:-99} + 1 ))
+          if gh release list --limit 200 --json name --jq '.[].name' | grep -qF "AgentRelay Android $NAME ("; then
+            echo "::error::$NAME was already released; raise android/release/VERSION"; exit 1
+          fi
           echo "Version $NAME, code $code (previous release: ${last:-none})"
           echo "code=$code" >> "$GITHUB_OUTPUT"
           echo "name=$NAME" >> "$GITHUB_OUTPUT"

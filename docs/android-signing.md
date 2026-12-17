@@ -77,7 +77,7 @@ Then delete any extra local copies of the base64 text.
 
 ## Making a release
 
-1. Go to Actions → **Android release** → Run workflow. Choose the branch and enter a version such as `0.9.0`.
+1. Change `android/release/VERSION` (for example to `0.9.1`) in a commit on an allowed branch and push it. Once the workflow is on `main`, you can also use Actions → **Android release** → Run workflow.
 2. The run waits at **sign**. Approve it only if you started it and the commit is the one you expect.
 3. The release `android-b<code>` appears with these files:
    - the APK;
