@@ -54,14 +54,17 @@ internal fun boardColumn(project: JSONObject, task: JSONObject, next: String?): 
         it.str("status") == "pending" && it.str("kind") == "start_task" && it.str("task") == task.str("id")
     }
     val tasks = project.optJSONArray("tasks").objs().associateBy { it.str("id") }
-    val depsBroken = task.optJSONArray("depends_on").strs().any { tasks[it]?.str("status") in setOf("failed", "skipped") }
+    val depsBroken = task.optJSONArray("depends_on").strs().any { d ->
+        val dep = tasks[d]
+        dep?.str("status") == "failed" || (dep?.str("status") == "skipped" && dep.str("skipped_by") != "owner")
+    }
     return when (task.str("status")) {
-        "working", "fixing" -> "progress"
+        "working", "fixing", "replanning" -> "progress"
         "ci" -> if (task.str("phase") == "reviewer") "reviewing" else "building"
         "merging" -> "building"
         "review" -> "approval"
         "failed" -> "blocked"
-        "done", "skipped" -> "done"
+        "done", "skipped", "superseded" -> "done"
         "todo" -> when {
             pendingStart -> "approval"
             depsBroken -> "blocked"
@@ -74,6 +77,9 @@ internal fun boardColumn(project: JSONObject, task: JSONObject, next: String?): 
 
 /** The task the engine would pick next, mirroring the server's ordering rule. */
 internal fun nextTask(project: JSONObject): String? {
+    // The relay reports the scheduler's own choice (owner feedback first); older relays do not.
+    project.optJSONObject("next")?.let { n -> return if (n.str("state") == "next") n.strOrNull("task") else null }
+    if (project.has("next")) return null
     val tasks = project.optJSONArray("tasks").objs()
     if (tasks.any { it.str("status") in setOf("working", "ci", "fixing", "merging", "review") }) return null
     val done = tasks.filter { it.str("status") == "done" }.map { it.str("id") }.toSet()

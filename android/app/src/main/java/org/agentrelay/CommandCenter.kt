@@ -400,13 +400,21 @@ private fun OverviewTab(model: WorkspaceModel, pr: JSONObject, activity: JSONObj
                     SectionLabel("Current objective")
                     val active = pr.optJSONObject("active")
                     val current = tasks.firstOrNull { it.str("status") in setOf("working", "fixing", "ci", "merging", "review") }
+                    val next = pr.optJSONObject("next")
+                    val nextTask = next?.let { n -> tasks.firstOrNull { it.str("id") == n.str("task") } }
                     val objective = when {
+                        next != null && nextTask != null -> when (next.str("state")) {
+                            "next" -> "Next: " + taskTitle(nextTask)
+                            "blocked" -> "Blocked: " + taskTitle(nextTask)
+                            else -> taskTitle(nextTask)
+                        }
                         current != null -> taskTitle(current)
                         active?.str("role") == "manager" -> "Manager: " + (PROJECT_STATUS[pr.str("status")] ?: "planning")
                         else -> tasks.firstOrNull { it.str("id") == nextTask(pr) }?.let { "Next: " + taskTitle(it) }
                             ?: (PROJECT_STATUS[pr.str("status")] ?: pr.str("status"))
                     }
                     Text(objective, style = MaterialTheme.typography.titleSmall)
+                    next?.strOrNull("reason")?.let { Text(it.replaceFirstChar { c -> c.uppercase() }, style = MaterialTheme.typography.labelSmall, color = p.muted) }
                     current?.let { t ->
                         val col = BOARD.first { it.key == boardColumn(pr, t, null) }
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -543,6 +551,9 @@ private fun NeedsYou(pr: JSONObject, send: (String, JSONObject, String) -> Unit)
                 style = MaterialTheme.typography.bodySmall, color = p.muted)
         }
     }
+    pr.strOrNull("blocked_task")?.takeIf { pr.str("status") == "blocked" }?.let { id ->
+        pr.optJSONArray("tasks").objs().firstOrNull { it.str("id") == id && it.str("status") in setOf("failed", "skipped") }
+    }?.let { task -> BlockedTask(pr, task, send) }
     pr.optJSONObject("repo_check")?.takeIf { check ->
         !check.optBoolean("ok") || pr.str("status") == "checking_repo" ||
             pr.optJSONArray("approvals").objs().any { it.str("kind") == "add_workflow" && it.str("status") == "pending" }
@@ -575,6 +586,65 @@ private fun NeedsYou(pr: JSONObject, send: (String, JSONObject, String) -> Unit)
                 }
             }
         }
+    }
+}
+
+/** A task the scheduler stopped on: the exact failure and the owner's recovery choices. */
+@Composable
+private fun BlockedTask(pr: JSONObject, task: JSONObject, send: (String, JSONObject, String) -> Unit) {
+    val p = palette
+    val id = task.str("id")
+    var addressing by remember(id) { mutableStateOf(false) }
+    val failure = task.optJSONObject("last_failure")
+    val queued = pr.optJSONArray("tasks").objs().count { it.optBoolean("feedback") && it.str("status") == "todo" }
+    Panel(Modifier.fillMaxWidth(), accent = p.danger) {
+        SectionLabel("Blocked task")
+        Text(taskTitle(task), style = MaterialTheme.typography.titleSmall)
+        Text(failure?.strOrNull("reason")?.replaceFirstChar { it.uppercase() } ?: pr.str("reason"),
+            style = MaterialTheme.typography.bodySmall, color = p.danger)
+        failure?.strOrNull("detail")?.takeIf { it.isNotBlank() }?.let {
+            Text(it, style = MaterialTheme.typography.labelSmall.copy(fontFamily = Mono), color = p.muted, maxLines = 6, overflow = TextOverflow.Ellipsis)
+        }
+        val tries = task.optJSONArray("history").objs().size
+        if (tries > 0) Text("$tries recorded failure${if (tries == 1) "" else "s"}; the next attempt is given them to diagnose.",
+            style = MaterialTheme.typography.labelSmall, color = p.faint)
+        if (queued > 0) Text("$queued feedback task${if (queued == 1) "" else "s"} queued; feedback runs before this task.",
+            style = MaterialTheme.typography.labelSmall, color = p.accent)
+        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            PrimaryButton("Address feedback") { addressing = true }
+            QuietButton("↻ Retry") { send("/control", JSONObject().put("action", "retry").put("task", id), "Retrying $id with the failure diagnosed…") }
+            QuietButton("✂ Replan") { send("/control", JSONObject().put("action", "replan").put("task", id), "The manager will split $id…") }
+            QuietButton("Skip", tint = p.warning) { send("/control", JSONObject().put("action", "skip").put("task", id), "Skipping $id…") }
+        }
+    }
+    if (addressing) {
+        var text by remember(id) { mutableStateOf("") }
+        var replace by remember(id) { mutableStateOf(false) }
+        AlertDialog(
+            onDismissRequest = { addressing = false },
+            containerColor = p.surface,
+            title = { Text("Feedback on $id") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Pill("Amend this task", if (!replace) p.accent else p.muted, filled = !replace) { replace = false }
+                        Pill("Replace it", if (replace) p.accent else p.muted, filled = replace) { replace = true }
+                    }
+                    Text(if (replace) "A new feedback task replaces $id; tasks that depend on $id wait for it."
+                         else "$id runs next with your guidance and its earlier failures.",
+                        style = MaterialTheme.typography.bodySmall, color = p.muted)
+                    OutlinedTextField(text, { text = it }, minLines = 3, modifier = Modifier.fillMaxWidth())
+                }
+            },
+            confirmButton = {
+                TextButton(enabled = text.isNotBlank(), onClick = {
+                    send("/feedback", JSONObject().put("text", text.trim().take(2000)).put("task", id)
+                        .put("mode", if (replace) "supersede" else "amend"), "Feedback applied to $id.")
+                    addressing = false
+                }) { Text("Send") }
+            },
+            dismissButton = { TextButton(onClick = { addressing = false }) { Text("Cancel") } },
+        )
     }
 }
 
@@ -913,7 +983,11 @@ private fun TaskCard(pr: JSONObject, t: JSONObject, column: String, activity: JS
             t.optInt("pr").takeIf { it > 0 }?.let { Pill("PR #$it", p.muted) }
             val retries = t.optInt("attempts").coerceAtLeast(1) - 1 + t.optInt("ci_attempts")
             if (retries > 0) Pill("$retries retr${if (retries == 1) "y" else "ies"}", p.warning)
-            if (t.str("status") == "skipped") Pill("skipped", p.faint)
+            if (t.str("status") == "skipped") Pill(if (t.str("skipped_by") == "owner") "skipped by you" else "skipped", p.faint)
+            if (t.str("status") == "superseded") Pill("replaced by " + t.optJSONArray("superseded_by").strs().joinToString(", "), p.faint)
+            if (t.str("status") == "replanning") Pill("replanning", p.warning)
+            t.strOrNull("replaces")?.let { Pill("replaces $it", p.muted) }
+            if (t.optBoolean("feedback")) Pill("your feedback", p.accent)
         }
         val deps = t.optJSONArray("depends_on").strs()
         if (deps.isNotEmpty()) {
@@ -941,7 +1015,15 @@ private fun TaskCard(pr: JSONObject, t: JSONObject, column: String, activity: JS
                         Text("  Build verified at ${b.str("sha").take(8)}", style = MaterialTheme.typography.labelSmall, color = p.success)
                     }
                 }
-                if (t.str("ci_notes").isNotBlank()) {
+                t.optJSONArray("guidance").strs().takeIf { it.isNotEmpty() }?.let { g ->
+                    SectionLabel("Your guidance")
+                    g.forEach { Text("• $it", style = MaterialTheme.typography.bodySmall) }
+                }
+                val failure = t.optJSONObject("last_failure")?.takeIf { t.str("status") in setOf("failed", "skipped", "superseded", "replanning", "todo") }
+                if (failure != null) {
+                    SectionLabel("Last failure")
+                    Text(failure.str("reason"), style = MaterialTheme.typography.bodySmall, color = p.danger)
+                } else if (t.str("ci_notes").isNotBlank()) {
                     SectionLabel("Last failure")
                     Text(t.str("ci_notes"), style = MaterialTheme.typography.labelSmall.copy(fontFamily = Mono), color = p.danger, maxLines = 8, overflow = TextOverflow.Ellipsis)
                 }

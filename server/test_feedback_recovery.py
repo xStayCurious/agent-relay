@@ -1,0 +1,151 @@
+"""Regression: owner feedback starved by a repeatedly failing task (Pegs and Jokers t17)."""
+import json
+import sqlite3
+
+from test_autopilot import FakeCodex
+from test_main import wait_for
+from test_phase2 import OWNER_AUTH
+from test_repo_onboarding import RepoGitHub, create, finish
+from test_resilience import relay as base_relay
+
+
+class StubbornCodex(FakeCodex):
+    """The worker cannot do t2 ("Split bill") until the owner's guidance reaches it; the manager can split it."""
+    def __init__(self):
+        super().__init__()
+        self.busy_once = False
+
+    async def project_send(self, environment, session, model, prompt, remember):
+        if "developer agent" in prompt and "Task t2:" in prompt and "Owner guidance" not in prompt:
+            self.prompts.append((environment, session, prompt))
+            return {"text": "I could not find where the bill is computed."}
+        if "developer agent" in prompt and "CI build failed" not in prompt:
+            self.prompts.append((environment, session, prompt))
+            tid = prompt.split("\nTask ", 1)[1].split(":", 1)[0]
+            return {"text": json.dumps({"summary": f"Did {tid}", "files": [{"path": f"app/{tid.upper()}.kt", "content": "class X"}]}),
+                    "session": "22222222-2222-4222-8222-22222222222" + tid[-1]}
+        if "could not be completed" in prompt:
+            self.prompts.append((environment, session, prompt))
+            return {"text": json.dumps({"diagnosis": "Too large for one change.", "tasks": [
+                {"title": "Bill model", "objective": "Add the bill model", "acceptance": "Builds"},
+                {"title": "Split screen", "objective": "Add the split screen", "acceptance": "Works"}]})}
+        return await super().project_send(environment, session, model, prompt, remember)
+
+
+def relay(path, github):
+    client, pilot, _ = base_relay(path, github)
+    pilot.codex = pilot.clients["codex"] = StubbornCodex()
+    return client, pilot, pilot.codex
+
+
+def started(codex):
+    """Developer turns in order, by task ID."""
+    return [p.split("\nTask ", 1)[1].split(":", 1)[0] for _, _, p in codex.prompts if "developer agent" in p]
+
+
+def blocked_on_t2(client, pid, project):
+    wait_for(lambda: project()["status"] in {"awaiting_approval", "blocked"})
+    for a in project()["approvals"]:
+        if a["status"] == "pending":
+            client.post(f"/projects/{pid}/approvals/{a['id']}", headers=OWNER_AUTH, json={"decision": "approve"})
+    wait_for(lambda: project()["status"] == "blocked")
+    return project()
+
+
+def control(client, pid, **body):
+    return client.post(f"/projects/{pid}/control", headers=OWNER_AUTH, json=body)
+
+
+def test_feedback_runs_before_a_failed_task_and_can_amend_it(tmp_path):
+    github = RepoGitHub()
+    client, _, codex = relay(tmp_path, github)
+    with client:
+        pid, project = create(client)
+        stuck = blocked_on_t2(client, pid, project)
+        t2 = next(t for t in stuck["tasks"] if t["id"] == "t2")
+        # An identical unusable reply is not repeated a third time, and the exact reason is shown.
+        assert t2["status"] == "failed" and started(codex) == ["t1", "t2", "t2"]
+        assert stuck["reason"].startswith("t2 Split bill failed: the worker repeated an identical unusable reply")
+        assert stuck["blocked_task"] == "t2" and stuck["next"]["task"] == "t2" and stuck["next"]["state"] == "blocked"
+        assert control(client, pid, action="retry").status_code == 409  # a task must be named outside inspection
+
+        # The reported sequence: feedback queued, then Resume. Feedback must run first.
+        client.post(f"/projects/{pid}/feedback", headers=OWNER_AUTH, json={"text": "Keep the scoreboard on one screen"})
+        control(client, pid, action="resume")
+        wait_for(lambda: project()["status"] == "blocked" and len(started(codex)) >= 5)
+        after = project()
+        feedback = next(t for t in after["tasks"] if t.get("feedback"))
+        assert started(codex)[3] == feedback["id"] and feedback["status"] == "done"
+        retry = [p for _, _, p in codex.prompts if "Task t2:" in p][-1]
+        assert "Earlier attempts at this task failed" in retry and "unusable worker reply" in retry
+
+        # Address feedback on the failed task: its next attempt carries the guidance and succeeds.
+        r = client.post(f"/projects/{pid}/feedback", headers=OWNER_AUTH,
+                        json={"text": "The bill total lives in Score.kt", "task": "t2"})
+        assert r.status_code == 202
+        wait_for(lambda: project()["status"] == "done")
+        final = project()
+        assert [t["status"] for t in final["tasks"]] == ["done", "done", "done"]
+        assert started(codex).count("t1") == 1  # completed work was never repeated
+        t2 = next(t for t in final["tasks"] if t["id"] == "t2")
+        assert t2["guidance"] == ["The bill total lives in Score.kt"] and len(t2["history"]) >= 2
+
+
+def test_replan_splits_a_failed_task_and_skip_releases_dependents(tmp_path):
+    github = RepoGitHub()
+    client, _, codex = relay(tmp_path, github)
+    with client:
+        pid, project = create(client)
+        blocked_on_t2(client, pid, project)
+        assert control(client, pid, action="replan", task="t1").status_code == 409  # only failed tasks
+        control(client, pid, action="replan", task="t2")
+        wait_for(lambda: project()["status"] == "done")
+        tasks = {t["id"]: t for t in project()["tasks"]}
+        assert tasks["t2"]["status"] == "superseded" and tasks["t2"]["superseded_by"] == ["t3", "t4"]
+        assert tasks["t3"]["depends_on"] == ["t1"] and tasks["t4"]["depends_on"] == ["t3"]
+        assert tasks["t3"]["status"] == tasks["t4"]["status"] == "done"
+        assert "Earlier attempts" in next(p for _, _, p in codex.prompts if "could not be completed" in p)
+
+    (tmp_path / "skip").mkdir()
+    client, _, codex = relay(tmp_path / "skip", RepoGitHub())
+    with client:
+        pid, project = create(client)
+        blocked_on_t2(client, pid, project)
+        control(client, pid, action="skip", task="t2")
+        wait_for(lambda: project()["status"] == "done")
+        assert next(t for t in project()["tasks"] if t["id"] == "t2")["skipped_by"] == "owner"
+
+
+def test_a_project_stuck_by_the_earlier_relay_recovers_with_its_queued_feedback(tmp_path):
+    github = RepoGitHub()
+    client, _, codex = relay(tmp_path, github)
+    with client:
+        pid, project = create(client)
+        blocked_on_t2(client, pid, project)
+    # Rewrite the stored project the way the earlier relay left Pegs and Jokers: t2 failed without a diagnosis,
+    # paused, and the owner's feedback queued as a pending task behind it.
+    with sqlite3.connect(tmp_path / "relay.db") as db:
+        data = json.loads(db.execute("SELECT data FROM autopilot_projects WHERE id=?", (pid,)).fetchone()[0])
+        t2 = data["tasks"][1]
+        t2.pop("history"), t2.pop("last_failure"), data.pop("blocked_task")
+        data["tasks"].append({"id": "t3", "title": "Owner feedback: Use larger pegs", "objective": "Use larger pegs",
+                              "acceptance": "Addressed", "milestone": 1, "status": "todo", "attempts": 0, "ci_attempts": 0,
+                              "session": None, "branch": None, "pr": None, "sha": None, "issue": None, "summary": "",
+                              "started": None, "depends_on": [], "feedback": True})
+        data["next_task"] = 4
+        data.update(status="paused", reason="t2 returned no usable change after 3 attempts. Give feedback or resume to retry.")
+        db.execute("UPDATE autopilot_projects SET data=? WHERE id=?", (json.dumps(data), pid))
+    turns = len(started(codex))
+    client, _, codex = relay(tmp_path, github)
+    with client:
+        project = lambda: client.get(f"/projects/{pid}", headers=OWNER_AUTH).json()
+        restored = project()
+        t2 = next(t for t in restored["tasks"] if t["id"] == "t2")
+        assert restored["status"] == "blocked" and restored["blocked_task"] == "t2"
+        assert "unusable worker reply" in restored["reason"] and t2["history"][-1]["restored"]
+        assert codex.prompts == []  # nothing ran on upgrade
+        control(client, pid, action="retry", task="t2")
+        wait_for(lambda: project()["status"] == "blocked" and len(started(codex)) >= 2)
+        tasks = {t["id"]: t for t in project()["tasks"]}
+        assert started(codex)[:2] == ["t3", "t2"] and tasks["t3"]["status"] == "done" and tasks["t1"]["status"] == "done"
+        assert turns == 3 and "Earlier attempts at this task failed" in [p for _, _, p in codex.prompts if "Task t2:" in p][0]

@@ -1,5 +1,28 @@
 # Resume here
 
+## Feedback starvation hotfix · PR #24 (December 17, 2026)
+
+Owner report from Pegs and Jokers: t17 kept failing even after owner feedback was queued. Cause: feedback was
+inserted before the first *todo* task, Resume turned failed tasks back into todo ahead of it, and Resume kept the
+attempt counter, so one more bad reply failed the task before the feedback ever ran.
+
+Fix (`server/autopilot.py`, tested in `server/test_feedback_recovery.py`, fakes only, no live run):
+- **Scheduling:** `next_task()` serves owner feedback before the ordinary backlog at safe boundaries (no task in
+  flight). `upcoming()` is reported as `next` and drives the Android "Current objective".
+- **Per-task recovery:** `POST /projects/{id}/control` takes `{"action": "retry"|"skip"|"replan", "task": "t17"}`
+  for a failed or skipped task. Owner Skip releases dependents. Replan asks the manager to split the task into 2–4
+  chained tasks that inherit its dependencies; the original becomes `superseded`, and its dependents wait for all
+  replacements. Dependency lists are never rewritten.
+- **Targeted feedback:** `POST /projects/{id}/feedback` takes `{"text", "task", "mode": "amend"|"supersede"}`.
+  Amend adds guidance to the task and runs it next; an open PR is revised rather than replaced. Supersede creates a
+  feedback task that replaces it.
+- **Diagnosis:** each failed attempt is kept in `task.history` and `last_failure` (reply, ci, review, merge or
+  replan) and given to the next attempt, which is told not to repeat it. An identical unusable reply fails the task
+  at once instead of being retried. Resume and Retry reset the counters but keep the history.
+- **Upgrade:** `diagnose_stored()` rebuilds the diagnosis of failed tasks from the timeline and names the exact
+  failure in the blocked reason. Nothing runs until the owner chooses, and queued feedback tasks and completed work
+  are kept.
+
 ## Self-development roadmap · Phase 1 permanent signing (December 16, 2026)
 
 Owner direction: permanent signing, then an in-app update center, a deployment supervisor and AgentRelay Studio
