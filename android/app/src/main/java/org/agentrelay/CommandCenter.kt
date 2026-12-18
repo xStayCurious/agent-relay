@@ -554,6 +554,23 @@ private fun NeedsYou(pr: JSONObject, send: (String, JSONObject, String) -> Unit)
     pr.strOrNull("blocked_task")?.takeIf { pr.str("status") == "blocked" }?.let { id ->
         pr.optJSONArray("tasks").objs().firstOrNull { it.str("id") == id && it.str("status") in setOf("failed", "skipped") }
     }?.let { task -> BlockedTask(pr, task, send) }
+    pr.optJSONArray("tasks").objs().filter { it.str("status") == "done" && it.optBoolean("docs_only") }.takeIf { it.isNotEmpty() }?.let { tasks ->
+        Panel(Modifier.fillMaxWidth(), accent = p.warning) {
+            SectionLabel("Completed without implementation")
+            Text("These tasks merged documentation only, so their work was not delivered. Reopen to run them again with access to the whole repository; the merged pull requests are kept.",
+                style = MaterialTheme.typography.bodySmall, color = p.muted)
+            tasks.forEach { t ->
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(taskTitle(t), style = MaterialTheme.typography.labelLarge, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        Text("PR #${t.optInt("pr")}: " + t.optJSONArray("changed").strs().joinToString(", "),
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = Mono), color = p.faint, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    QuietButton("Reopen") { send("/control", JSONObject().put("action", "reopen").put("task", t.str("id")), "Reopening ${t.str("id")}…") }
+                }
+            }
+        }
+    }
     pr.optJSONObject("repo_check")?.takeIf { check ->
         !check.optBoolean("ok") || pr.str("status") == "checking_repo" ||
             pr.optJSONArray("approvals").objs().any { it.str("kind") == "add_workflow" && it.str("status") == "pending" }
@@ -988,6 +1005,8 @@ private fun TaskCard(pr: JSONObject, t: JSONObject, column: String, activity: JS
             if (t.str("status") == "replanning") Pill("replanning", p.warning)
             t.strOrNull("replaces")?.let { Pill("replaces $it", p.muted) }
             if (t.optBoolean("feedback")) Pill("your feedback", p.accent)
+            if (t.optBoolean("docs_only")) Pill("docs only", p.warning)
+            if (t.optInt("context_rounds") > 0) Pill("${t.optInt("context_rounds")} file requests", p.muted)
         }
         val deps = t.optJSONArray("depends_on").strs()
         if (deps.isNotEmpty()) {

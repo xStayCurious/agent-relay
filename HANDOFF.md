@@ -1,5 +1,25 @@
 # Resume here
 
+## Repository context for agents · PR #24 (December 18, 2026)
+
+Pegs and Jokers `ab980d0` (PR #13) and `31e03ba` (PR #15) merged status documents as completed tasks. The relay
+showed workers a ranked handful of files and a path list clipped to 2,500 characters, which hid `MainActivity.kt`,
+and workers could edit only shown files. The full design is in [docs/repository-context.md](docs/repository-context.md).
+
+Fix (`server/autopilot.py`, tested in `server/test_repository_context.py` with a Pegs-shaped fake repository; no live
+run yet):
+- **Context rounds:** relay delivery sends a compact index of every authorized file. The worker can reply
+  `need_context` (read, search, list) and is answered in the same thread from the pinned commit. Rounds are not
+  attempts. `blocked` results show existing missing files, or replan once, then wait for the owner.
+- **Documentation gate:** a `code` task cannot complete with documentation only. A docs-only delivery is refused in
+  the thread before any commit, and push delivery refuses a docs-only commit before opening a pull request.
+- **Configuration:** context limits (`max_files`, `max_source_chars`, `max_rounds`, `round_chars`, `index_chars`)
+  merge per field over the preset.
+- **Recovery:** at start, each project is audited once, read-only, for completed code tasks whose merged PR changed
+  documentation only (`docs_only`). The owner Reopens them, and the merged PR stays in `merged_prs`.
+- **Not implemented:** an isolated Claude Code workspace. It needs a Pi role sandbox change, so owner authorization
+  and a live check come first. Codex Cloud push delivery already exists for Codex-only teams.
+
 ## Feedback starvation hotfix · PR #24 (December 17, 2026)
 
 Owner report from Pegs and Jokers: t17 kept failing even after owner feedback was queued. Cause: feedback was

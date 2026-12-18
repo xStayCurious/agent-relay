@@ -30,6 +30,11 @@ APK or token change is needed. At start the relay resumes each project blocked o
 counts once, its failure details come from the Actions jobs and logs, and the fixing turn starts from them. Earlier
 tasks, merged work and sessions are kept.
 
+**Agents could not see the files they needed (documentation-only tasks):** rebuild the relay (step 1, then step 4) and
+install the matching APK. At start, the relay reads (only reads) the merged pull requests of completed tasks. Tasks
+that merged documentation only show under **Completed without implementation**; tap **Reopen** on each. See
+[docs/repository-context.md](../docs/repository-context.md).
+
 **Existing repositories:** the Projects token needs, for each repository the relay works in:
 - Contents: Read and write;
 - Pull requests: Read and write;

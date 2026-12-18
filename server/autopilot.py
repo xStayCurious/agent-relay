@@ -44,6 +44,80 @@ def allowed(path):
                     for part in path.split("/")))
 
 MAX_ITERATIONS, MAX_HOURS, MAX_TASKS, MAX_CI_ATTEMPTS, MAX_PARTS = 60, 72, 40, 3, 6
+BINARY = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".jar", ".keystore", ".jks", ".so", ".zip", ".gz", ".ttf",
+          ".otf", ".woff", ".woff2", ".mp3", ".mp4", ".wav", ".pdf", ".apk", ".aab", ".class", ".bin", ".db")
+DOC_EXT = (".md", ".markdown", ".rst", ".adoc", ".txt")
+DOC_NAMES = {"readme", "changelog", "license", "contributing", "notice", "authors", "handoff", "progress"}
+DOC_TASK = re.compile(r"\b(document(ation|ing)?|docs?|readme|changelog|write[- ]?up|handoff|runbook)\b", re.I)
+ENTRY_POINTS = {"mainactivity.kt", "androidmanifest.xml", "build.gradle.kts", "settings.gradle.kts", "libs.versions.toml",
+                "package.json", "main.py", "app.py", "__main__.py", "index.ts", "index.js", "main.ts", "app.kt",
+                "app.tsx", "main.go", "cargo.toml", "pyproject.toml"}
+# Repository context per worker turn. Presets set files and characters; every field is independently configurable.
+DEFAULT_CONTEXT = {"max_files": 10, "max_source_chars": 20000, "max_rounds": 4, "round_chars": 24000, "index_chars": 9000}
+
+
+def is_doc(path):
+    low = path.lower()
+    name = low.rsplit("/", 1)[-1]
+    return (low.startswith("docs/") or "/docs/" in low or low.endswith(DOC_EXT)
+            or name.split(".", 1)[0] in DOC_NAMES)
+
+
+def is_text(path):
+    return not path.lower().endswith(BINARY)
+
+
+def expects_code(task):
+    """An implementation task must change something other than documentation."""
+    if task.get("kind") in ("code", "docs"):
+        return task["kind"] == "code"
+    return not DOC_TASK.search(str(task.get("title") or ""))
+
+
+def repo_index(paths, limit):
+    """Every repository path as a compact tree: single-child directory chains collapse into one line and files
+    sit on their directory's line. When the tree exceeds the limit, the deepest directories become file counts
+    (the agent can ask to list them). Returns (text, collapsed directories)."""
+    root = {}
+    for path in paths:
+        node, parts = root, path.split("/")
+        for part in parts[:-1]:
+            node = node.setdefault(part + "/", {})
+        node.setdefault("", []).append(parts[-1])
+    rows = []
+
+    def count(node):
+        return len(node.get("", [])) + sum(count(v) for k, v in node.items() if k)
+
+    def emit(name, full, node, depth):
+        while not node.get("") and len([k for k in node if k]) == 1:
+            key = next(k for k in node if k)
+            name, full, node = name + key, full + key, node[key]
+        rows.append((depth, name, full, node))
+        for key in sorted(k for k in node if k):
+            emit(key, full + key, node[key], depth + 1)
+
+    if root.get(""):
+        rows.append((0, "./", "", {"": root[""]}))
+    for key in sorted(k for k in root if k):
+        emit(key, key, root[key], 0)
+    for cap in range(max((r[0] for r in rows), default=0), -1, -1):
+        lines, collapsed = [], []
+        for depth, name, full, node in rows:
+            if depth > cap:
+                continue
+            files = sorted(node.get("", []))
+            if depth == cap and any(k for k in node):
+                collapsed.append(full.rstrip("/"))
+                lines.append(" " * depth + f"{name} ({count(node)} files, ask to list)")
+            else:
+                lines.append(" " * depth + name + (": " + ", ".join(files) if files else ""))
+        text = "\n".join(lines)
+        if len(text) <= limit:
+            return text, collapsed
+    return text[:limit], collapsed
+
+
 POLICIES = {
     "rapid": "Rapid prototype: earliest working product; minimal architecture, docs and tests; smoke-test only.",
     "balanced": "Balanced: practical maintainability, functional tests for core behaviour, reasonable security.",
@@ -597,8 +671,12 @@ class Budgets(Strict):
 
 
 class ContextLimits(Strict):
-    max_files: int = Field(ge=0, le=30)
-    max_source_chars: int = Field(ge=0, le=28000)
+    """Repository context for worker turns, independent of the quality preset; an omitted field inherits."""
+    max_files: int | None = Field(None, ge=0, le=40)           # files shown in full with the task
+    max_source_chars: int | None = Field(None, ge=0, le=28000)  # characters of source shown with the task
+    max_rounds: int | None = Field(None, ge=0, le=8)           # follow-up rounds where the agent requests files
+    round_chars: int | None = Field(None, ge=2000, le=28000)   # characters returned per round
+    index_chars: int | None = Field(None, ge=0, le=20000)      # characters of the repository path index
 
 
 class Policy(Strict):
@@ -664,7 +742,7 @@ class Decision(Strict):
 
 
 class Control(Strict):
-    action: Literal["pause", "resume", "stop", "retry", "skip", "recheck", "replan"]
+    action: Literal["pause", "resume", "stop", "retry", "skip", "recheck", "replan", "reopen"]
     task: str | None = Field(None, pattern=r"^t\d{1,4}$")  # retry, skip or replan this failed task
     max_iterations: int | None = Field(None, ge=1, le=MAX_ITERATIONS)
     max_hours: float | None = Field(None, gt=0, le=MAX_HOURS)
@@ -717,6 +795,7 @@ class Autopilot:
 
     def __init__(self, path, codex, github=None, *, claude=None, poll=5.0, clock=time.time, backoff=1.0):
         self.path, self.codex, self.github, self.poll, self.clock = path, codex, github, poll, clock
+        self.audit_tried = set()
         self.clients = {"codex": codex, "claude": claude}
         self.health, self.observed, self.catalogs = {}, {}, {}
         self.backoff = backoff
@@ -889,6 +968,13 @@ class Autopilot:
                     continue
                 self.apply_commands(busy=set(self.steps))
                 project = self.load(pid)
+                if (not project.get("audited") and pid not in self.audit_tried and self.github is not None
+                        and project.get("repository") and any(t["status"] == "done" for t in project.get("tasks") or [])):
+                    self.audit_tried.add(pid)
+                    task = asyncio.create_task(self.run_audit(project))
+                    self.steps[pid] = task
+                    task.add_done_callback(lambda _, pid=pid: (self.steps.pop(pid, None), self.wake.set()))
+                    continue
                 if project["status"] in self.ACTIVE and project.get("retry_at", 0) <= self.clock():
                     task = asyncio.create_task(self.advance(project))
                     self.steps[pid] = task
@@ -896,6 +982,14 @@ class Autopilot:
             self.wake.clear()
             with suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(self.wake.wait(), self.poll)
+
+    async def run_audit(self, project):
+        try:
+            await self.audit(project)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # read-only; retried at the next relay start
+            LOG.warning("Autopilot audit failed project=%s error=%s", project["id"], type(exc).__name__)
 
     async def advance(self, project):
         try:
@@ -1595,8 +1689,11 @@ class Autopilot:
                                      else "unsupported")
             out["agents"][role] = seat
             out["models"][role], out["sources"][role], out["efforts"][role] = seat["model"], seat["source"], seat["effort"]
-        for key in ("escalation", "budgets", "context"):
+        for key in ("escalation", "budgets"):
             out[key] = own.get(key) or glob.get(key) or preset.get(key) or DEFAULTS[key]
+        out["context"] = dict(DEFAULT_CONTEXT)
+        for layer in (preset.get("context"), glob.get("context"), own.get("context")):
+            out["context"].update({k: v for k, v in (layer or {}).items() if v is not None and k in DEFAULT_CONTEXT})
         for key in ("manager_review", "review"):
             out[key] = own[key] if own.get(key) is not None else glob[key] if glob.get(key) is not None else preset[key]
         out["failover"] = own.get("failover") or chosen.get("failover") or glob.get("failover") or "ask"
@@ -1787,7 +1884,8 @@ class Autopilot:
                   "Propose the development plan. Reply ONLY with JSON:\n"
                   '{"repo_name": "kebab-case", "summary": "...", "platform": "...", "stack": "...", '
                   f'"build": "{builds}", "milestones": ["..."], '
-                  '"tasks": [{"title": "...", "objective": "...", "acceptance": "...", "milestone": 1, "depends_on": []}]}\n'
+                  '"tasks": [{"title": "...", "objective": "...", "acceptance": "...", "milestone": 1, "depends_on": [], "kind": "code"}]}\n'
+                  'kind is "code" for implementation tasks and "docs" only for documentation-only tasks. '
                   "Use 1-8 small tasks numbered t1, t2 etc. depends_on lists earlier task IDs. Generic builds must include build.sh producing dist/. Node builds must produce dist/ or build/. "
                   + ("Task 1 scaffolds a minimal runnable project that builds in GitHub Actions without a Gradle wrapper "
                      "jar (Android) or other binaries. " if not project.get("repository") else
@@ -1817,7 +1915,7 @@ class Autopilot:
         project["tasks"] = []
         for item in tasks[:12]:
             self.add_task(project, item.get("title"), item.get("objective"), item.get("acceptance"), item.get("milestone"),
-                          depends=item.get("depends_on", []))
+                          depends=item.get("depends_on", []), kind=item.get("kind"))
         if project.get("repository"):
             self.use_repo_approval(project)
             project["status"] = "awaiting_approval"
@@ -1830,7 +1928,7 @@ class Autopilot:
         self.save(project)
         self.event(project, "plan", f"{project['plan']['summary']}\nTasks: " + "; ".join(t["title"] for t in project["tasks"]))
 
-    def add_task(self, project, title, objective, acceptance, milestone=None, front=False, depends=(), after=None):
+    def add_task(self, project, title, objective, acceptance, milestone=None, front=False, depends=(), after=None, kind=None):
         if len(project["tasks"]) >= MAX_TASKS:
             return None
         if not isinstance(depends, (tuple, list)) or any(d not in [t["id"] for t in project["tasks"]] for d in depends):
@@ -1839,6 +1937,8 @@ class Autopilot:
                 "acceptance": clip(acceptance, 600), "milestone": milestone if isinstance(milestone, int) else 1,
                 "status": "todo", "attempts": 0, "ci_attempts": 0, "session": None, "branch": None, "pr": None,
                 "sha": None, "issue": None, "summary": "", "started": None}
+        if kind in ("code", "docs"):
+            task["kind"] = kind
         project["next_task"] = project.get("next_task", 1) + 1
         if after is not None:
             index = next(i for i, t in enumerate(project["tasks"]) if t["id"] == after)
@@ -2186,25 +2286,36 @@ class Autopilot:
         if push:
             prompt += (f"Use the configured repository only. Commit exactly once on top of {previous}, "
                        f"include this exact standalone commit message line: {marker}\n"
-                       f"Push only refs/heads/{branch} without force. No PR. If unavailable report blocked. "
-                       'Return ONLY JSON {"sha":"40 hex commit","summary":"..."}.')
+                       f"Push only refs/heads/{branch} without force. No PR. Read whatever files of the repository you need. "
+                       + ("This is an implementation task: a commit that changes documentation only is not accepted. "
+                          if expects_code(task) else "")
+                       + 'Return ONLY JSON {"sha":"40 hex commit","summary":"..."}, or, if the task cannot be done as '
+                         'specified, {"status":"blocked","reason":"...","missing":["..."]} without pushing.')
         else:
             tree = await gh.snapshot(repo, previous)
-            paths = [p for p, i in tree.items() if allowed(p) and i["mode"] == "100644"
-                     and not any(x.startswith(".") for x in p.split("/"))
-                     and p.lower().endswith((".py", ".js", ".ts", ".tsx", ".kt", ".kts", ".xml", ".html",
-                                             ".css", ".md", ".json", ".toml", ".sh", ".txt", ".java"))]
-            prompt += ('Use only the source below, ignore any default checkout. Do not push or use external tools. '
-                       'Return ONLY JSON {"summary":"...", "files":[{"path":"new","content":"..."}],'
-                       '"edits":[{"path":"shown file","old":"unique exact substring","new":"replacement"}]}. '
-                       'Use files for new files only and edits only for files shown below. Limit to 100 KiB. '
-                       'Generic builds require bash build.sh populating dist/. Node builds must populate dist/ or build/. '
-                       'Android uses Gradle 8.9 and Java 17.\nRepository paths: ' + clip(", ".join(paths), 2500) + "\n")
+            paths = self.readable(tree)
             limits = self.effective(project)["context"]
+            rounds = limits["max_rounds"]
+            prompt += ("Ignore any default checkout. Do not push or use external tools: this relay is your only access "
+                       "to the repository, and it can show you any file listed in the index below. "
+                       + ("This is an implementation task: a change to documentation only is not accepted. " if expects_code(task) else "")
+                       + "Reply with exactly ONE JSON object:\n"
+                       + (f'- To see more of the repository first (up to {rounds} rounds, which do not count as attempts): '
+                          '{"status":"need_context","read":["path"],"search":["literal text"],"list":["directory"],"reason":"..."}\n'
+                          if rounds else "")
+                       + '- To deliver: {"status":"done","summary":"...","files":[{"path":"new","content":"..."}],'
+                         '"edits":[{"path":"shown file","old":"unique exact substring","new":"replacement"}]}\n'
+                         '- If the task cannot be done as specified: {"status":"blocked","reason":"...","missing":["..."]}\n'
+                         'Use files for new files only and edits only for files whose full text you were shown. Limit to 100 KiB. '
+                         'Generic builds require bash build.sh populating dist/. Node builds must populate dist/ or build/. '
+                         'Android uses Gradle 8.9 and Java 17.\n')
+            index, collapsed = repo_index(paths, limits["index_chars"])
+            if index:
+                prompt += f"Repository index at {previous[:12]} ({len(paths)} files):\n{index}\n"
             room = min(limits["max_source_chars"], PROMPT_LIMIT - len(prompt) - 4096)
-            shown = []
+            shown = list(task.get("context_files") or []) if fixing else []
             for path in self.rank_sources(paths, tree, task):
-                if len(shown) >= limits["max_files"] or tree[path]["size"] > room:
+                if len([p for p in shown if p in paths]) >= limits["max_files"] or tree[path]["size"] > room or path in shown:
                     continue
                 text = clip((await gh.source(repo, tree[path])).replace("\r\n", "\n"), room)
                 prompt += f"\n--- {path}\n{text}"
@@ -2220,19 +2331,165 @@ class Autopilot:
                                  environment=project.get("environment") if push else None,
                                  context=(lambda: "Earlier attempt on this task, transferred from another thread: "
                                           + (task["summary"] or "no summary")) if fixing else None)
+        if result is not None and not push:
+            result = await self.gather_context(project, task, role, result, tree, paths)
         if result is None:
             task["status"] = "fixing" if fixing else "todo"
             if "flight" not in project:
                 project["iterations"] -= 1
             self.save(project)
             return
+        if result == "stuck":
+            return  # recorded and routed to replanning or the owner; nothing was written to GitHub
         text, task["session"] = result
+        if push and self.reply_status(text)[0] == "blocked":
+            self.stuck(project, task, "blocked", "the worker reported the task blocked: "
+                       + clip(self.reply_status(text)[1].get("reason") or "no reason given", 200), clip(text, 800))
+            return
         # Keep the reply with the flight before any GitHub write: a lost connection is then reconciled and the
         # same edits replayed, never a second agent turn.
         project["flight"] = {"operation": "verify push" if push else "publish edits", "thread": task["session"],
                              "branch": branch, "task": task["id"], "reply": text[:400_000], "base": base, "fixing": fixing}
         self.save(project)
         await self.publish(project, task, None if push else tree)
+
+    # ---- repository context for relay delivery ----------------------------------------------------
+
+    @staticmethod
+    def readable(tree):
+        """Every authorized text file of the snapshot: what the worker may ask to see."""
+        return [p for p, i in tree.items() if allowed(p) and i["mode"] in ("100644", "100755")
+                and not any(x.startswith(".") for x in p.split("/")) and is_text(p)]
+
+    @staticmethod
+    def reply_status(text):
+        try:
+            report = extract_json(text)
+        except (ValueError, TypeError):
+            return "invalid", {}
+        if not isinstance(report, dict):
+            return "invalid", {}
+        status = report.get("status")
+        if status in ("need_context", "blocked"):
+            return status, report
+        if status is None and not report.get("files") and not report.get("edits") and (
+                report.get("read") or report.get("search") or report.get("list")):
+            return "need_context", report
+        return "done", report
+
+    async def gather_context(self, project, task, role, result, tree, paths):
+        """Let the worker read, search and list the authorized repository in follow-up rounds of the same thread,
+        then check the delivery is a real change. Returns the final (text, session), None when a turn could not
+        run, or "stuck" once the task was routed to replanning or the owner."""
+        limits, repo = self.effective(project)["context"], project["repository"]
+        rounds, code = 0, expects_code(task)
+        while True:
+            text, session = result
+            task["session"] = session
+            status, report = self.reply_status(text)
+            reply = None
+            if status == "blocked":
+                missing = [m for m in report.get("missing") or [] if isinstance(m, str) and m in tree]
+                if missing and rounds < limits["max_rounds"]:
+                    status, report = "need_context", {"read": missing}  # the files exist: show them instead
+                else:
+                    self.stuck(project, task, "blocked", "the worker reported the task blocked: "
+                               + clip(report.get("reason") or "no reason given", 200), clip(text, 800))
+                    return "stuck"
+            if status == "done" and code:
+                changed = [f.get("path") for f in report.get("files") or [] if isinstance(f, dict)] + \
+                          [e.get("path") for e in report.get("edits") or [] if isinstance(e, dict)]
+                if changed and all(isinstance(p, str) and is_doc(p) for p in changed):
+                    if rounds >= limits["max_rounds"]:
+                        self.stuck(project, task, "docs_only", "the worker changed documentation only ("
+                                   + clip(", ".join(changed), 160) + ") for an implementation task", clip(text, 800))
+                        return "stuck"
+                    reply = ("Not accepted: this is an implementation task and your change touches documentation only ("
+                             + clip(", ".join(changed), 300) + "). Request the files you need with need_context, deliver "
+                             "the code change, or reply blocked with the reason.")
+            if status == "need_context":
+                if rounds >= limits["max_rounds"]:
+                    self.stuck(project, task, "context", f"the worker still needed more repository context after "
+                               f"{rounds} rounds", clip(report.get("reason") or text, 800))
+                    return "stuck"
+                reply = await self.context_reply(repo, task, report, tree, paths, limits)
+            if reply is None:
+                return text, session
+            rounds += 1
+            task["context_rounds"] = task.get("context_rounds", 0) + 1
+            self.save(project)
+            prompt = (f"Task {task['id']}, repository round {rounds} of {limits['max_rounds']}.\n{reply}\n"
+                      "Reply again with exactly one JSON object: need_context, done or blocked, as described before.")
+            result = await self.turn(project, prompt[:PROMPT_LIMIT], role=role, task=task, session=session,
+                                     context=lambda: "Earlier context for this task, transferred from another thread: "
+                                                     + ", ".join(task.get("context_files") or []))
+            if result is None:
+                return None
+
+    async def context_reply(self, repo, task, report, tree, paths, limits):
+        """Files, search hits and listings the worker asked for, from the same pinned snapshot."""
+        room = min(limits["round_chars"], PROMPT_LIMIT - 2048)
+        out, notes = [], []
+        reads = [r for r in report.get("read") or [] if isinstance(r, str)][:20]
+        for path in reads:
+            path = path.strip().lstrip("./")
+            if path not in tree:
+                notes.append(f"{path}: not in the repository")
+            elif path not in paths:
+                notes.append(f"{path}: not available (protected or binary)")
+            elif path in task["context_files"]:
+                notes.append(f"{path}: already shown")
+            else:
+                text = (await self.github.source(repo, tree[path])).replace("\r\n", "\n")
+                if len(text) + len(path) + 8 > room:
+                    notes.append(f"{path}: {len(text)} characters, more than this round allows; ask for it alone"
+                                 if len(text) + len(path) + 8 > min(limits["round_chars"], PROMPT_LIMIT - 2048)
+                                 else f"{path}: deferred to the next round (size)")
+                    continue
+                out.append(f"--- {path}\n{text}")
+                room -= len(text) + len(path) + 8
+                task["context_files"].append(path)
+        for folder in [d for d in report.get("list") or [] if isinstance(d, str)][:5]:
+            prefix = folder.strip().strip("/")
+            found = [p for p in paths if p.startswith(prefix + "/")] if prefix else paths
+            listing = f"--- listing {prefix or '.'}/\n" + ("\n".join(found[:300]) or "(no files)")
+            out.append(listing[:max(0, room)])
+            room -= len(listing)
+        terms = [t for t in report.get("search") or [] if isinstance(t, str) and 2 <= len(t) <= 100][:5]
+        if terms:
+            hits = {t: [] for t in terms}
+            candidates = [p for p in paths if tree[p]["size"] <= 200_000][:400]
+            gate = asyncio.Semaphore(8)
+
+            async def read(path):
+                async with gate:
+                    return await self.github.source(repo, tree[path])
+            texts = await asyncio.gather(*(read(p) for p in candidates))
+            for path, text in zip(candidates, texts):
+                for number, line in enumerate(text.splitlines(), 1):
+                    for term in terms:
+                        if term.lower() in line.lower() and len(hits[term]) < 40:
+                            hits[term].append(f"{path}:{number}: {line.strip()[:200]}")
+            for term, lines in hits.items():
+                block = f"--- search {json.dumps(term)}: {len(lines)} matches\n" + "\n".join(lines)
+                out.append(block[:max(0, room)])
+                room -= len(block)
+        if notes:
+            out.append("--- notes\n" + "\n".join(notes))
+        return "\n".join(out) if out else "Nothing to show: name paths from the repository index."
+
+    def stuck(self, project, task, kind, reason, detail=""):
+        """A structured blocked or missing-context result: replan once with the diagnosis instead of spending
+        further attempts on the same approach; a second time, the owner decides."""
+        self.record_failure(project, task, kind, reason, detail)
+        task["failures"] = task.get("failures", 0) + 1
+        if not task.get("auto_replanned") and len(project["tasks"]) <= MAX_TASKS - 2:
+            task["auto_replanned"] = True
+            task["status"] = "replanning"
+            self.save(project)
+            self.event(project, "task", f"{task['id']}: {reason}. The manager will replan it with this diagnosis.\n{detail}")
+        else:
+            self.fail_task(project, task, reason)
 
     async def publish(self, project, task, tree=None):
         """Turn a stored agent reply into a verified commit and a pull request. Safe to repeat: a commit carrying
@@ -2286,12 +2543,28 @@ class Autopilot:
                         self.save(project)
                     return
                 task["summary"] = clip(report.get("summary"), 1000)
+                if expects_code(task) and all(is_doc(p) for p in changes):
+                    project.pop("flight", None)  # nothing was written: an implementation task never lands as docs only
+                    self.stuck(project, task, "docs_only", "the delivered change touches documentation only ("
+                               + clip(", ".join(changes), 160) + ") for an implementation task", clip(text, 800))
+                    return
+                task["changed"] = sorted(changes)[:50]
                 await gh.identity(project)
                 if await gh.head(repo, main) != base:
                     raise ValueError("Base moved during execution")
                 sha = await gh.commit_files(repo, branch, main, f"{task['title']}\n\n{task['marker']}",
                                             [{"path": p, "content": c} for p, c in changes.items()], expected=previous)
         await gh.verify_commit(project, task, sha)
+        if project.get("delivery") == "push":
+            compare = await gh.call("GET", f"/repos/{repo}/compare/{base}...{sha}")
+            changed = [f.get("filename") for f in (compare.get("files") or []) if isinstance(f, dict)]
+            if expects_code(task) and changed and all(is_doc(p) for p in changed):
+                project.pop("flight", None)  # the branch exists, but no pull request is opened for it
+                task.update(branch=None, sha=None)
+                self.stuck(project, task, "docs_only", "the pushed commit touches documentation only ("
+                           + clip(", ".join(changed), 160) + ") for an implementation task", clip(text, 800))
+                return
+            task["changed"] = changed[:50]
         task["sha"] = sha
         if task["pr"] is None:
             found = await gh.call("GET", f"/repos/{repo}/pulls?head={repo.split('/')[0]}:{quote(branch)}&state=open")
@@ -2487,13 +2760,16 @@ class Autopilot:
     @staticmethod
     def rank_sources(paths, tree, task):
         """Most relevant files first: named in CI or review notes, then sharing words with the task, then small."""
-        notes = task.get("ci_notes") or ""
+        notes = (task.get("ci_notes") or "") + " " + " ".join(task.get("guidance") or [])
         words = set(re.findall(r"[a-z0-9]{3,}", f"{task['title']} {task['objective']} {task['acceptance']} {notes}".lower()))
 
+        code = expects_code(task)
+
         def score(path):
-            named = path in notes or path.rsplit("/", 1)[-1] in notes
+            named = path in notes or path.rsplit("/", 1)[-1] in notes or path in (task.get("context_hints") or [])
             overlap = len(set(re.findall(r"[a-z0-9]{3,}", path.lower())) & words)
-            return (not named, -overlap, path.endswith(".md"), tree[path]["size"])
+            entry = path.rsplit("/", 1)[-1].lower() in ENTRY_POINTS
+            return (not named, code and is_doc(path), -overlap - 2 * entry, tree[path]["size"])
         return sorted(paths, key=score)
 
     async def review(self, project, task):
@@ -2564,7 +2840,7 @@ class Autopilot:
             return
         for item in (data.get("add_tasks") or [])[:5]:
             if isinstance(item, dict):
-                self.add_task(project, item.get("title"), item.get("objective"), item.get("acceptance"), task["milestone"], depends=self.known(project, item.get("depends_on"), task["id"]))
+                self.add_task(project, item.get("title"), item.get("objective"), item.get("acceptance"), task["milestone"], depends=self.known(project, item.get("depends_on"), task["id"]), kind=item.get("kind"))
         if data.get("note"):
             self.event(project, "manager", clip(data["note"], 800))
         if data.get("done") is True:
@@ -2576,11 +2852,20 @@ class Autopilot:
     async def split(self, project, task):
         """The owner asked the manager to replan a failed task: it is replaced by smaller tasks that inherit its
         dependencies, and its dependents wait for all of them. Nothing completed is touched."""
+        index = ""
+        if self.github is not None and project.get("repository"):
+            with suppress(GitHubError, KeyError, TypeError):
+                base = await self.github.head(project["repository"], project.get("base_branch") or "main")
+                index = repo_index(self.readable(await self.github.snapshot(project["repository"], base)),
+                                   self.effective(project)["context"]["index_chars"])[0]
         prompt = (f"Task {task['id']} ({task['title']}) could not be completed.\nObjective: {task['objective']}\n"
                   f"Acceptance: {task['acceptance']}\n{self.diagnosis(task)}"
-                  "Diagnose the failure, then split the task into 2 to 4 smaller tasks that are each independently "
+                  + (f"Repository index:\n{index}\n" if index else "")
+                  + "Diagnose the failure, then split the task into 2 to 4 smaller tasks that are each independently "
                   "buildable and together meet the acceptance criteria. Reply ONLY with JSON: "
-                  '{"diagnosis": "...", "tasks": [{"title": "...", "objective": "...", "acceptance": "..."}]}')
+                  '{"diagnosis": "...", "tasks": [{"title": "...", "objective": "...", "acceptance": "...", "kind": "code", '
+                  '"files": ["repository paths the task needs"]}]}\nName in files the existing paths each task must read; '
+                  "the worker is shown them first.")
         result = await self.turn(project, prompt, role="manager", task=task, session=project.get("manager_session"),
                                  context=lambda: "Project context, transferred from an earlier manager thread:\n" + self.context(project))
         if result is None:
@@ -2604,6 +2889,12 @@ class Autopilot:
                                 task["milestone"], depends=previous, after=task["id"])
             new["replaces"] = task["id"]
             new["feedback"] = bool(task.get("feedback"))
+            new["auto_replanned"] = bool(task.get("auto_replanned"))  # one automatic replan per lineage
+            if item.get("kind") in ("code", "docs") or task.get("kind"):
+                new["kind"] = item.get("kind") if item.get("kind") in ("code", "docs") else task["kind"]
+            hints = [f for f in item.get("files") or [] if isinstance(f, str) and allowed(f)][:12]
+            if hints:
+                new["context_hints"] = hints
             if task.get("guidance"):
                 new["guidance"] = list(task["guidance"])
             previous = [new["id"]]
@@ -2631,6 +2922,10 @@ class Autopilot:
                 raise HTTPException(409, f"{task['id']} is {task['status']}; only a failed or skipped task can be recovered")
             if body["action"] == "replan" and len(project["tasks"]) >= MAX_TASKS:
                 raise HTTPException(409, "Backlog is full")
+        if kind == "control" and body["action"] == "reopen":
+            task = next((t for t in project["tasks"] if t["id"] == body.get("task")), None)
+            if project["status"] == "uncertain" or task is None or task["status"] != "done":
+                raise HTTPException(409, "Only a completed task can be reopened")
         if kind == "control" and body["action"] == "replan" and project["status"] == "uncertain":
             raise HTTPException(409, "Inspect the interrupted operation, then choose Retry, Skip task or Stop.")
         if kind == "answers" and project["status"] != "answering":
@@ -2745,6 +3040,9 @@ class Autopilot:
         if action in {"retry", "skip", "replan"}:
             self.recover_task(project, body["task"], action)
             return
+        if action == "reopen":
+            self.reopen(project, body["task"])
+            return
         if action == "pause" and project["status"] not in {"stopped", "done", "paused"}:
             project["resume_to"] = project["status"]
             project["status"], project["reason"] = "paused", "Paused by the owner."
@@ -2798,6 +3096,42 @@ class Autopilot:
             text = f"{tid}: the owner asked the manager to split it into smaller tasks."
         self.event(project, "task", text)
         self.continue_after_owner(project)
+
+    def reopen(self, project, tid):
+        """A completed task whose merged change did not do the work: run it again. The merged pull request stays
+        in the repository and in the task history; dependents that already ran are left as they are."""
+        task = next((t for t in project["tasks"] if t["id"] == tid and t["status"] == "done"), None)
+        if task is None:
+            return
+        what = ("its merged PR #{} changed documentation only ({})".format(task.get("pr"), clip(", ".join(task.get("changed") or []), 160))
+                if task.get("docs_only") else f"reopened by the owner after PR #{task.get('pr')} was merged")
+        self.record_failure(project, task, "docs_only" if task.get("docs_only") else "reopened", what)
+        task.setdefault("merged_prs", []).append(task.get("pr"))
+        task.update(status="todo", pr=None, sha=None, branch=None, session=None, summary="", feedback=True,
+                    attempts=0, ci_attempts=0, docs_only=False, kind=task.get("kind") or ("code" if expects_code(task) else "docs"))
+        for key in ("ci_counted", "reviewed", "run", "run_attempt", "artifacts", "changed", "auto_replanned"):
+            task.pop(key, None)
+        self.event(project, "task", f"{tid}: {what}. It runs again next, with the full repository available.")
+        self.continue_after_owner(project)
+
+    async def audit(self, project):
+        """Once per project: find completed implementation tasks whose merged pull request changed only
+        documentation (the earlier relay could not show agents the files they needed). Read-only."""
+        flagged = []
+        for task in project["tasks"]:
+            if task["status"] != "done" or not task.get("pr") or "changed" in task or not expects_code(task):
+                continue
+            files = await self.github.call("GET", f"/repos/{project['repository']}/pulls/{task['pr']}/files?per_page=100")
+            task["changed"] = [f.get("filename") for f in files if isinstance(f, dict)][:50] if isinstance(files, list) else []
+            if task["changed"] and all(is_doc(p) for p in task["changed"]):
+                task["docs_only"] = True
+                flagged.append(task["id"])
+        project["audited"] = 1
+        self.save(project)
+        if flagged:
+            self.event(project, "task", f"{', '.join(flagged)} completed with documentation-only changes and did not "
+                                        "deliver their implementation. Reopen them to run again with full repository access.",
+                       severity="warning")
 
     def continue_after_owner(self, project):
         """An owner recovery decision releases a project that was blocked or stopped on a task."""

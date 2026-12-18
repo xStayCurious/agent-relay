@@ -67,6 +67,8 @@ internal fun PolicyEditor(model: WorkspaceModel, config: JSONObject, effective: 
     val eff = effective?.optJSONObject("context")
     var files by remember(config.toString()) { mutableStateOf((ctx ?: eff)?.optInt("max_files", 8)?.toString() ?: "8") }
     var chars by remember(config.toString()) { mutableStateOf((ctx ?: eff)?.optInt("max_source_chars", 16000)?.toString() ?: "16000") }
+    var rounds by remember(config.toString()) { mutableStateOf((ctx ?: eff)?.optInt("max_rounds", 4)?.toString() ?: "4") }
+    var roundChars by remember(config.toString()) { mutableStateOf((ctx ?: eff)?.optInt("round_chars", 24000)?.toString() ?: "24000") }
     var managerReview by remember(config.toString()) { mutableStateOf(config.nstr("manager_review") ?: "inherit") }
     var review by remember(config.toString()) { mutableStateOf(if (config.has("review") && !config.isNull("review")) config.optBoolean("review").toString() else "inherit") }
     var picking by remember { mutableStateOf(false) }
@@ -153,11 +155,16 @@ internal fun PolicyEditor(model: WorkspaceModel, config: JSONObject, effective: 
         }
         if (customContext) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                NumberField("Source files per turn", files, Modifier.weight(1f)) { files = it }
+                NumberField("Files shown first", files, Modifier.weight(1f)) { files = it }
                 NumberField("Source characters", chars, Modifier.weight(1f)) { chars = it }
             }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                NumberField("File request rounds", rounds, Modifier.weight(1f)) { rounds = it }
+                NumberField("Characters per round", roundChars, Modifier.weight(1f)) { roundChars = it }
+            }
         } else {
-            Text(eff?.let { "Preset: ${it.optInt("max_files")} files, ${it.optInt("max_source_chars")} characters per turn." }
+            Text(eff?.let { "Preset: ${it.optInt("max_files")} files, ${it.optInt("max_source_chars")} characters per turn; " +
+                "up to ${it.optInt("max_rounds", 4)} rounds of requested files." }
                 ?: "Rapid 6 files / 12k chars · Balanced 10 / 20k · Production 14 / 28k.",
                 style = MaterialTheme.typography.labelSmall, color = p.muted)
         }
@@ -171,7 +178,7 @@ internal fun PolicyEditor(model: WorkspaceModel, config: JSONObject, effective: 
         Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
             listOf("inherit" to "Preset", "true" to "On", "false" to "Off").forEach { (k, l) -> FilterPill(l, review == k) { review = k } }
         }
-        Text("Files are chosen by relevance to the task and any failure notes. The rapid preset favours fewer files, fewer manager turns and no reviewer.",
+        Text("Workers see an index of the whole repository and the most relevant files, and can request any other file, search or listing in follow-up rounds that do not count as attempts.",
             style = MaterialTheme.typography.labelSmall, color = p.faint)
     }
 
@@ -200,7 +207,9 @@ internal fun PolicyEditor(model: WorkspaceModel, config: JSONObject, effective: 
         if (perProvider.length() > 0) budgets.put("providers", perProvider)
         body.put("budgets", if (budgets.length() == 0) JSONObject.NULL else budgets)
         body.put("context", if (customContext) JSONObject().put("max_files", (files.toIntOrNull() ?: 8).coerceIn(0, 30))
-            .put("max_source_chars", (chars.toIntOrNull() ?: 16000).coerceIn(0, 28000)) else JSONObject.NULL)
+            .put("max_source_chars", (chars.toIntOrNull() ?: 16000).coerceIn(0, 28000))
+            .put("max_rounds", (rounds.toIntOrNull() ?: 4).coerceIn(0, 8))
+            .put("round_chars", (roundChars.toIntOrNull() ?: 24000).coerceIn(2000, 28000)) else JSONObject.NULL)
         body.put("manager_review", if (managerReview == "inherit") JSONObject.NULL else managerReview)
         body.put("review", when (review) { "true" -> true; "false" -> false; else -> JSONObject.NULL })
         save(body)
