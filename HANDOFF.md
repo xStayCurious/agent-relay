@@ -1,5 +1,22 @@
 # Resume here
 
+## Repository file eligibility hotfix · PR #24 (December 18, 2026)
+
+0.9.3 blocked Pegs and Jokers with "Expected a small regular source file". `readable()` offered executable files
+(`100755`, such as `gradlew`), but `GitHub.source()` accepted only `100644`, and one failed read aborted the step.
+Searches also gathered blobs without handling per-file errors.
+
+Fix (backend only; the 0.9.3 APK is unchanged). Tested in `server/test_source_files.py`:
+- **One rule:** `unavailable(path, item)` is used by the index, the files shown first, reads, searches and edits.
+  It allows regular and executable text blobs up to 128 KiB. It refuses symlinks, submodules, binary types and
+  protected paths. Undecodable blobs raise `SourceUnavailable` with the path.
+- **Reporting:** unavailable files are reported to the agent by path and reason, and the agent carries on. A search
+  skips unreadable files and lists them.
+- **Modes:** commits keep an edited file's executable mode, and new files are `100644`.
+- **Recovery:** at start, projects blocked with that reason resume. The interrupted attempt is uncounted, its task
+  returns to todo or fixing, and nothing else changes. Any step error with no GitHub write leaves the task runnable
+  instead of stuck as "working".
+
 ## Repository context for agents · PR #24 (December 18, 2026)
 
 Pegs and Jokers `ab980d0` (PR #13) and `31e03ba` (PR #15) merged status documents as completed tasks. The relay

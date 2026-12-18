@@ -56,6 +56,31 @@ ENTRY_POINTS = {"mainactivity.kt", "androidmanifest.xml", "build.gradle.kts", "s
 DEFAULT_CONTEXT = {"max_files": 10, "max_source_chars": 20000, "max_rounds": 4, "round_chars": 24000, "index_chars": 9000}
 
 
+SOURCE_MODES = ("100644", "100755")  # regular and executable files; symlinks (120000) and submodules never
+MAX_SOURCE_BYTES = 128 * 1024
+
+
+class SourceUnavailable(ValueError):
+    """One repository file cannot be shown or edited; the reason names the path."""
+    def __init__(self, path, reason):
+        super().__init__(f"{path}: {reason}")
+        self.path, self.reason = path, reason
+
+
+def unavailable(path, item):
+    """Why a repository file cannot be shown to or edited by an agent, or None. The one eligibility rule used by
+    the index, the files shown first, requested reads, searches and edits."""
+    if not allowed(path) or any(x.startswith(".") for x in path.split("/")):
+        return "protected path"
+    if item.get("type", "blob") != "blob" or item.get("mode") not in SOURCE_MODES:
+        return f"not a regular file (mode {item.get('mode')})"
+    if not is_text(path):
+        return "binary file type"
+    if (item.get("size") or 0) > MAX_SOURCE_BYTES:
+        return f"{item.get('size')} bytes, over the {MAX_SOURCE_BYTES // 1024} KiB limit"
+    return None
+
+
 def is_doc(path):
     low = path.lower()
     name = low.rsplit("/", 1)[-1]
@@ -407,7 +432,8 @@ class GitHub:
         if head != expected:
             raise ValueError("Branch changed before publication")
         tree_sha = (await self.call("GET", f"/repos/{repo}/git/commits/{head}"))["tree"]["sha"]
-        entries = [{"path": f["path"], "mode": "100644", "type": "blob", "content": f["content"]} for f in files]
+        entries = [{"path": f["path"], "mode": f.get("mode") if f.get("mode") in SOURCE_MODES else "100644",
+                    "type": "blob", "content": f["content"]} for f in files]
         tree = await self.call("POST", f"/repos/{repo}/git/trees", {"base_tree": tree_sha, "tree": entries})
         commit = await self.call("POST", f"/repos/{repo}/git/commits",
                                  {"message": message, "tree": tree["sha"], "parents": [head]})
@@ -445,14 +471,18 @@ class GitHub:
         return {item["path"]: item for item in tree["tree"]}
 
     async def source(self, repo, item):
-        if item["mode"] != "100644" or item["size"] > 128 * 1024:
-            raise ValueError("Expected a small regular source file")
+        path = item.get("path", "file")
+        if reason := unavailable(path if "path" in item else "file", item):
+            raise SourceUnavailable(path, reason)
         key = (repo.lower(), item["sha"])  # a Git blob never changes under its SHA
         if key in self.blobs:
             self.blobs.move_to_end(key)
             return self.blobs[key]
         blob = await self.call("GET", f"/repos/{repo}/git/blobs/{item['sha']}")
-        text = base64.b64decode(blob["content"]).decode()
+        try:
+            text = base64.b64decode(blob["content"]).decode()
+        except (UnicodeDecodeError, ValueError, KeyError, TypeError):
+            raise SourceUnavailable(path, "not UTF-8 text") from None
         self.blobs[key] = text
         self.blob_bytes += len(text)
         while self.blob_bytes > self.BLOB_CACHE_BYTES and self.blobs:
@@ -830,7 +860,7 @@ class Autopilot:
                         if t["status"] == "working":
                             t["status"] = "fixing" if t.get("pr") and t.get("sha") else "todo"
                     project.pop("active", None)
-                if self.checks_blocked(project, db):
+                if self.checks_blocked(project, db) or self.source_blocked(project):
                     unblocked.append(project)
                 self.diagnose_stored(project, db)
                 if project.get("flight") or any(t["status"] == "working" for t in project["tasks"]):
@@ -838,9 +868,32 @@ class Autopilot:
                     project.update(status="uncertain", reason="Interrupted operation. Check Cloud and GitHub before starting any replacement.")
                 db.execute("UPDATE autopilot_projects SET data=? WHERE id=?", (json.dumps(project), project["id"]))
         for project in unblocked:
+            if project.pop("source_recovered", None):
+                self.save(project)
+                self.event(project, "task", "Resumed automatically: executable, oversized and non-text files are now "
+                                            "skipped and reported to the agent instead of stopping the step. The "
+                                            "interrupted attempt is not counted; tasks, PRs and history are kept.")
+                continue
             self.event(project, "github", "Resumed automatically: CI diagnostics now use the Actions API, which "
                                           "fine-grained tokens can read; the Checks API is optional. Completed work "
                                           "is kept and the failed run is not counted twice.")
+
+    @staticmethod
+    def source_blocked(project):
+        """A project blocked by 0.9.3's file check ("Expected a small regular source file"), which refused an
+        executable or oversized file and aborted the whole step. Nothing was written to GitHub: the interrupted
+        attempt is returned uncounted and the step repeats with the unified file rules."""
+        if (project.get("status") != "blocked" or "Expected a small regular source file" not in str(project.get("reason"))
+                or project.get("flight")):
+            return False
+        for task in project["tasks"]:
+            if task["status"] == "working":
+                task["status"] = "fixing" if task.get("pr") and task.get("sha") else "todo"
+                task["attempts"] = max(0, task.get("attempts", 0) - 1)
+                project["iterations"] = max(0, project.get("iterations", 0) - 1)
+        project.update(status="running", reason="", error="", retry_at=0)
+        project["source_recovered"] = True
+        return True
 
     @staticmethod
     def checks_blocked(project, db):
@@ -2317,7 +2370,11 @@ class Autopilot:
             for path in self.rank_sources(paths, tree, task):
                 if len([p for p in shown if p in paths]) >= limits["max_files"] or tree[path]["size"] > room or path in shown:
                     continue
-                text = clip((await gh.source(repo, tree[path])).replace("\r\n", "\n"), room)
+                try:
+                    text = clip((await gh.source(repo, tree[path])).replace("\r\n", "\n"), room)
+                except SourceUnavailable as exc:
+                    prompt += f"\n(Unavailable: {exc}. Ask for alternatives.)"
+                    continue
                 prompt += f"\n--- {path}\n{text}"
                 room -= len(text) + len(path) + 6
                 shown.append(path)
@@ -2326,13 +2383,22 @@ class Autopilot:
         task["attempts"] += 1
         project["iterations"] += 1
         self.event(project, "task", f"{task['id']} started: {task['title']}")
-        result = await self.turn(project, prompt, role=role, task=task,
-                                 session=task["session"] if fixing else None,
-                                 environment=project.get("environment") if push else None,
-                                 context=(lambda: "Earlier attempt on this task, transferred from another thread: "
-                                          + (task["summary"] or "no summary")) if fixing else None)
-        if result is not None and not push:
-            result = await self.gather_context(project, task, role, result, tree, paths)
+        try:
+            result = await self.turn(project, prompt, role=role, task=task,
+                                     session=task["session"] if fixing else None,
+                                     environment=project.get("environment") if push else None,
+                                     context=(lambda: "Earlier attempt on this task, transferred from another thread: "
+                                              + (task["summary"] or "no summary")) if fixing else None)
+            if result is not None and not push:
+                result = await self.gather_context(project, task, role, result, tree, paths)
+        except Exception:
+            if "flight" not in project and task["status"] == "working":
+                # Nothing reached GitHub: leave the task runnable rather than "working" with no turn in progress.
+                task["status"] = "fixing" if fixing else "todo"
+                task["attempts"] = max(0, task["attempts"] - 1)
+                project["iterations"] = max(0, project["iterations"] - 1)
+                self.save(project)
+            raise
         if result is None:
             task["status"] = "fixing" if fixing else "todo"
             if "flight" not in project:
@@ -2358,8 +2424,7 @@ class Autopilot:
     @staticmethod
     def readable(tree):
         """Every authorized text file of the snapshot: what the worker may ask to see."""
-        return [p for p, i in tree.items() if allowed(p) and i["mode"] in ("100644", "100755")
-                and not any(x.startswith(".") for x in p.split("/")) and is_text(p)]
+        return [p for p, i in tree.items() if unavailable(p, i) is None]
 
     @staticmethod
     def reply_status(text):
@@ -2436,11 +2501,15 @@ class Autopilot:
             if path not in tree:
                 notes.append(f"{path}: not in the repository")
             elif path not in paths:
-                notes.append(f"{path}: not available (protected or binary)")
+                notes.append(f"{path}: unavailable ({unavailable(path, tree[path]) or 'not shown'})")
             elif path in task["context_files"]:
                 notes.append(f"{path}: already shown")
             else:
-                text = (await self.github.source(repo, tree[path])).replace("\r\n", "\n")
+                try:
+                    text = (await self.github.source(repo, tree[path])).replace("\r\n", "\n")
+                except SourceUnavailable as exc:
+                    notes.append(f"{path}: unavailable ({exc.reason})")
+                    continue
                 if len(text) + len(path) + 8 > room:
                     notes.append(f"{path}: {len(text)} characters, more than this round allows; ask for it alone"
                                  if len(text) + len(path) + 8 > min(limits["round_chars"], PROMPT_LIMIT - 2048)
@@ -2458,13 +2527,22 @@ class Autopilot:
         terms = [t for t in report.get("search") or [] if isinstance(t, str) and 2 <= len(t) <= 100][:5]
         if terms:
             hits = {t: [] for t in terms}
-            candidates = [p for p in paths if tree[p]["size"] <= 200_000][:400]
+            candidates = paths[:400]  # already eligible: regular text files within the size limit
             gate = asyncio.Semaphore(8)
+            skipped = []
 
             async def read(path):
                 async with gate:
-                    return await self.github.source(repo, tree[path])
+                    try:
+                        return await self.github.source(repo, tree[path])
+                    except SourceUnavailable as exc:  # one unreadable file never aborts the search
+                        skipped.append(f"{path} ({exc.reason})")
+                        return ""
             texts = await asyncio.gather(*(read(p) for p in candidates))
+            if len(paths) > len(candidates):
+                notes.append(f"search covered the first {len(candidates)} of {len(paths)} files; read others by path")
+            if skipped:
+                notes.append("search skipped: " + "; ".join(skipped[:10]) + (f" and {len(skipped) - 10} more" if len(skipped) > 10 else ""))
             for path, text in zip(candidates, texts):
                 for number, line in enumerate(text.splitlines(), 1):
                     for term in terms:
@@ -2553,7 +2631,8 @@ class Autopilot:
                 if await gh.head(repo, main) != base:
                     raise ValueError("Base moved during execution")
                 sha = await gh.commit_files(repo, branch, main, f"{task['title']}\n\n{task['marker']}",
-                                            [{"path": p, "content": c} for p, c in changes.items()], expected=previous)
+                                            [{"path": p, "content": c, "mode": tree[p]["mode"] if p in tree else "100644"}
+                                             for p, c in changes.items()], expected=previous)
         await gh.verify_commit(project, task, sha)
         if project.get("delivery") == "push":
             compare = await gh.call("GET", f"/repos/{repo}/compare/{base}...{sha}")
@@ -2651,7 +2730,7 @@ class Autopilot:
             if path not in paths or not isinstance(old, str) or not old or not isinstance(new, str):
                 raise ValueError("Invalid edit target")
             if path not in changes:
-                changes[path] = await self.github.source(repo, tree[path])
+                changes[path] = await self.github.source(repo, tree[path] | {"path": path})
             if changes[path].count(old) != 1:
                 raise ValueError("Edit does not match a unique source location")
             changes[path] = changes[path].replace(old, new, 1)
