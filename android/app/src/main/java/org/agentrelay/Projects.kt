@@ -33,19 +33,19 @@ private fun Choice(label: String, options: List<Pair<String, String>>, value: St
 }
 
 @Composable
-internal fun NewProjectScreen(model: WorkspaceModel, created: (String) -> Unit, cancel: () -> Unit) {
+internal fun NewProjectScreen(model: WorkspaceModel, created: (String) -> Unit, cancel: () -> Unit, studio: Boolean = false) {
     var idea by rememberSaveable { mutableStateOf("") }
-    var mode by rememberSaveable { mutableStateOf("new") }
+    var mode by rememberSaveable { mutableStateOf(if (studio) "existing" else "new") }
     var policy by rememberSaveable { mutableStateOf("rapid") }
     var planning by rememberSaveable { mutableStateOf("essential") }
-    var autonomy by rememberSaveable { mutableStateOf("milestones") }
+    var autonomy by rememberSaveable { mutableStateOf(if (studio) "every_task" else "milestones") }
     var iterations by rememberSaveable { mutableStateOf("10") }
     var hours by rememberSaveable { mutableStateOf("8") }
     var agentMinutes by rememberSaveable { mutableStateOf("") }
     var owner by rememberSaveable { mutableStateOf("") }
     var private by rememberSaveable { mutableStateOf(true) }
     var delivery by rememberSaveable { mutableStateOf("relay") }
-    var repository by rememberSaveable { mutableStateOf("") }
+    var repository by rememberSaveable { mutableStateOf(if (studio) "xStayCurious/agent-relay" else "") }
     var team by rememberSaveable { mutableStateOf("") }
     var teams by remember { mutableStateOf<List<JSONObject>>(emptyList()) }
     var login by remember { mutableStateOf("") }
@@ -88,6 +88,7 @@ internal fun NewProjectScreen(model: WorkspaceModel, created: (String) -> Unit, 
         } catch (e: Exception) { if (e is CancellationException) throw e }
     }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(dens.pad + 4.dp), verticalArrangement = Arrangement.spacedBy(dens.gap)) {
+        if (studio) Text("Use Check repository before starting. Projects target GitHub’s default branch, which may differ from the development branch. Keep every-task approval enabled.", style = MaterialTheme.typography.bodySmall)
         Text("New project", style = MaterialTheme.typography.headlineSmall)
         OutlinedTextField(idea, { idea = it }, label = { Text("Idea or objective") }, minLines = 4, modifier = Modifier.fillMaxWidth(),
             placeholder = { Text("e.g. An Android app that splits restaurant bills and remembers friends") })

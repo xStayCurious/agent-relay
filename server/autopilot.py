@@ -40,6 +40,7 @@ ARTIFACTS = {"android": "app-debug", "python": "package"}
 
 def allowed(path):
     return (isinstance(path, str) and SAFE_PATH.fullmatch(path)
+            and not path.lower().startswith("android/release/")
             and all(part.lower() not in {"", ".", "..", ".git", ".github", ".gitmodules", ".env", "agents.md"}
                     for part in path.split("/")))
 
@@ -772,7 +773,7 @@ class Decision(Strict):
 
 
 class Control(Strict):
-    action: Literal["pause", "resume", "stop", "retry", "skip", "recheck", "replan", "reopen"]
+    action: Literal["configure", "pause", "resume", "stop", "retry", "skip", "recheck", "replan", "reopen"]
     task: str | None = Field(None, pattern=r"^t\d{1,4}$")  # retry, skip or replan this failed task
     max_iterations: int | None = Field(None, ge=1, le=MAX_ITERATIONS)
     max_hours: float | None = Field(None, gt=0, le=MAX_HOURS)
@@ -1152,6 +1153,8 @@ class Autopilot:
                             effort=seat["effort"] if provider == seat["provider"] else None)
         override = (project.get("overrides") or {}).get(role)
         if override:
+            if override["provider"] != seat["provider"]:
+                seat["effort"] = None
             seat.update(provider=override["provider"], model=override.get("model"), source="failover", reason="failover",
                         provider_source="failover")
         seat["effort_applied"] = seat["provider"] == "claude" and seat.get("effort") in CLAUDE_EFFORTS
@@ -1968,6 +1971,8 @@ class Autopilot:
                   f'"build": "{builds}", "milestones": ["..."], '
                   '"tasks": [{"title": "...", "objective": "...", "acceptance": "...", "milestone": 1, "depends_on": [], "kind": "code"}]}\n'
                   'kind is "code" for implementation tasks and "docs" only for documentation-only tasks. '
+                  "Acceptance must describe observable behavior and how to exercise it. Include integration through "
+                  "the real entry point and a launch-to-result check for user-facing work. "
                   "Use 1-8 small tasks numbered t1, t2 etc. depends_on lists earlier task IDs. Generic builds must include build.sh producing dist/. Node builds must produce dist/ or build/. "
                   + ("Task 1 scaffolds a minimal runnable project that builds in GitHub Actions without a Gradle wrapper "
                      "jar (Android) or other binaries. " if not project.get("repository") else
@@ -1985,7 +1990,14 @@ class Autopilot:
             tasks = plan.get("tasks") or []
             if not isinstance(tasks, list) or not tasks:
                 raise ValueError("No tasks")
-        except (ValueError, TypeError):
+            earlier = set()
+            for index, item in enumerate(tasks[:12], 1):
+                deps = item.get("depends_on", [])
+                if (not item.get("title") or not item.get("objective") or not isinstance(deps, list)
+                        or not set(deps) <= earlier):
+                    raise ValueError("Invalid tasks or dependencies")
+                earlier.add(f"t{index}")
+        except (ValueError, TypeError, AttributeError):
             self.pause(project, "Invalid manager plan. Resume for a fresh plan.")
             return
         build = plan.get("build") if plan.get("build") in BUILDS else "generic"
@@ -2377,6 +2389,7 @@ class Autopilot:
         if pr["state"] != "open" or pr["base"]["sha"] != base or task["base"] != base or pr.get("mergeable") is False:
             reason = (f"PR #{task['pr']} conflicts or {main} moved. Inspect the diff. Close the unmerged PR "
                       "on GitHub then Retry to approve a fresh branch, or Replan.")
+            self.expire_task(project, task)
             self.record_failure(project, task, "conflict", reason)
             self.fail_task(project, task, reason)
             return False
@@ -2851,6 +2864,8 @@ class Autopilot:
                 raise ValueError("Invalid edit target")
             if path not in changes:
                 changes[path] = await self.github.source(repo, tree[path] | {"path": path})
+            if old == new:
+                raise ValueError("An edit must change the source")
             if changes[path].count(old) != 1:
                 raise ValueError("Edit does not match a unique source location")
             changes[path] = changes[path].replace(old, new, 1)
@@ -2999,6 +3014,8 @@ class Autopilot:
             data = extract_json(result[0])
         except (ValueError, TypeError):
             data = {}
+        if not isinstance(data, dict):
+            data = {}
         if data.get("approve") is False:
             notes = clip(data.get("notes") or "No details given.", 1500)
             task["ci_attempts"] += 1
@@ -3012,7 +3029,9 @@ class Autopilot:
             self.save(project)
             return False
         if data.get("approve") is not True:
-            self.event(project, "review", f"{task['id']}: review inconclusive; continuing with the merge policy.")
+            self.record_failure(project, task, "review", "Reviewer gave no explicit verdict")
+            self.fail_task(project, task, "No reviewer verdict. Check the reviewer role and Retry")
+            return False
         task["reviewed"] = task["sha"]
         self.save(project)
         return True
@@ -3050,10 +3069,8 @@ class Autopilot:
                 self.add_task(project, item.get("title"), item.get("objective"), item.get("acceptance"), task["milestone"], depends=self.known(project, item.get("depends_on"), task["id"]), kind=item.get("kind"))
         if data.get("note"):
             self.event(project, "manager", clip(data["note"], 800))
-        if data.get("done") is True:
-            for t in project["tasks"]:
-                if t["status"] == "todo" and not t.get("feedback"):
-                    t["status"] = "skipped"
+        if data.get("done") is True and any(t["status"] == "todo" for t in project["tasks"]):
+            self.event(project, "manager", "Manager suggested completion. Remaining approved tasks stay scheduled.")
         self.save(project)
 
     async def split(self, project, task):
@@ -3097,7 +3114,9 @@ class Autopilot:
             new["replaces"] = task["id"]
             new["feedback"] = bool(task.get("feedback"))
             new["auto_replanned"] = bool(task.get("auto_replanned"))  # one automatic replan per lineage
-            if item.get("kind") in ("code", "docs") or task.get("kind"):
+            if expects_code(task):
+                new["kind"] = "code"  # a failed integration cannot be replaced by a handoff document
+            elif item.get("kind") in ("code", "docs") or task.get("kind"):
                 new["kind"] = item.get("kind") if item.get("kind") in ("code", "docs") else task["kind"]
             hints = [f for f in item.get("files") or [] if isinstance(f, str) and allowed(f)][:12]
             if hints:
@@ -3260,6 +3279,9 @@ class Autopilot:
         action = body["action"]
         if project["status"] == "uncertain":
             self.resolve(project, action)
+            return
+        if action == "configure":
+            self.event(project, "policy", "Run limits and autonomy updated without changing the current state.")
             return
         if action in {"retry", "skip", "replan"}:
             self.recover_task(project, body["task"], action)
@@ -3427,6 +3449,10 @@ class Autopilot:
         if target is not None and target["status"] not in self.RECOVERABLE | {"todo"}:
             target = None
         if target is not None and body.get("mode") != "supersede":
+            self.expire_task(project, target)
+            if project["status"] == "awaiting_approval" and not any(
+                    a["status"] == "pending" for a in project.get("approvals", [])):
+                project["status"] = "running"
             target["guidance"] = (target.get("guidance") or [])[-4:] + [clip(body["text"], 2000)]
             target["feedback"] = True
             if target["status"] in self.RECOVERABLE:
@@ -3767,7 +3793,7 @@ class Autopilot:
                     "ORDER BY at DESC LIMIT 300", (pid,))]
             if project.get("flight"):
                 project["flight"].pop("reply", None)  # recovery payload stays on the server
-            return project | {"events": events, "effective": self.effective(project), "activity": self.activity(project),
+            return project | {"supports_configure": True, "events": events, "effective": self.effective(project), "activity": self.activity(project),
                               "timing": self.time_view(project), "next": self.upcoming(project)}
 
         def queue(pid, kind, body):

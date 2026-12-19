@@ -84,6 +84,7 @@ private fun Shell(model: WorkspaceModel) {
             Column(Modifier.fillMaxSize()) {
                 val convo = model.currentConvo
                 val title = when (screen) {
+                    "studio", "newstudio" -> "AgentRelay Studio"
                     "projects" -> "AgentRelay"
                     "newproject" -> "New project"
                     "project" -> "AgentRelay"
@@ -119,6 +120,8 @@ private fun Shell(model: WorkspaceModel) {
                         "profiles" -> ProfilesScreen(model)
                         "settings" -> SettingsScreen(model, openProfiles = { screen = "profiles" }, openLegacy = { screen = "legacy" }, done = { screen = "chat" })
                         "legacy" -> Chat()
+                        "studio" -> Studio(model, open = { projectId = it; screen = "project" }, create = { screen = "newstudio" })
+                        "newstudio" -> NewProjectScreen(model, created = { projectId = it; screen = "project" }, cancel = { screen = "studio" }, studio = true)
                         "projects" -> ProjectsScreen(model, open = { projectId = it; screen = "project" }, create = { screen = "newproject" })
                         "newproject" -> NewProjectScreen(model, created = { projectId = it; screen = "project" }, cancel = { screen = "projects" })
                         "project" -> ProjectScreen(model, projectId, back = { screen = "projects" })
@@ -198,6 +201,7 @@ private fun Sidebar(model: WorkspaceModel, screen: String, go: (String) -> Unit,
         NavButton("Import conversation") { onImport() }
         NavButton("Discover conversations", screen == "discover" || screen == "history") { go("discover") }
         NavButton("Agent profiles", screen == "profiles") { go("profiles") }
+        NavButton("AgentRelay Studio", screen == "studio" || screen == "newstudio") { go("studio") }
         NavButton("Settings", screen == "settings") { go("settings") }
         NavButton("Orchestration (legacy)", screen == "legacy") { go("legacy") }
     }
@@ -791,5 +795,44 @@ private fun ConvoMenu(model: WorkspaceModel, c: Convo, onRename: (() -> Unit)? =
             }
             if (onRemove != null) DropdownMenuItem(text = { Text("Remove from list") }, onClick = { menu = false; onRemove() })
         }
+    }
+}
+
+@Composable
+private fun Studio(model: WorkspaceModel, open: (String) -> Unit, create: () -> Unit) {
+    val context = LocalContext.current
+    var projects by remember { mutableStateOf<List<org.json.JSONObject>?>(null) }
+    var message by remember { mutableStateOf("") }
+    var refresh by remember { mutableIntStateOf(0) }
+    LaunchedEffect(model.connected, refresh) {
+        if (!model.connected) return@LaunchedEffect
+        try {
+            projects = model.projects().optJSONArray("projects").objs().filter {
+                it.str("repository").equals("xStayCurious/agent-relay", ignoreCase = true)
+            }
+            message = "Projects connected"
+        } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+        catch (_: Exception) { message = "Check relay connection and owner access." }
+    }
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        SectionLabel("Self-development")
+        Text("xStayCurious/agent-relay", style = MaterialTheme.typography.titleMedium)
+        Text(if (model.connected) message else "Connect your relay in Settings.", style = MaterialTheme.typography.bodySmall)
+        Row {
+            QuietButton("Refresh") { refresh++ }
+            QuietButton("Pull requests ↗") { openWebLink(context, "https://github.com/xStayCurious/agent-relay/pulls") }
+            QuietButton("CI ↗") { openWebLink(context, "https://github.com/xStayCurious/agent-relay/actions") }
+        }
+        projects?.let { list ->
+            if (list.isEmpty()) PrimaryButton("Set up project", onClick = create)
+            list.forEach { p ->
+                ProjectCard(p, p.strOrNull("name") ?: p.str("title"), Modifier.fillMaxWidth()) { open(p.str("id")) }
+            }
+            Text("Open a project to report bugs with Feedback, review changes or copy diagnostics from Overview.",
+                style = MaterialTheme.typography.bodySmall)
+        }
+        HorizontalDivider()
+        AppUpdates()
     }
 }

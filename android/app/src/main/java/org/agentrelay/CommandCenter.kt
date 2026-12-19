@@ -120,7 +120,7 @@ internal fun ProjectsScreen(model: WorkspaceModel, open: (String) -> Unit, creat
 }
 
 @Composable
-private fun ProjectCard(s: JSONObject, name: String, modifier: Modifier, open: () -> Unit) {
+internal fun ProjectCard(s: JSONObject, name: String, modifier: Modifier, open: () -> Unit) {
     val p = palette
     val status = s.str("status")
     val tone = activityTone(s)
@@ -356,11 +356,11 @@ private fun Header(pr: JSONObject, name: String, back: () -> Unit, note: String,
                 PrimaryButton("Retry step") { send("/control", JSONObject().put("action", "retry"), "Retrying after inspection…") }
                 QuietButton("Skip task", tint = p.warning) { send("/control", JSONObject().put("action", "skip"), "Skipping the active task…") }
             } else if (status in setOf("paused", "blocked", "stopped", "done")) {
-                PrimaryButton("Resume") { send("/control", JSONObject().put("action", "resume"), "Resuming…") }
+                if (status != "done") PrimaryButton(if (status == "blocked" && pr.strOrNull("blocked_task") != null) "Resume / retry" else "Resume") { send("/control", JSONObject().put("action", "resume"), "Resuming…") }
             } else {
                 QuietButton("❚❚ Pause") { send("/control", JSONObject().put("action", "pause"), "Pausing after the current step…") }
             }
-            if (status != "stopped") QuietButton("■ Stop", tint = p.danger) { send("/control", JSONObject().put("action", "stop"), "Stopping after the current step…") }
+            if (status !in setOf("stopped", "done")) QuietButton("■ Stop", tint = p.danger) { send("/control", JSONObject().put("action", "stop"), "Stopping after the current step…") }
             if (pr.strOrNull("repository") != null && status in setOf("paused", "blocked", "stopped", "done", "awaiting_approval", "needs_environment")) {
                 QuietButton("↻ Re-check repository") { send("/control", JSONObject().put("action", "recheck"), "Checking the repository…") }
             }
@@ -579,6 +579,7 @@ private fun NeedsYou(pr: JSONObject, send: (String, JSONObject, String) -> Unit)
         !check.optBoolean("ok") || pr.str("status") == "checking_repo" ||
             pr.optJSONArray("approvals").objs().any { it.str("kind") == "add_workflow" && it.str("status") == "pending" }
     }?.let { check -> Panel(Modifier.fillMaxWidth(), accent = if (check.optBoolean("ok")) p.warning else p.danger) { RepositoryCheckView(check) } }
+    if (pr.str("status") != "awaiting_approval" && pr.str("status") != "needs_environment") return
     pr.optJSONArray("approvals").objs().filter { it.str("status") == "pending" }.forEach { a ->
         Panel(Modifier.fillMaxWidth(), accent = p.warning) {
             SectionLabel(when (a.str("kind")) {
@@ -1397,8 +1398,12 @@ private fun ProjectSettingsTab(model: WorkspaceModel, pr: JSONObject, send: (Str
             FilterRow(listOf("every_task", "milestones", "autonomous", "notify"), autonomy,
                 { mapOf("every_task" to "Every task", "milestones" to "Milestones", "autonomous" to "Autonomous", "notify" to "Only notify")[it] ?: it },
                 { p.accent }) { autonomy = it }
-            val action = if (pr.str("status") in setOf("paused", "blocked", "stopped", "done")) "resume" else "pause"
-            Text(if (action == "resume") "Saving resumes the project." else "Saving pauses after the current step; resume when ready.",
+            val action = when {
+                pr.optBoolean("supports_configure") -> "configure"
+                pr.str("status") in setOf("paused", "blocked", "stopped", "done") -> "resume"
+                else -> "pause"
+            }
+            Text(if (action == "configure") "Saving keeps the current project state." else if (action == "resume") "Saving resumes the project." else "Saving pauses after the current step; resume when ready.",
                 style = MaterialTheme.typography.labelSmall, color = p.faint)
             PrimaryButton("Save limits", enabled = pr.str("status") != "uncertain") {
                 send("/control", JSONObject().put("action", action).put("max_iterations", (iterations.toIntOrNull() ?: 10).coerceIn(1, 60))
