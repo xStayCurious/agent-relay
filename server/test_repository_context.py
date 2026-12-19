@@ -1,9 +1,13 @@
 """Acceptance case from Pegs and Jokers (commit ab980d0): the worker must be able to inspect the whole authorized
 repository, and an implementation task must never be completed by a documentation-only change."""
+from copy import deepcopy
 import json
+import runpy
 import sqlite3
 
-from autopilot import repo_index
+import pytest
+
+from autopilot import Autopilot, repo_index
 from test_autopilot import FakeCodex
 from test_main import wait_for
 from test_phase2 import OWNER_AUTH
@@ -229,3 +233,72 @@ def test_pinned_example_and_large_file_edit_are_scoped(tmp_path):
     assert edit("visible")[MAIN].endswith("wired\r\n")
     with pytest.raises(ValueError, match="outside"):
         edit("unseen")
+
+
+class LauncherRepository(PegsRepository):
+    async def artifacts(self, repo, run_id):
+        return [{"id": 51, "name": "launcher", "size_in_bytes": 10, "expired": False,
+                 "workflow_run": {"id": run_id, "head_sha": f"{run_id - 1:040x}",
+                                  "repository_id": self.info["id"]}}]
+
+
+@pytest.mark.parametrize("wired", [False, True])
+def test_green_build_and_launcher_behavior_are_separate(tmp_path, wired):
+    # A runnable, offline launcher surrogate in the existing fake repository.
+    # FakeGitHub supplies CI metadata; the test compiles and runs the delivered source.
+    github = LauncherRepository()
+    launcher = "app/launcher.py"
+    github.content[launcher] = (
+        "def launch():\n"
+        "    return {'screen': 'build info'}\n\n"
+        "def play():\n"
+        "    return {'screen': 'game', 'move': lambda turn: turn + 1}\n"
+    )
+    worker = Worker((lambda p: "developer agent" in p, {"status": "need_context", "read": [launcher]}),
+                    (lambda p: "repository round 1" in p, {
+        "status": "done", "summary": "Update launcher",
+        "edits": [{"path": launcher, "old": "return {'screen': 'build info'}",
+                   "new": "return play()" if wired else "return {'screen': 'version info'}"}],
+    }))
+    with relay(tmp_path, github, worker) as client:
+        pid, project = start(client)
+        wait_for(lambda: project()["status"] == "done")
+        snapshot = project()
+        build, task = snapshot["builds"][0], snapshot["tasks"][0]
+        assert github.pr_files[task["branch"]] == [launcher]
+        assert build["verification"] == "ci_only"
+        assert build["artifacts"] and "functional_evidence" not in build
+
+        delivered = tmp_path / "launcher.py"
+        delivered.write_text(github.content[launcher])
+        compile(delivered.read_text(), str(delivered), "exec")
+        screen = runpy.run_path(str(delivered))["launch"]()
+        behavior_passed = screen["screen"] == "game" and screen["move"](1) == 2
+        assert behavior_passed is wired
+
+        url = f"/projects/{pid}/acceptance"
+        key = {field: build[field] for field in ("run", "attempt", "sha")}
+        for mismatch in ({"attempt": key["attempt"] + 1}, {"run": key["run"] + 100}, {"sha": "f" * 40}):
+            assert client.post(url, headers=OWNER_AUTH, json=key | mismatch).status_code == 409
+        for field, value in (("run_attempt", 99), ("sha", "f" * 40), ("id", "t999"),
+                             ("objective", "New objective"), ("acceptance", "New criteria"),
+                             ("guidance", ["New guidance"]), ("artifacts", [777])):
+            stale = deepcopy(snapshot)
+            stale["tasks"][0][field] = value
+            assert Autopilot.match_build(stale, key) is None
+        different_repo = snapshot | {"repo_id": snapshot["repo_id"] + 1}
+        assert Autopilot.match_build(different_repo, key) is None
+        if not behavior_passed:
+            assert "owner_accepted_at" not in project()["builds"][0]
+            return
+
+        assert client.post(url, headers=OWNER_AUTH, json=key).status_code == 202
+        wait_for(lambda: project()["builds"][0].get("functional_evidence"))
+        verified = project()["builds"][0]
+        assert verified["verification"] == "ci_only"
+        assert verified["functional_evidence"] == key | {
+            "source": "owner_attestation", "at": verified["owner_accepted_at"],
+            "scope": {"repository": snapshot["repository"], "repo_id": snapshot["repo_id"],
+                      "objective": task["objective"], "criteria": task["acceptance"], "guidance": []},
+            "task": task["id"], "artifact_ids": task["artifacts"],
+        }

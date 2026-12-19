@@ -2988,12 +2988,19 @@ class Autopilot:
         task.update(status="fixing", ci_notes=clip(notes, 1500))
         self.save(project)
 
+    @staticmethod
+    def acceptance_scope(project, task):
+        return {"repository": project["repository"], "repo_id": project.get("repo_id"),
+                "objective": task["objective"], "criteria": task["acceptance"],
+                "guidance": list(task.get("guidance", []))}
+
     async def passed(self, project, task, run, artifacts):
         task.update(run=run["id"], run_attempt=run["run_attempt"], artifacts=[a["id"] for a in artifacts])
         url = f"https://github.com/{project['repository']}/actions/runs/{run['id']}"
         build = {"task": task["id"], "title": task["title"], "run": run["id"], "url": url,
                  "sha": task["sha"], "pr": task["pr"], "at": self.clock(),
-                 "artifacts": [{"name": a["name"], "size": a["size_in_bytes"], "url": f"{url}/artifacts/{a['id']}"}
+                 "scope": self.acceptance_scope(project, task),
+                 "artifacts": [{"id": a["id"], "name": a["name"], "size": a["size_in_bytes"], "url": f"{url}/artifacts/{a['id']}"}
                                for a in artifacts]}
         build.update(attempt=task["run_attempt"], verification="ci_only")
         project["builds"] = [build] + [b for b in project["builds"] if
@@ -3516,16 +3523,34 @@ class Autopilot:
         project["name"] = project["title"] = body["name"]
         self.event(project, "rename", f"Renamed from {old} to {body['name']}.")
 
-    @staticmethod
-    def match_build(project, body):
-        return next((b for b in project.get("builds", []) if b.get("run") == body["run"]
-                     and b.get("attempt") == body["attempt"] and b.get("sha") == body["sha"]
-                     and b.get("artifacts")), None)
+    @classmethod
+    def match_build(cls, project, body):
+        build = next((b for b in project.get("builds", []) if (b.get("run"), b.get("attempt"), b.get("sha"))
+                      == (body["run"], body["attempt"], body["sha"]) and b.get("artifacts")), None)
+        if build is None:
+            return None
+        task = next((t for t in project["tasks"] if t["id"] == build["task"]), None)
+        if task is None or (task.get("run"), task.get("run_attempt"), task.get("sha")) != (
+                build["run"], build["attempt"], build["sha"]):
+            return None
+        if "scope" in build and (build["scope"] != cls.acceptance_scope(project, task)
+                                 or [a["id"] for a in build["artifacts"]] != task.get("artifacts")):
+            return None
+        return build
 
     def apply_acceptance(self, project, body):
         build = self.match_build(project, body)
         if not build.get("owner_accepted_at"):
             build["owner_accepted_at"] = self.clock()
+            if "scope" in build:
+                # This receipt records an owner's attestation about the build's artifact set.
+                # CI evidence and older acceptance timestamps retain their original meaning.
+                build["functional_evidence"] = {
+                    "source": "owner_attestation", "at": build["owner_accepted_at"],
+                    "scope": build["scope"], "task": build["task"], "sha": build["sha"],
+                    "run": build["run"], "attempt": build["attempt"],
+                    "artifact_ids": [a["id"] for a in build["artifacts"]],
+                }
             self.event(project, "build", f"{build['task']}: owner confirmed functional checks on build "
                                          f"{build['run']} attempt {build['attempt']} at {build['sha'][:12]}.")
 

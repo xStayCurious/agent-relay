@@ -301,3 +301,9 @@ New event kinds: `agent` (created), `delegate`, `failover`, `provider` (health c
 - **Claude:** `server/**`, `deploy/**`, `compose*.yaml` and `docs/agents-api.md`.
 - **Shared:** `HANDOFF.md` is edited by Claude; Codex posts its handoff in the coordination issue.
 - **Contract changes:** proposed in the issue first; the backend stays additive.
+
+## Projects build acceptance
+
+`POST /projects/{id}/acceptance` continues to accept `run`, `attempt` and `sha` from an authenticated owner. It returns 409 if the build lacks artifacts or no longer matches the task's current recorded result. A 202 queues the command. The relay checks the binding again before applying it.
+
+New builds add a `scope` snapshot and artifact IDs. Accepted builds retain `owner_accepted_at` for existing clients and add `functional_evidence` with source `owner_attestation`, timestamp, scope, task, SHA, run, attempt and artifact IDs. The build's `verification: "ci_only"` continues to describe CI evidence. Older builds keep their existing records and do not receive reconstructed scope snapshots.
