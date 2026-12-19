@@ -577,6 +577,8 @@ private fun SettingsScreen(model: WorkspaceModel, openProfiles: () -> Unit, open
         Text("Keys are stored encrypted with the Android Keystore. Provider sign-in never goes through this app.", style = MaterialTheme.typography.labelSmall)
 
         HorizontalDivider(Modifier.padding(vertical = 8.dp))
+        AppUpdates()
+        HorizontalDivider(Modifier.padding(vertical = 8.dp))
         Text("Providers", style = MaterialTheme.typography.titleMedium)
         Text(
             if (model.providers.isEmpty()) "No provider information yet."
