@@ -2,12 +2,19 @@
 
 ## Stabilization · PR #24 · feat/20-canonical-projects
 
-Use server commit `3c579be253a35040c10aabf2b642c6642aa405b4`. Android 0.9.4 is built from
+Use server commit `aae79061247a6293294983dbc10d68ca30a21389`. Android 0.9.4 is built from
 `b977e5c83cf691998b4ecde1c3c6bec0fdca8064` with the same app sources. The [release run](https://github.com/xStayCurious/agent-relay/actions/runs/50433226680)
 was waiting for the protected environment at handoff. Check the actual release before installing.
 No merge, live provider call, game edit, signing key change or Pi deployment by this session.
 
 ### Upgrade a standard Direct + Projects Pi
+
+The earlier pin failed on the Pi during Docker build because COPY --chmod required BuildKit.
+The revised image uses ordinary COPY to /app/ and sets the same permissions before switching to UID 10001.
+If the build stopped at that step, the script had not yet paused projects or stopped the old container.
+Rerun the block below. No Docker configuration changes or APK update are needed.
+Local builds with cached wheels and DOCKER_BUILDKIT=0 and =1 passed imports, 0644 modes and UID 10001.
+Physical Pi retry pending.
 
 Use one shell on the Docker host. Finish Direct sends first and leave the app idle until completion.
 This is an explicit upgrade to one reviewed commit. It keeps the old checkout, volume, bind sources,
@@ -18,7 +25,7 @@ Manually paused projects stay paused. Pause first if you want to inspect the bac
 ```bash
 (
   set -euo pipefail
-  rev=3c579be253a35040c10aabf2b642c6642aa405b4
+  rev=aae79061247a6293294983dbc10d68ca30a21389
   src=$(mktemp -d "$HOME/agentrelay-release.XXXXXXXX")
   git -C "$src" init -q
   git -C "$src" fetch -q --depth=1 https://github.com/xStayCurious/agent-relay.git "$rev"
