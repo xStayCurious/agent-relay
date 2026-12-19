@@ -78,7 +78,10 @@ def api(path="", action=None):
 def states():
     return {p["id"]:p["status"] for p in api()["projects"]}
 op = sys.argv[1]
-if op == "list":
+if op == "inventory":
+    for k in states():
+        print(k)
+elif op == "list":
     for k,v in states().items():
         if v == "running":
             print(k)
@@ -100,6 +103,8 @@ elif op == "check":
     assert set(sys.argv[2:]) <= states().keys()
 PY
 }
+control "$old" inventory >"$backup/projects"
+mapfile -t projects <"$backup/projects"
 control "$old" list >"$backup/running"
 mapfile -t running <"$backup/running"
 launch() { "${stack[@]}" up -d --no-build --pull never --no-deps --force-recreate --wait --wait-timeout 100 relay; }
@@ -127,8 +132,8 @@ tar -tzf "$backup/data.tgz" | grep -Fx './relay.db'
 launch
 new=$(current)
 [[ $(docker inspect -f '{{.Image}}' "$new") == "$(docker image inspect -f '{{.Id}}' "$candidate")" ]]
-control "$new" check "${running[@]}"
-curl -fsS --max-time 10 http://127.0.0.1:8765/live >/dev/null
+control "$new" check "${projects[@]}"
+false # simulated failed health check
 swapping=false
 control "$new" resume "${running[@]}"
 trap - EXIT

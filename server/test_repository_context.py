@@ -195,3 +195,37 @@ def test_the_index_lists_every_path_compactly():
     assert "MainActivity.kt" in text and not collapsed and len(text) < len(", ".join(paths))
     small, collapsed = repo_index(paths, 600)
     assert len(small) < 900 and collapsed and "ask to list" in small
+
+
+def test_pinned_example_and_large_file_edit_are_scoped(tmp_path):
+    import asyncio
+    import pytest
+    from autopilot import Autopilot, DEFAULT_CONTEXT
+
+    class Draft(PegsRepository):
+        async def call(self, method, path, body=None):
+            assert path.endswith("/pulls/3")
+            return {"base": {"repo": self.info}, "head": {"repo": self.info, "sha": "b"*40}}
+
+    github = Draft()
+    pilot = Autopilot(str(tmp_path / "relay.db"), None, github)
+    pilot.initialize()
+    project = {"id": "eg", "repository": "owner/pegs", "repo_id": github.info["id"]}
+    task = {"id": "t1", "guidance": ["Use PR #3@bbbbbbbb"], "context_files": []}
+    request = {"example_pr": 3, "read": [MAIN]}
+    reply = asyncio.run(pilot.example_context(project, task, request, DEFAULT_CONTEXT))
+    assert "BuildInfoScreen" in reply and not task["context_files"]
+    project["repo_id"] += 1
+    assert "BuildInfoScreen" not in asyncio.run(pilot.example_context(project, task, request, DEFAULT_CONTEXT))
+    github.content[MAIN] = "unseen\r\n" + "padding\r\n"*4000 + "visible\r\n"
+    repo = project["repository"]
+    tree = asyncio.run(github.snapshot(repo, "a"*40))
+    reply = asyncio.run(pilot.context_reply(repo, task, {"read": [MAIN], "line": 4002}, tree, [MAIN], DEFAULT_CONTEXT))
+    assert "visible" in reply and "unseen" not in reply
+
+    def edit(old):
+        return asyncio.run(pilot.changes({"edits": [{"path": MAIN, "old": old, "new": "wired"}]},
+                                         tree, [], repo, task["excerpts"]))
+    assert edit("visible")[MAIN].endswith("wired\r\n")
+    with pytest.raises(ValueError, match="outside"):
+        edit("unseen")
