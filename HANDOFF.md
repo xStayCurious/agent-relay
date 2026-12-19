@@ -14,7 +14,9 @@ previous image. A forced failure from a rollback test had replaced the host live
 that checkout for upgrades. The new pin keeps legacy Docker compatibility and checks the candidate image,
 authenticated project inventory and HTTP 204 on loopback /live. Failures identify the stage before rollback.
 A disposable Compose run verified two project IDs and HTTP 204. A second run injected HTTP 503 in a temporary
-curl client and verified rollback and restored HTTP 204. No live providers were used. Physical retry pending.
+curl client and verified rollback and restored HTTP 204. No live providers were used. The owner subsequently verified the corrected upgrade on the physical Pi.
+The candidate image passed, both existing project IDs were present and /live returned HTTP 204.
+Zero projects were running before the swap, so automatic resume was not exercised on the Pi.
 No Docker configuration changes or Android update are required for this fix.
 
 Use one shell on the Docker host. Finish Direct sends first and leave the app idle until completion.
@@ -100,7 +102,7 @@ host secrets. Do not delete the checkout containing the original profile file.
   healthy swap and a deliberately failed health check. Previous image recovered, paused fixture stayed paused
   and running empty backlog reached done. Used local offline wheels, temporary socket source, dummy keys and
   probe-only role. No claim of ARM64, real agent or real game verification.
-- Next verify Pi and game above, APK in-place update and actual signed release status. Then address the
+- Next verify the Android connection and game above, APK in-place update and actual signed release status. Then address the
   separately trusted host approval channel in docs/roadmap.md. Do not expose Docker or host shell to workers.
 
 ## Repository file eligibility hotfix · PR #24 (December 18, 2026)
