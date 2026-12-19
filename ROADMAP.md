@@ -1,6 +1,6 @@
 # AgentRelay roadmap
 
-See [current milestones](docs/roadmap.md) and [stabilization handoff](HANDOFF.md).
+See [implementation sequence](docs/roadmap.md#implementation-sequence) and [stabilization handoff](HANDOFF.md).
 
 ## Historical pilot sequence
 0. Close terms and CLI evidence gaps. Keep live execution disabled.

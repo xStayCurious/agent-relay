@@ -1,5 +1,23 @@
 # Resume here
 
+## Current checkpoint
+
+2026-12-19 · [#28](https://github.com/xStayCurious/agent-relay/issues/28) · docs/knowledge-audit, based on [PR #24](https://github.com/xStayCurious/agent-relay/pull/24) feat/20-canonical-projects at `e266b93ab684d8fe31fa6769e4bb434e7480224c`. Resolve the documentation head from the linked PR. Main remains the mock at 6c7a27a. Claude holds integration per [#25](https://github.com/xStayCurious/agent-relay/issues/25). This docs task does not transfer ownership.
+
+- #24 consolidates #22 and #23 on #19. Do not merge the competing implementations separately. [#27](https://github.com/xStayCurious/agent-relay/pull/27) at 89c9aa7 is a separate Android foreground refresh change. Recheck its review and device evidence before integration.
+- The [audit](docs/architecture-optimization.md) and [ADRs](DECISIONS.md) propose changes. No runtime changes. The [distribution audit](docs/future_public_optimization.md) carries forward the standalone research from 13ae1eb. [Phase 3 research](https://github.com/xStayCurious/agent-relay/tree/b8bec82cc2534bb9a8ae8d4972e0516d1c4765f8/docs/phase3) is historical. Use [API v1](docs/agents-api.md) for current Projects.
+- [android-b103](https://github.com/xStayCurious/agent-relay/releases/tag/android-b103) was listed for b977e5c. Installation and on-device update remain unverified here. Owner-reported Pi upgrade evidence below covered two projects, neither running. Active-project resume still needs a controlled test.
+- The earlier Pegs recovery instructions predate merged PRs #17–23. Do not act on the old t18 instructions. Use the [historical baseline](docs/performance-benchmarks.md). No live game changes, deployments or provider calls authorized.
+- Baseline server suite on Python 3.12 passed 313 tests with one Starlette deprecation warning. See the documentation PR for final checks. No measured native speedup yet.
+
+### Copyable next session
+
+> In AgentRelay, verify the current #24 integration head and #28 documentation status. Follow AGENTS.md and claim the first unclaimed phase 0 fixture in docs/roadmap.md. Read ADR 0003 and docs/performance-benchmarks.md. Demonstrate that a green build with an unwired launcher remains functionally unverified. Use synthetic data, existing server tests and a dedicated review branch. Record the result and next gap. No live provider, game, release, deployment or merge.
+
+## Historical handoffs
+
+The entries below preserve prior evidence and commands scoped to their original versions. Check current state before relying on any action.
+
 ## Stabilization · PR #24 · feat/20-canonical-projects
 
 Use server commit `511d95010167ca2a41f46c4e4b94dbe16a69957b`. Android 0.9.4 is built from
