@@ -28,7 +28,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 @Composable
-internal fun WorkspaceApp(shared: String = "", consumeShared: () -> Unit = {}) {
+internal fun WorkspaceApp(shared: String, visible: Boolean, consumeShared: () -> Unit = {}) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val model = remember { WorkspaceModel(context.applicationContext, scope) }
@@ -54,12 +54,12 @@ internal fun WorkspaceApp(shared: String = "", consumeShared: () -> Unit = {}) {
         }
     }
     AgentRelayTheme(dark, model.density) {
-        Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) { Shell(model) }
+        Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) { Shell(model, visible) }
     }
 }
 
 @Composable
-private fun Shell(model: WorkspaceModel) {
+private fun Shell(model: WorkspaceModel, visible: Boolean) {
     var screen by rememberSaveable { mutableStateOf(if (model.connected) "projects" else "settings") }
     var projectId by rememberSaveable { mutableStateOf("") }
     val drawer = rememberDrawerState(DrawerValue.Closed)
@@ -122,9 +122,9 @@ private fun Shell(model: WorkspaceModel) {
                         "legacy" -> Chat()
                         "studio" -> Studio(model, open = { projectId = it; screen = "project" }, create = { screen = "newstudio" })
                         "newstudio" -> NewProjectScreen(model, created = { projectId = it; screen = "project" }, cancel = { screen = "studio" }, studio = true)
-                        "projects" -> ProjectsScreen(model, open = { projectId = it; screen = "project" }, create = { screen = "newproject" })
+                        "projects" -> ProjectsScreen(model, visible, open = { projectId = it; screen = "project" }, create = { screen = "newproject" })
                         "newproject" -> NewProjectScreen(model, created = { projectId = it; screen = "project" }, cancel = { screen = "projects" })
-                        "project" -> ProjectScreen(model, projectId, back = { screen = "projects" })
+                        "project" -> ProjectScreen(model, projectId, visible, back = { screen = "projects" })
                         "discover" -> DiscoveryScreen(model, onImport = { importing = true }, openChat = { screen = "chat" }, openHistory = { screen = "history" })
                         "history" -> HistoryScreen(model, back = { screen = "discover" })
                         else -> ChatScreen(model, openSettings = { screen = "settings" })

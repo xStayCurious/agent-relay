@@ -47,24 +47,44 @@ private fun columnColor(key: String): Color = when (key) {
 // Projects home
 // =====================================================================================================
 
+private fun projectReadError(error: Exception, hasSnapshot: Boolean): String {
+    if (error is RelayHttpError && error.status == 404) return describe(error)
+    return if (error is java.io.IOException && error !is RelayHttpError) {
+        if (hasSnapshot) "Reconnecting to relay… Showing last known status." else "Reconnecting to relay…"
+    } else describe(error)
+}
+
+private suspend fun supplementalProjectRead(read: suspend () -> JSONObject): JSONObject? = try {
+    read()
+} catch (e: CancellationException) {
+    throw e
+} catch (_: Exception) {
+    null
+}
+
 @Composable
-internal fun ProjectsScreen(model: WorkspaceModel, open: (String) -> Unit, create: () -> Unit) {
+internal fun ProjectsScreen(model: WorkspaceModel, visible: Boolean, open: (String) -> Unit, create: () -> Unit) {
     var data by remember { mutableStateOf<JSONObject?>(null) }
     var limits by remember { mutableStateOf<JSONObject?>(null) }
     var error by remember { mutableStateOf("") }
-    LaunchedEffect(model.connected) {
-        if (!model.connected) return@LaunchedEffect
-        var round = 0
+    LaunchedEffect(model.connected, visible) {
+        if (!model.connected || !visible) return@LaunchedEffect
         while (true) {
             try {
                 data = model.projects()
-                if (round++ % 8 == 0) limits = runCatching { model.projects("/usage") }.getOrNull()
                 error = ""
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
-                error = describe(e)
+                error = projectReadError(e, data != null)
             }
-            delay(8000)
+            delay(if (error.isEmpty()) 8000 else 2000)
+        }
+    }
+    LaunchedEffect(model.connected, visible) {
+        if (!model.connected || !visible) return@LaunchedEffect
+        while (true) {
+            limits = supplementalProjectRead { model.projects("/usage") } ?: limits
+            delay(64000)
         }
     }
     val p = palette
@@ -78,7 +98,7 @@ internal fun ProjectsScreen(model: WorkspaceModel, open: (String) -> Unit, creat
         }
         if (!model.connected) Text("Connect to the relay in Settings first.", color = p.muted, style = MaterialTheme.typography.bodySmall)
         if (error.isNotBlank()) {
-            Text(if (error.contains("404")) "This relay has no Projects support yet. Update the relay." else error,
+            Text(error,
                 color = p.danger, style = MaterialTheme.typography.bodySmall)
         }
         val d = data ?: return@Column
@@ -203,7 +223,7 @@ private fun windowLabel(minutes: Int) = when {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun ProjectScreen(model: WorkspaceModel, pid: String, back: () -> Unit) {
+internal fun ProjectScreen(model: WorkspaceModel, pid: String, visible: Boolean, back: () -> Unit) {
     var project by remember(pid) { mutableStateOf<JSONObject?>(null) }
     var snapshot by remember(pid) { mutableStateOf<JSONObject?>(null) }
     var providerData by remember(pid) { mutableStateOf<JSONObject?>(null) }
@@ -217,22 +237,33 @@ internal fun ProjectScreen(model: WorkspaceModel, pid: String, back: () -> Unit)
     var feedbackOpen by remember { mutableStateOf(false) }
     var feedbackBuild by remember { mutableStateOf<JSONObject?>(null) }
     val scope = rememberCoroutineScope()
-    LaunchedEffect(pid, tick) {
-        var round = 0
+    LaunchedEffect(pid, tick, visible) {
+        if (!visible) return@LaunchedEffect
         while (true) {
             try {
                 project = model.projects("/$pid")
-                if (round % 2 == 0) snapshot = optionalProjectRead { model.projects("/$pid/agents") } ?: snapshot
-                if (round % 12 == 0) providerData = optionalProjectRead { model.projects("/providers") } ?: providerData
-                if (round % 2 == 0 || activity == null) activity = runCatching { model.projects("/$pid/activity?limit=150") }.getOrNull() ?: activity
-                if (round % 12 == 0) limits = runCatching { model.projects("/usage") }.getOrNull()?.optJSONObject("limits") ?: limits
                 error = ""
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
-                error = describe(e)
+                error = projectReadError(e, project != null)
             }
-            round++
-            delay(5000)
+            delay(if (error.isEmpty()) 5000 else 2000)
+        }
+    }
+    LaunchedEffect(pid, tick, visible) {
+        if (!visible) return@LaunchedEffect
+        while (true) {
+            snapshot = supplementalProjectRead { model.projects("/$pid/agents") } ?: snapshot
+            activity = supplementalProjectRead { model.projects("/$pid/activity?limit=150") } ?: activity
+            delay(10000)
+        }
+    }
+    LaunchedEffect(pid, visible) {
+        if (!visible) return@LaunchedEffect
+        while (true) {
+            providerData = supplementalProjectRead { model.projects("/providers") } ?: providerData
+            limits = supplementalProjectRead { model.projects("/usage") }?.optJSONObject("limits") ?: limits
+            delay(60000)
         }
     }
     fun send(path: String, body: JSONObject, done: String) {
