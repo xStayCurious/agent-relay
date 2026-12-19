@@ -276,7 +276,7 @@ internal fun ProjectScreen(model: WorkspaceModel, pid: String, back: () -> Unit)
                 "resources" -> ResourcesTab(pr, activity, limits, providerData) {
                     scope.launch { providerData = optionalProjectRead { model.projects("/providers") } ?: providerData; limits = runCatching { model.projects("/usage?refresh=true") }.getOrNull()?.optJSONObject("limits") ?: limits }
                 }
-                "builds" -> BuildsTab(pr) { feedbackBuild = it; feedbackOpen = true }
+                "builds" -> BuildsTab(pr, ::send) { feedbackBuild = it; feedbackOpen = true }
                 "settings" -> ProjectSettingsTab(model, pr, ::send)
             }
         }
@@ -494,10 +494,14 @@ private fun OverviewTab(model: WorkspaceModel, pr: JSONObject, activity: JSONObj
                     }
                 }
             }
+        val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
+        QuietButton("Copy sanitized diagnostics") {
+            clipboard.setText(androidx.compose.ui.text.AnnotatedString(diagnosticReport(pr)))
+        }
         // Latest build
         pr.optJSONArray("builds").objs().firstOrNull()?.let { b ->
             Panel(Modifier.fillMaxWidth(), accent = p.success) {
-                SectionLabel("Latest verified build")
+                SectionLabel("Latest passing CI run")
                 Text(b.str("title"), style = MaterialTheme.typography.titleSmall)
                 BuildSource(pr, b)
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -580,6 +584,7 @@ private fun NeedsYou(pr: JSONObject, send: (String, JSONObject, String) -> Unit)
             SectionLabel(when (a.str("kind")) {
                 "create_repo" -> "Create repository"; "use_repo" -> "Use repository"; "start_task" -> "Start task"
                 "merge" -> "Merge"; "environment" -> "Codex environment"; "failover" -> "Provider failover"
+                "restart_task" -> "Replace closed PR"; "change_ci" -> "Changed CI workflow"
                 "add_workflow" -> "Add CI workflow"; else -> "Decision"
             })
             Text(a.str("text"), style = MaterialTheme.typography.bodyMedium)
@@ -1027,11 +1032,20 @@ private fun TaskCard(pr: JSONObject, t: JSONObject, column: String, activity: JS
                     SectionLabel("Agent summary")
                     Text(t.str("summary"), style = MaterialTheme.typography.bodySmall, color = p.muted)
                 }
-                val build = pr.optJSONArray("builds").objs().firstOrNull { it.str("task") == t.str("id") }
+                t.strOrNull("branch")?.let { Text(it, style = MaterialTheme.typography.labelSmall, color = p.muted) }
+                for ((field, label) in listOf("requested_files" to "Requested files", "context_files" to "Supplied files")) {
+                    val files = t.optJSONArray(field).strs()
+                    if (files.isNotEmpty()) {
+                        var expanded by remember(field, t.str("id")) { mutableStateOf(false) }
+                        QuietButton("$label · ${files.size}") { expanded = !expanded }
+                        if (expanded) Text(files.joinToString("\n"), style = MaterialTheme.typography.labelSmall, color = p.muted)
+                    }
+                }
+                val build = pr.optJSONArray("builds").objs().firstOrNull { it.str("task") == t.str("id") && it.str("sha") == t.str("sha") }
                 build?.let { b ->
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         StatusDot(p.success, size = 6.dp)
-                        Text("  Build verified at ${b.str("sha").take(8)}", style = MaterialTheme.typography.labelSmall, color = p.success)
+                        Text("  CI passed at ${b.str("sha").take(8)}", style = MaterialTheme.typography.labelSmall, color = p.success)
                     }
                 }
                 t.optJSONArray("guidance").strs().takeIf { it.isNotEmpty() }?.let { g ->
@@ -1286,7 +1300,7 @@ private fun ResourcesTab(pr: JSONObject, activity: JSONObject?, limits: JSONObje
 // ---- Builds ------------------------------------------------------------------------------------------
 
 @Composable
-private fun BuildsTab(pr: JSONObject, feedback: (JSONObject) -> Unit) {
+private fun BuildsTab(pr: JSONObject, send: (String, JSONObject, String) -> Unit, feedback: (JSONObject) -> Unit) {
     val p = palette
     val context = LocalContext.current
     val builds = pr.optJSONArray("builds").objs()
@@ -1299,7 +1313,7 @@ private fun BuildsTab(pr: JSONObject, feedback: (JSONObject) -> Unit) {
                 Text(if (task.str("status") == "fixing") "CI correction" else "Awaiting CI", style = MaterialTheme.typography.labelSmall, color = p.muted)
             }
         }
-        if (builds.isEmpty()) Text("No verified builds yet. A build appears once CI passes for an agent's exact commit.",
+        if (builds.isEmpty()) Text("No passing CI runs yet. A build appears once CI passes for an agent's exact commit.",
             style = MaterialTheme.typography.bodySmall, color = p.muted)
         builds.forEachIndexed { i, b ->
             Panel(Modifier.fillMaxWidth(), accent = if (i == 0) p.success else null) {
@@ -1308,6 +1322,25 @@ private fun BuildsTab(pr: JSONObject, feedback: (JSONObject) -> Unit) {
                     if (i == 0) Pill("latest", p.success)
                 }
                 BuildSource(pr, b)
+                val accepted = b.has("owner_accepted_at")
+                Text(when {
+                    accepted -> "Functional checks confirmed by owner"
+                    b.optJSONArray("artifacts").objs().isEmpty() -> "CI passed · no artifact reported"
+                    else -> "CI passed · functionality unconfirmed"
+                }, color = if (accepted) p.success else p.muted, style = MaterialTheme.typography.bodySmall)
+                if (!accepted && b.has("attempt") && b.optJSONArray("artifacts").objs().isNotEmpty()) {
+                    var confirm by remember(b.str("run"), b.str("attempt")) { mutableStateOf(false) }
+                    QuietButton("Record device check") { confirm = true }
+                    if (confirm) AlertDialog(onDismissRequest = { confirm = false },
+                        title = { Text("Did this build work?") },
+                        text = { Text("Confirm only if you ran this artifact, reached the feature and checked the expected behavior. For a failure, use Feedback.") },
+                        confirmButton = { TextButton(onClick = {
+                            confirm = false
+                            send("/acceptance", JSONObject().put("run", b.getLong("run")).put("attempt", b.getInt("attempt"))
+                                .put("sha", b.str("sha")), "Device check queued.")
+                        }) { Text("I verified it") } },
+                        dismissButton = { TextButton(onClick = { confirm = false }) { Text("Cancel") } })
+                }
                 Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     b.optJSONArray("artifacts").objs().forEach { a ->
                         QuietButton(if (a.str("name").contains("apk", ignoreCase = true)) "Download APK ↗" else "Download ${a.str("name")} ↗", tint = p.success) { openWebLink(context, a.str("url")) }

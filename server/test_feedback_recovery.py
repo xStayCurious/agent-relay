@@ -149,3 +149,55 @@ def test_a_project_stuck_by_the_earlier_relay_recovers_with_its_queued_feedback(
         tasks = {t["id"]: t for t in project()["tasks"]}
         assert started(codex)[:2] == ["t3", "t2"] and tasks["t3"]["status"] == "done" and tasks["t1"]["status"] == "done"
         assert turns == 3 and "Earlier attempts at this task failed" in [p for _, _, p in codex.prompts if "Task t2:" in p][0]
+
+
+def test_reopen_after_default_branch_advances(tmp_path):
+    github = RepoGitHub()
+    client, pilot, codex = base_relay(tmp_path, github)
+    with client:
+        pid, project = create(client)
+        finish(client, pid, project)
+        old = project()["tasks"][0]
+        github.commits.append(("external", "develop", ["app/src/main/MainActivity.kt"]))
+
+        async def integrate(environment, session, model, prompt, remember):
+            if "developer agent" not in prompt:
+                return await FakeCodex.project_send(codex, environment, session, model, prompt, remember)
+            assert "--- app/src/main/MainActivity.kt" in prompt
+            return {"text": json.dumps({"summary": "Connect launcher", "edits": [
+                {"path": "app/src/main/MainActivity.kt", "old": "X", "new": "Launcher"}]}),
+                    "session": "22222222-2222-4222-8222-222222222223"}
+        codex.project_send = integrate
+        assert control(client, pid, action="reopen", task=old["id"]).status_code == 202
+        wait_for(lambda: project()["status"] == "done" and len(project()["builds"]) == 3)
+        fresh = project()["tasks"][0]
+        assert fresh["base"] != old["base"] and fresh["pr"] != old["pr"]
+        assert fresh["prior_attempts"][-1]["session"] == old["session"]
+        assert fresh["merged_prs"] == [old["pr"]]
+        assert project()["builds"][0]["verification"] == "ci_only"
+
+
+def test_legacy_retry_refreshes_base_but_never_silently_accepts_changed_ci(tmp_path):
+    import asyncio
+    import pytest
+
+    github = RepoGitHub()
+    client, pilot, codex = base_relay(tmp_path, github)
+    with client:
+        pid, project = create(client)
+        finish(client, pid, project)
+    data = pilot.load(pid)
+    task = data["tasks"][0]
+    task.update(base="1"*40, sha=None, pr=None, branch=None, status="todo")
+    data.update(status="running", workflow="b"*40)
+    turns = len(codex.prompts)
+    with pytest.raises(ValueError, match="workflow changed"):
+        asyncio.run(pilot.work(data, task))
+    asyncio.run(pilot.step_checking_repo(data))
+    gate = data["approvals"][-1]
+    assert gate["kind"] == "change_ci" and data["workflow"] == "b"*40
+    pilot.apply_decision(data, {"approval": gate["id"], "decision": "approve"})
+    asyncio.run(pilot.step_checking_repo(data))
+    asyncio.run(pilot.work(data, task))
+    assert data["status"] == "awaiting_approval" and data["approvals"][-1]["value"] == task["base"]
+    assert "context_files" not in task and len(codex.prompts) == turns

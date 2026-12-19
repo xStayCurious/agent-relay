@@ -1,5 +1,20 @@
 # Resume here
 
+## Stabilization checkpoint · feat/20-canonical-projects · PR #24
+
+Based on 1961656. See git log -1 for the current tip. server/autopilot.py now archives old attempt bindings
+on reopen, requests approval on changed unpublished bases or CI definitions, checks published PRs before
+correction, binds merge approval to build evidence, and consumes commands with state persistence. A stored
+publication can be reconciled without another provider turn. Independent ready tasks can pass a failure.
+Android CommandCenter and Diagnostics expose source lists, a restricted copy report and owner device checks.
+Focused server tests cover branch movement, correction and acceptance. Android CI and physical testing pending.
+
+Pegs and Jokers main 31e03ba still shows BuildInfoScreen. #15 added a controller. #16 uses build-type
+manifest overrides to launch a different activity because the worker lacked MainActivity. Inspect failing CI
+and adapt #3's entry point via the existing project only. No game writes, live provider calls or Pi changes.
+Next check CI, complete updates and run the phone acceptance steps below when available.
+
+
 ## Repository file eligibility hotfix · PR #24 (December 18, 2026)
 
 0.9.3 blocked Pegs and Jokers with "Expected a small regular source file". `readable()` offered executable files
@@ -19,7 +34,7 @@ Fix (backend only; the 0.9.3 APK is unchanged). Tested in `server/test_source_fi
 
 ## Repository context for agents · PR #24 (December 18, 2026)
 
-Pegs and Jokers `ab980d0` (PR #13) and `31e03ba` (PR #15) merged status documents as completed tasks. The relay
+Pegs and Jokers `ab980d0` (PR #13) and PR #14 merged status documents as completed tasks. The relay
 showed workers a ranked handful of files and a path list clipped to 2,500 characters, which hid `MainActivity.kt`,
 and workers could edit only shown files. The full design is in [docs/repository-context.md](docs/repository-context.md).
 

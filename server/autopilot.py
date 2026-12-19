@@ -780,6 +780,12 @@ class Control(Strict):
     autonomy: Literal["every_task", "milestones", "autonomous", "notify"] | None = None
 
 
+class Acceptance(Strict):
+    run: int = Field(gt=0)
+    attempt: int = Field(gt=0)
+    sha: str = Field(pattern=r"^[a-f0-9]{40}$")
+
+
 class Feedback(Strict):
     text: str = Field(min_length=1, max_length=2000)
     task: str | None = Field(None, pattern=r"^t\d{1,4}$")  # address this failed or pending task
@@ -863,7 +869,11 @@ class Autopilot:
                 if self.checks_blocked(project, db) or self.source_blocked(project):
                     unblocked.append(project)
                 self.diagnose_stored(project, db)
-                if project.get("flight") or any(t["status"] == "working" for t in project["tasks"]):
+                if (project["status"] == "running" and flight.get("operation") in {"publish edits", "verify push"}
+                        and flight.get("reply") and any(t["id"] == flight.get("task") and t.get("marker")
+                                                       and t.get("branch") == flight.get("branch") for t in project["tasks"])):
+                    project["reconcile"] = True  # replay verified publication, never the provider
+                elif project.get("flight") or any(t["status"] == "working" for t in project["tasks"]):
                     project.setdefault("frozen_from", project["status"])
                     project.update(status="uncertain", reason="Interrupted operation. Check Cloud and GitHub before starting any replacement.")
                 db.execute("UPDATE autopilot_projects SET data=? WHERE id=?", (json.dumps(project), project["id"]))
@@ -964,12 +974,14 @@ class Autopilot:
             raise HTTPException(404, "Unknown project")
         return json.loads(row[0])
 
-    def save(self, project):
+    def save(self, project, *, command=None):
         self.tick(project)
         project["updated"] = self.clock()
         with connect(self.path) as db:
             db.execute("INSERT OR REPLACE INTO autopilot_projects VALUES (?,?,?)",
                        (project["id"], json.dumps(project), project["updated"]))
+            if command is not None:
+                db.execute("DELETE FROM autopilot_commands WHERE id=?", (command,))
 
     def event(self, project, kind, text, *, task=None, role=None, severity=None, provider=None, agent=None):
         """Timeline entry: one-line summary plus optional technical detail, tagged by task, agent role and severity."""
@@ -1811,6 +1823,11 @@ class Autopilot:
             first = next(p for p in report["problems"] if p["blocking"])
             self.pause(project, f"Repository check failed at {first['operation']}: {first['message']} {first['fix']}", "blocked")
             return
+        if (project.get("repo_id", report["id"]) != report["id"]
+                or (project.get("base_branch") and project["base_branch"] != report["default_branch"])):
+            self.pause(project, "Repository identity or default branch changed. Restore the original repository "
+                                "or import the new target separately.", "blocked")
+            return
         project.update(repo_id=report["id"], base_branch=report["default_branch"], private=report["private"])
         for warning in report["warnings"]:
             self.event(project, "repo", warning)
@@ -1818,11 +1835,9 @@ class Autopilot:
         eligible = {w["path"] for w in report["workflows"] if w["eligible"]}
         if current and (current["path"] in eligible or current["source"].startswith("agentrelay")):
             # keep the gate already in use (a relay workflow GitHub may not list yet must still exist: 404 otherwise)
-            project["ci"] = current
-            project["workflow"] = await self.github.definition(repo, report["head"], current["path"])
+            candidate = current
         elif report["workflow"]:
-            project["ci"] = {"path": report["workflow"], "source": "existing", "artifact": None}
-            project["workflow"] = await self.github.definition(repo, report["head"], report["workflow"])
+            candidate = {"path": report["workflow"], "source": "existing", "artifact": None}
         else:
             suggestion = report["suggested_workflow"]
             if not self.pending(project, "add_workflow"):
@@ -1833,6 +1848,18 @@ class Autopilot:
             project["status"] = "awaiting_approval"
             self.save(project)
             return
+        definition = await self.github.definition(repo, report["head"], candidate["path"])
+        if project.get("workflow") and (project["workflow"] != definition or current != candidate):
+            for gate in project.get("approvals", []):
+                if gate["kind"] == "change_ci" and gate["status"] == "pending":
+                    gate["status"] = "expired"
+            self.approval(project, "change_ci", f"Review {repo}/{candidate['path']} at {report['head'][:12]} "
+                          f"on GitHub. Trust this changed workflow ({definition[:12]}) for future builds?",
+                          value={"ci": candidate, "workflow": definition})
+            project["status"] = "awaiting_approval"
+            self.save(project)
+            return
+        project.update(ci=candidate, workflow=definition)
         for item in project.get("approvals", []):
             if item["kind"] == "add_workflow" and item["status"] == "pending":
                 item["status"], item["decided"] = "expired", self.clock()
@@ -1842,6 +1869,8 @@ class Autopilot:
         self.save(project)
 
     def after_check(self, project):
+        if any(a["status"] == "pending" and a["kind"] != "environment" for a in project.get("approvals", [])):
+            return "awaiting_approval"
         if not project.get("plan"):
             return "interviewing"
         if any(a["kind"] == "use_repo" and a["status"] == "approved" for a in project.get("approvals", [])):
@@ -2065,6 +2094,10 @@ class Autopilot:
 
     def fail_task(self, project, task, reason=None):
         task["status"] = "failed"
+        if self.next_task(project) and not project.get("flight"):
+            self.event(project, "task", f"{task['id']} failed. Continuing independent work; Retry or Replan this task.")
+            self.save(project)
+            return
         project["blocked_task"] = task["id"]
         reason = reason or (task.get("last_failure") or {}).get("reason") or "see the task history"
         self.pause(project, f"{task['id']} {task['title']} failed: {reason}. Choose Retry, Skip, Replan or "
@@ -2091,7 +2124,7 @@ class Autopilot:
         else:
             task["status"] = "todo"
         task["attempts"], task["ci_attempts"], task["ci_since"] = 0, 0, self.clock()
-        task.pop("ci_counted", None)
+        # Retain the last counted run across owner retries of the same PR.
 
     @staticmethod
     def known(project, depends, default):
@@ -2301,6 +2334,54 @@ class Autopilot:
                 return
         await self.work(project, task)
 
+    def expire_task(self, project, task):
+        for a in project.get("approvals", []):
+            if a.get("task") == task["id"] and a["status"] in {"pending", "approved"}:
+                a.update(status="expired", expired_at=self.clock())
+
+    def fresh_attempt(self, project, task):
+        """Discard execution bindings together. Keep prior references, guidance, history and usage."""
+        self.expire_task(project, task)
+        fields = ("base", "previous", "marker", "branch", "sha", "pr", "session", "summary", "changed",
+                  "ci_counted", "reviewed", "run", "run_attempt", "artifacts", "ci_notes", "ci_since",
+                  "context_files", "requested_files", "context_hints", "context_rounds", "phase", "started", "revise", "auto_replanned", "docs_only")
+        task.setdefault("prior_attempts", []).append({k: task.pop(k) for k in fields if k in task})
+        task.update(status="todo", pr=None, sha=None, branch=None, session=None, summary="", docs_only=False,
+                    attempts=0, ci_attempts=0)
+
+    async def published_state(self, project, task):
+        """Never extend an unknown head or substitute CI from a different base."""
+        gh, repo = self.github, project["repository"]
+        await gh.identity(project)
+        main = project.get("base_branch") or "main"
+        pr = await gh.call("GET", f"/repos/{repo}/pulls/{task['pr']}")
+        if (pr["head"]["sha"] != task["sha"] or pr["head"]["ref"] != task["branch"]
+                or pr["base"]["ref"] != main or any(pr[k]["repo"]["id"] != project["repo_id"] for k in ("head", "base"))):
+            raise ValueError("PR identity or head changed. Inspect the PR on GitHub before replanning")
+        if pr.get("merged") is True:
+            self.merged(project, task)
+            if task.get("run") and self.manager_due(project, task):
+                await self.review_progress(project, task)
+            return False
+        base = await gh.head(repo, main)
+        if await gh.definition(repo, base, ci_of(project)["path"]) != project["workflow"]:
+            raise ValueError("CI workflow changed. Inspect the workflow on GitHub, then Re-check repository")
+        if pr["state"] == "closed":
+            self.expire_task(project, task)
+            self.approval(project, "restart_task", f"PR #{task['pr']} closed without merging. Restart "
+                          f"{task['id']} from {main}@{base[:12]} on a new branch? Reject to leave it failed.",
+                          task=task["id"], value=base)
+            project["status"] = "awaiting_approval"
+            self.save(project)
+            return False
+        if pr["state"] != "open" or pr["base"]["sha"] != base or task["base"] != base or pr.get("mergeable") is False:
+            reason = (f"PR #{task['pr']} conflicts or {main} moved. Inspect the diff. Close the unmerged PR "
+                      "on GitHub then Retry to approve a fresh branch, or Replan.")
+            self.record_failure(project, task, "conflict", reason)
+            self.fail_task(project, task, reason)
+            return False
+        return True
+
     async def work(self, project, task):
         gh, repo = self.github, project["repository"]
         if gh is None:
@@ -2310,8 +2391,25 @@ class Autopilot:
         main = project.get("base_branch") or "main"
         base = await gh.head(repo, main)
         definition = await gh.definition(repo, base, ci_of(project)["path"])
-        if base != task.get("base", base) or project.setdefault("workflow", definition) != definition:
-            raise ValueError("Base or workflow changed since the task was authorized")
+        if project.setdefault("workflow", definition) != definition:
+            raise ValueError("CI workflow changed. Inspect it on GitHub and tap Re-check repository")
+        if task.get("pr"):
+            if not await self.published_state(project, task):
+                return
+            if base != task["base"]:
+                return  # raced a ref update; read again at the next step
+        elif base != task.get("base", base):
+            if task.get("sha") or (task.get("branch") and project.get("delivery") == "push"):
+                raise ValueError("Base moved with a possibly published commit. Inspect the branch before replanning")
+            old = task["base"]
+            self.fresh_attempt(project, task)
+            task["base"] = base
+            self.event(project, "repo", f"{task['id']}: refreshing context from {main} {old[:12]} → {base[:12]}.")
+            self.approval(project, "start_task", f"Restart {task['id']} on changed {main}@{base[:12]}? "
+                          f"{task['title']}", task=task["id"], value=base)
+            project["status"] = "awaiting_approval"
+            self.save(project)
+            return
         previous = task["sha"] or base
         fixing = task["status"] == "fixing"
         if fixing and await gh.head(repo, task["branch"]) != previous:
@@ -2349,6 +2447,10 @@ class Autopilot:
             paths = self.readable(tree)
             limits = self.effective(project)["context"]
             rounds = limits["max_rounds"]
+            if any(p.endswith("AndroidManifest.xml") for p in paths):
+                prompt += ("For Android UI tasks trace the merged launcher manifests to the actual activity and "
+                           "navigation. Wire the feature into the running app, reuse existing code, and give concrete "
+                           "launch, interaction and expected-state checks in summary. Do not claim unrun tests. ")
             prompt += ("Ignore any default checkout. Do not push or use external tools: this relay is your only access "
                        "to the repository, and it can show you any file listed in the index below. "
                        + ("This is an implementation task: a change to documentation only is not accepted. " if expects_code(task) else "")
@@ -2366,7 +2468,7 @@ class Autopilot:
             if index:
                 prompt += f"Repository index at {previous[:12]} ({len(paths)} files):\n{index}\n"
             room = min(limits["max_source_chars"], PROMPT_LIMIT - len(prompt) - 4096)
-            shown = list(task.get("context_files") or []) if fixing else []
+            shown = []  # an earlier thread may have seen a different revision or provider
             for path in self.rank_sources(paths, tree, task):
                 if len([p for p in shown if p in paths]) >= limits["max_files"] or tree[path]["size"] > room or path in shown:
                     continue
@@ -2379,6 +2481,7 @@ class Autopilot:
                 room -= len(text) + len(path) + 6
                 shown.append(path)
             task["context_files"] = shown
+            task["requested_files"] = []
         task.update(branch=branch, marker=marker, previous=previous, base=base, status="working", started=self.clock())
         task["attempts"] += 1
         project["iterations"] += 1
@@ -2497,7 +2600,9 @@ class Autopilot:
         out, notes = [], []
         reads = [r for r in report.get("read") or [] if isinstance(r, str)][:20]
         for path in reads:
-            path = path.strip().lstrip("./")
+            path = path.strip().removeprefix("./")
+            if path in tree and path not in task.setdefault("requested_files", []):
+                task["requested_files"].append(path)
             if path not in tree:
                 notes.append(f"{path}: not in the repository")
             elif path not in paths:
@@ -2590,6 +2695,8 @@ class Autopilot:
                 if exc.status != 404:
                     raise
                 head = None
+            if fixing and not head:
+                raise ValueError("PR branch deleted during correction. Inspect GitHub before retrying")
             if head and head != previous:  # an earlier attempt's commit may already be there
                 commit = await gh.call("GET", f"/repos/{repo}/commits/{head}")
                 if task["marker"] not in commit["commit"]["message"].splitlines():
@@ -2629,7 +2736,11 @@ class Autopilot:
                 task["changed"] = sorted(changes)[:50]
                 await gh.identity(project)
                 if await gh.head(repo, main) != base:
-                    raise ValueError("Base moved during execution")
+                    project.pop("flight", None)  # no write on this branch
+                    task["status"] = "fixing" if fixing else "todo"
+                    self.event(project, "repo", f"{task['id']}: base moved before publication; discarded stale edits.")
+                    self.save(project)
+                    return
                 sha = await gh.commit_files(repo, branch, main, f"{task['title']}\n\n{task['marker']}",
                                             [{"path": p, "content": c, "mode": tree[p]["mode"] if p in tree else "100644"}
                                              for p, c in changes.items()], expected=previous)
@@ -2648,6 +2759,9 @@ class Autopilot:
         if task["pr"] is None:
             found = await gh.call("GET", f"/repos/{repo}/pulls?head={repo.split('/')[0]}:{quote(branch)}&state=open")
             if isinstance(found, list) and found:
+                if (len(found) != 1 or found[0]["head"]["sha"] != sha or found[0]["base"]["ref"] != main
+                        or found[0]["head"]["repo"]["id"] != project["repo_id"]):
+                    raise ValueError("Existing pull request does not match the task. Inspect it on GitHub")
                 task["pr"] = found[0]["number"]  # opened by an attempt whose answer was lost
             else:
                 closes = f"\n\nCloses #{task['issue']}" if task["issue"] else ""
@@ -2676,6 +2790,12 @@ class Autopilot:
         op = flight["operation"]
         if op in {"publish edits", "verify push"}:
             task = next(t for t in project["tasks"] if t["id"] == flight["task"])
+            await self.github.identity(project)
+            if not task.get("pr"):
+                prior = await self.github.call("GET", f"/repos/{project['repository']}/pulls?state=closed&head="
+                                               f"{project['repository'].split('/')[0]}:{quote(task['branch'])}")
+                if prior:
+                    raise ValueError("A previous PR on this branch closed. Inspect it before replacing this operation")
             project.pop("reconcile", None)
             await self.publish(project, task)
             self.event(project, "github", f"{task['id']}: reconciled the interrupted publication after reconnecting.")
@@ -2739,13 +2859,8 @@ class Autopilot:
         return changes
 
     async def follow_ci(self, project, task):
-        if task["status"] == "merging":
-            pr = await self.github.call("GET", f"/repos/{project['repository']}/pulls/{task['pr']}")
-            if pr.get("merged") is True and pr["head"]["sha"] == task["sha"]:
-                self.merged(project, task)  # an earlier merge request succeeded
-                if self.manager_due(project, task):
-                    await self.review_progress(project, task)
-                return
+        if not await self.published_state(project, task):
+            return
         run, artifacts = await self.github.evidence(project, task)
         if not run or (run["conclusion"] == "success" and not artifacts and ci_of(project).get("artifact")):
             if self.clock() - task["ci_since"] > 1800:
@@ -2754,7 +2869,12 @@ class Autopilot:
         if task["status"] == "merging":
             if (run["id"], run["run_attempt"], run["conclusion"], [a["id"] for a in artifacts]) != (
                     task["run"], task["run_attempt"], "success", task["artifacts"]):
-                raise ValueError("Build changed after verification")
+                task["status"] = "ci"
+                task.pop("reviewed", None)
+                self.expire_task(project, task)
+                self.event(project, "ci", f"{task['id']}: CI changed. Verifying the latest run before merging.")
+                self.save(project)
+                return
             await self.merge(project, task)
             return
         if run["conclusion"] == "success":
@@ -2788,22 +2908,29 @@ class Autopilot:
                  "sha": task["sha"], "pr": task["pr"], "at": self.clock(),
                  "artifacts": [{"name": a["name"], "size": a["size_in_bytes"], "url": f"{url}/artifacts/{a['id']}"}
                                for a in artifacts]}
-        project["builds"].insert(0, build)
+        build.update(attempt=task["run_attempt"], verification="ci_only")
+        project["builds"] = [build] + [b for b in project["builds"] if
+                                      (b.get("run"), b.get("attempt", 1)) != (build["run"], build["attempt"])]
         self.event(project, "build", f"{task['id']}: verified build for {task['sha']}")
         if project["autonomy"] == "every_task":
             task["status"] = "review"
-            self.approval(project, "merge", f"Merge PR #{task['pr']} at {task['sha']}?", task=task["id"])
+            self.approval(project, "merge", f"Merge PR #{task['pr']} at {task['sha']}? CI only.", task=task["id"], value=self.merge_key(task))
             project["status"] = "awaiting_approval"
         else:
             task["status"] = "merging"
         self.save(project)
 
+    @staticmethod
+    def merge_key(task):
+        return f"{task['pr']}:{task['base']}:{task['sha']}:{task['run']}:{task['run_attempt']}:{task['artifacts']}"
+
     async def merge(self, project, task):
         if project["autonomy"] == "every_task" and not any(
                 a["kind"] == "merge" and a["task"] == task["id"] and a["status"] == "approved"
+                and a.get("value") == self.merge_key(task)
                 for a in project["approvals"]):
             task["status"] = "review"
-            self.approval(project, "merge", f"Merge PR #{task['pr']} at {task['sha']}?", task=task["id"])
+            self.approval(project, "merge", f"Merge PR #{task['pr']} at {task['sha']}? CI only.", task=task["id"], value=self.merge_key(task))
             project["status"] = "awaiting_approval"
             self.save(project)
             return
@@ -2848,7 +2975,8 @@ class Autopilot:
             named = path in notes or path.rsplit("/", 1)[-1] in notes or path in (task.get("context_hints") or [])
             overlap = len(set(re.findall(r"[a-z0-9]{3,}", path.lower())) & words)
             entry = path.rsplit("/", 1)[-1].lower() in ENTRY_POINTS
-            return (not named, code and is_doc(path), -overlap - 2 * entry, tree[path]["size"])
+            launcher = path.endswith(("/MainActivity.kt", "/MainActivity.java", "/main/AndroidManifest.xml"))
+            return (not named, code and is_doc(path), not (code and launcher), -overlap - 2 * entry, tree[path]["size"])
         return sorted(paths, key=score)
 
     async def review(self, project, task):
@@ -3007,6 +3135,8 @@ class Autopilot:
                 raise HTTPException(409, "Only a completed task can be reopened")
         if kind == "control" and body["action"] == "replan" and project["status"] == "uncertain":
             raise HTTPException(409, "Inspect the interrupted operation, then choose Retry, Skip task or Stop.")
+        if kind == "acceptance" and not self.match_build(project, body):
+            raise HTTPException(409, "Build changed. Refresh before recording device acceptance.")
         if kind == "answers" and project["status"] != "answering":
             raise HTTPException(409, "The manager is not waiting for answers")
         if kind == "decision" and project["status"] != "awaiting_approval":
@@ -3037,7 +3167,8 @@ class Autopilot:
                 self.check(project, kind, json.loads(body))
                 getattr(self, "apply_" + kind)(project, json.loads(body))
                 project["retry_at"] = 0
-                self.save(project)
+                self.save(project, command=cid)
+                continue
             except HTTPException:
                 pass  # the project vanished or the command no longer applies
             except Exception as exc:
@@ -3064,6 +3195,12 @@ class Autopilot:
                 project["status"] = "creating_repo"
             else:
                 project["status"], project["reason"] = "stopped", "Repository creation was rejected."
+        elif item["kind"] == "change_ci":
+            if approve:
+                project.update(item["value"])
+                project["status"] = "checking_repo"
+            else:
+                self.pause(project, "Workflow declined. Restore it and Re-check repository.", "blocked")
         elif item["kind"] == "add_workflow":
             if approve:
                 project["status"] = "adding_ci"
@@ -3075,6 +3212,14 @@ class Autopilot:
                 self.ready(project)
             else:
                 self.pause(project, "Repository work rejected.", "stopped")
+        elif item["kind"] == "restart_task" and task is not None:
+            if approve:
+                self.fresh_attempt(project, task)
+                task["base"] = item["value"]
+                project["status"] = "running"
+            else:
+                project["status"] = "running"
+                self.fail_task(project, task, "Fresh branch declined")
         elif item["kind"] == "start_task" and task is not None:
             if not approve:
                 task["status"] = "skipped"
@@ -3135,7 +3280,9 @@ class Autopilot:
             self.event(project, "repo", "Repository re-check requested by the owner.")
         elif action == "resume" and project["status"] in {"paused", "blocked", "done", "stopped"}:
             target = project.get("resume_to") or "running"
-            if project.get("repository") and ci_of(project) is None:
+            if any(a["status"] == "pending" and a["kind"] != "environment" for a in project["approvals"]):
+                target = "awaiting_approval"
+            elif project.get("repository") and ci_of(project) is None:
                 target = "checking_repo"
             elif not project.get("plan"):
                 target = "interviewing"
@@ -3147,9 +3294,11 @@ class Autopilot:
                 target = "needs_environment"
             elif target not in {"running", "awaiting_approval", "answering", "planning", "interviewing", "checking_repo"}:
                 target = "running"
-            for t in project["tasks"]:
-                if t["status"] == "failed":
-                    self.revive(t)  # with its failure history, so the next attempt is diagnosed, not repeated
+            if not self.next_task(project) and target == "running":
+                failed = next((t for t in project["tasks"] if t["status"] == "failed"
+                               and t["id"] == project.get("blocked_task")), None)
+                if failed:
+                    self.revive(failed)
             project.pop("blocked_task", None)
             project["status"], project["reason"], project["resume_to"], project["error"] = target, "", None, ""
             for hold in (project.pop("model_holds", None) or {}).values():
@@ -3186,10 +3335,8 @@ class Autopilot:
                 if task.get("docs_only") else f"reopened by the owner after PR #{task.get('pr')} was merged")
         self.record_failure(project, task, "docs_only" if task.get("docs_only") else "reopened", what)
         task.setdefault("merged_prs", []).append(task.get("pr"))
-        task.update(status="todo", pr=None, sha=None, branch=None, session=None, summary="", feedback=True,
-                    attempts=0, ci_attempts=0, docs_only=False, kind=task.get("kind") or ("code" if expects_code(task) else "docs"))
-        for key in ("ci_counted", "reviewed", "run", "run_attempt", "artifacts", "changed", "auto_replanned"):
-            task.pop(key, None)
+        self.fresh_attempt(project, task)
+        task.update(feedback=True, kind=task.get("kind") or ("code" if expects_code(task) else "docs"))
         self.event(project, "task", f"{tid}: {what}. It runs again next, with the full repository available.")
         self.continue_after_owner(project)
 
@@ -3259,6 +3406,19 @@ class Autopilot:
         old = project.get("name") or project["title"]
         project["name"] = project["title"] = body["name"]
         self.event(project, "rename", f"Renamed from {old} to {body['name']}.")
+
+    @staticmethod
+    def match_build(project, body):
+        return next((b for b in project.get("builds", []) if b.get("run") == body["run"]
+                     and b.get("attempt") == body["attempt"] and b.get("sha") == body["sha"]
+                     and b.get("artifacts")), None)
+
+    def apply_acceptance(self, project, body):
+        build = self.match_build(project, body)
+        if not build.get("owner_accepted_at"):
+            build["owner_accepted_at"] = self.clock()
+            self.event(project, "build", f"{build['task']}: owner confirmed functional checks on build "
+                                         f"{build['run']} attempt {build['attempt']} at {build['sha'][:12]}.")
 
     def apply_feedback(self, project, body):
         """Owner feedback runs before the ordinary backlog at the next safe boundary. Aimed at a task, it either
@@ -3605,6 +3765,8 @@ class Autopilot:
                           for at, kind, text, task, role, severity, detail, provider, agent in db.execute(
                     "SELECT at,kind,text,task,role,severity,detail,provider,agent FROM autopilot_events WHERE project=? "
                     "ORDER BY at DESC LIMIT 300", (pid,))]
+            if project.get("flight"):
+                project["flight"].pop("reply", None)  # recovery payload stays on the server
             return project | {"events": events, "effective": self.effective(project), "activity": self.activity(project),
                               "timing": self.time_view(project), "next": self.upcoming(project)}
 
@@ -3644,6 +3806,10 @@ class Autopilot:
         async def control(pid: str, http: Request):
             body = await parse(http, Control)
             return queue(pid, "control", body.model_dump(exclude_unset=True))
+
+        @router.post("/{pid}/acceptance", status_code=202)
+        async def acceptance(pid: str, http: Request):
+            return queue(pid, "acceptance", (await parse(http, Acceptance)).model_dump())
 
         @router.post("/{pid}/feedback", status_code=202)
         async def feedback(pid: str, http: Request):

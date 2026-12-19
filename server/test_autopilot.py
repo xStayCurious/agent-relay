@@ -153,6 +153,13 @@ def test_autopilot_runs_idea_to_merged_build_with_owner_gates(tmp_path):
         assert final["builds"][0]["artifacts"][0]["url"].endswith("/artifacts/9")
         assert all("../escape" not in paths for _, _, paths in github.commits)
         assert final["iterations"] == 3  # two tasks plus one CI fix, within the limit
+        build = final["builds"][0]
+        check = {k: build[k] for k in ("run", "attempt", "sha")}
+        url = f"/projects/{pid}/acceptance"
+        assert client.post(url, headers=AUTH, json=check).status_code == 403
+        assert client.post(url, headers=OWNER_AUTH, json=check | {"attempt": 99}).status_code == 409
+        assert client.post(url, headers=OWNER_AUTH, json=check).status_code == 202
+        wait_for(lambda: project()["builds"][0].get("owner_accepted_at"))
 
 
 def test_autopilot_pause_is_applied_between_steps_and_limits_stop_work(tmp_path):
