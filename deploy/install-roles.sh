@@ -17,7 +17,7 @@ done
 install -d -o root -g root -m 0755 /opt/agentrelay /opt/agentrelay/server /etc/agentrelay
 python3 -m venv /opt/agentrelay/venv
 /opt/agentrelay/venv/bin/python -m pip install --requirement server/requirements-runtime.txt
-install -o root -g root -m 0644 server/{role_ipc,codex_cli,dispatch_contract,dispatch,owner_actions,manager,projects,claude_trigger,github_dispatch,github_evidence,direct}.py /opt/agentrelay/server/
+install -o root -g root -m 0644 server/{role_ipc,codex_cli,claude_local,dispatch_contract,dispatch,owner_actions,manager,projects,claude_trigger,github_dispatch,github_evidence,direct}.py /opt/agentrelay/server/
 for entry in manager:10002 codex:10003 dispatch:10004 claude:10005; do
     role=${entry%:*}
     uid=${entry#*:}

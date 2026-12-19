@@ -5,6 +5,7 @@
 !dispatch.py
 !dispatch_contract.py
 !codex_cli.py
+!claude_local.py
 !manager.py
 !github_evidence.py
 !owner_actions.py
@@ -13,3 +14,5 @@
 !runtime.py
 !simulation.py
 !direct.py
+!autopilot.py
+!repo_check.py

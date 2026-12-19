@@ -61,7 +61,6 @@ internal class WorkspaceModel(app: Context, private val scope: CoroutineScope) {
     private val saved = store.load()
     private val hidden = saved.hidden.toMutableSet()
     private val tracking = HashSet<String>()
-
     private val discoveryStore = DiscoveryStore(app)
     private val discoveryCache = discoveryStore.load()
 
@@ -76,6 +75,26 @@ internal class WorkspaceModel(app: Context, private val scope: CoroutineScope) {
     var verifiedModels by mutableStateOf(discoveryCache.verified)
         private set
 
+    /** Project-agent model catalogs from the relay, one per provider, never mixed. */
+    val providerCatalogs = mutableStateMapOf<String, JSONObject>()
+    val providerCatalogErrors = mutableStateMapOf<String, String>()
+
+    suspend fun loadProviderCatalog(provider: String, refresh: Boolean = false) {
+        try {
+            providerCatalogs[provider] = projects("/providers/$provider/models" + if (refresh) "?refresh=true" else "", null, "GET")
+            providerCatalogErrors.remove(provider)
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            providerCatalogErrors[provider] = if (e is RelayHttpError && (e.status == 404 || e.status == 405))
+                "This relay does not serve per-provider model lists yet; update the relay." else describe(e)
+        }
+    }
+
+    /** Owner tier tag for a model; the relay answers with the updated catalog. */
+    suspend fun tagModel(provider: String, id: String, tier: String?) {
+        providerCatalogs[provider] = projects("/providers/$provider/tags", JSONObject().put("model", id).put("tier", tier ?: JSONObject.NULL))
+    }
+
     /** Local Codex thread whose read-only history is open. */
     var viewing by mutableStateOf<Discovered?>(null)
     private var catalogRequested = false
@@ -83,6 +102,7 @@ internal class WorkspaceModel(app: Context, private val scope: CoroutineScope) {
     var conn by mutableStateOf(Connection())
     var credentialsProblem by mutableStateOf(false)
     var theme by mutableStateOf(prefs.getString("theme", "system") ?: "system")
+    var density by mutableStateOf(prefs.getString("density", "compact") ?: "compact")
     var profiles by mutableStateOf<List<ProfileInfo>>(emptyList())
     var providers by mutableStateOf<List<String>>(emptyList())
     var convos by mutableStateOf(saved.convos)
@@ -112,6 +132,10 @@ internal class WorkspaceModel(app: Context, private val scope: CoroutineScope) {
 
     private suspend fun api(path: String, body: JSONObject? = null): JSONObject =
         request(URI("https://${conn.host}/direct/$path"), conn.relayKey, body?.toString(), conn.ownerKey)
+
+    /** Projects autopilot API on the same relay (owner-authorized). */
+    suspend fun projects(path: String = "", body: JSONObject? = null, method: String = "POST"): JSONObject =
+        request(URI("https://${conn.host}/projects$path"), conn.relayKey, body?.toString(), conn.ownerKey, method)
 
     suspend fun load() {
         val r = api("profiles")
@@ -173,6 +197,11 @@ internal class WorkspaceModel(app: Context, private val scope: CoroutineScope) {
     fun chooseTheme(value: String) {
         theme = value
         prefs.edit().putString("theme", value).apply()
+    }
+
+    fun chooseDensity(value: String) {
+        density = value
+        prefs.edit().putString("density", value).apply()
     }
 
     // ---- profiles -----------------------------------------------------------------------
@@ -527,7 +556,9 @@ internal class WorkspaceModel(app: Context, private val scope: CoroutineScope) {
                 val arr = r.optJSONArray("models") ?: JSONArray()
                 for (i in 0 until arr.length()) {
                     val o = arr.getJSONObject(i)
-                    if (o.str("id").isNotBlank()) all.add(CatalogModel(o.str("id"), o.str("title"), o.str("description"), o.optBoolean("is_default")))
+                    if (o.str("id").isNotBlank()) all.add(CatalogModel(o.str("id"), o.str("title"), o.str("description"), o.optBoolean("is_default"),
+                        o.optJSONArray("efforts").let { e -> if (e == null) emptyList() else (0 until e.length()).map { e.optString(it) } },
+                        o.strOrNull("default_effort")))
                 }
                 cursor = r.strOrNull("next_cursor")
             } while (cursor != null && ++pages < 10)

@@ -8,18 +8,19 @@ import re
 import socket
 import struct
 import sys
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 
 from codex_cli import (CLIError, LOCAL_SOURCES, CodexCLI, CodexCloud, DirectProblem,
                        diagnostic_hints, direct_reason, thread_id)
 from direct import OPTION, clean_text, session_reference
+from claude_local import discover_models, project_turn
 from dispatch_contract import (safe_approved_text, ExternalRef, NotSubmitted, Reconciliation, ReconciliationStatus,
                                SubmissionUncertain, validate_reference)
 from manager import CodexManager, Plan
 from owner_actions import decode_spec
 
-MAX_FRAME = 512 * 1024
+MAX_FRAME = 1024 * 1024
 LOG = logging.getLogger(__name__)
 
 
@@ -28,7 +29,7 @@ def frame(data):
 
 
 async def exchange(path, request, on_reference=lambda ref: None):
-    async with asyncio.timeout(245):
+    async with asyncio.timeout(1860 if request.get("method") == "project_send" else 245):
         reader, writer = await asyncio.open_unix_connection(path, limit=MAX_FRAME)
         try:
             encoded = frame(request)
@@ -118,6 +119,12 @@ class DirectClient:
             return await exchange(self.path, {"method": "direct_discover", "operation": operation,
                                               "cursor": cursor, "query": query, "thread": thread})
 
+    async def project_send(self, environment, session, model, prompt, remember, effort=None):
+        request = {"method": "project_send", "environment": environment, "session": session, "model": model, "prompt": prompt}
+        if effort is not None:
+            request["effort"] = effort
+        return await exchange(self.path, request, on_reference=lambda ref: remember(ref.identifier))
+
     async def send(self, environment, session, model, prompt, remember):
         return await exchange(self.path, {"method": "direct_send", "environment": environment,
                                           "session": session, "model": model, "prompt": prompt},
@@ -160,11 +167,16 @@ async def discover_codex(cli, data):
         result = await cli.read_app_server("model/list", {"limit": 20, "cursor": cursor, "includeHidden": False})
         rows = [
             {"id": entry["model"], "title": discovery_text(entry.get("displayName"), 160),
-             "description": discovery_text(entry.get("description"), 240), "is_default": entry.get("isDefault") is True}
+             "description": discovery_text(entry.get("description"), 240), "is_default": entry.get("isDefault") is True,
+             "efforts": [e["reasoningEffort"] for e in entry.get("supportedReasoningEfforts") or []
+                         if isinstance(e, dict) and e.get("reasoningEffort") in EFFORTS],
+             "default_effort": entry.get("defaultReasoningEffort") if entry.get("defaultReasoningEffort") in EFFORTS else None}
             for entry in result["data"]
             if isinstance(entry.get("model"), str) and OPTION.fullmatch(entry["model"]) and not entry.get("hidden")
         ]
         key = "models"
+    elif operation == "limits":
+        return {"limits": rate_limits(await cli.read_app_server("account/rateLimits/read", None)), "next_cursor": None}
     elif operation == "history":
         identifier = thread_id(data.get("thread"))
         result = await cli.read_app_server("thread/items/list", {
@@ -190,6 +202,44 @@ async def discover_codex(cli, data):
     if next_cursor is not None and (not safe_approved_text(next_cursor) or not 1 <= len(next_cursor) <= 2048):
         raise CLIError("App-server returned an invalid discovery cursor")
     return {key: rows, "next_cursor": next_cursor}
+
+
+EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh")
+
+
+def rate_limits(result):
+    """Reduce account/rateLimits/read to the usage windows the owner can act on."""
+    def snapshot(value):
+        if not isinstance(value, dict):
+            return None
+        windows = []
+        for name in ("primary", "secondary"):
+            w = value.get(name)
+            if isinstance(w, dict) and isinstance(w.get("usedPercent"), int):
+                windows.append({"window": name, "used_percent": max(0, min(w["usedPercent"], 1000)),
+                                "window_minutes": w.get("windowDurationMins") if isinstance(w.get("windowDurationMins"), int) else None,
+                                "resets_at": w.get("resetsAt") if isinstance(w.get("resetsAt"), int) else None})
+        credits = value.get("credits") if isinstance(value.get("credits"), dict) else {}
+        return {"name": discovery_text(value.get("limitName") or value.get("limitId"), 80),
+                "plan": discovery_text(value.get("planType"), 40),
+                "reached": discovery_text(value.get("rateLimitReachedType"), 60),
+                "windows": windows,
+                "credits": {"has_credits": credits.get("hasCredits") is True, "unlimited": credits.get("unlimited") is True,
+                            "balance": discovery_text(credits.get("balance"), 32)} if credits else None}
+    if not isinstance(result, dict):
+        raise CLIError("App-server returned no rate limits")
+    others = result.get("rateLimitsByLimitId") if isinstance(result.get("rateLimitsByLimitId"), dict) else {}
+    primary = snapshot(result.get("rateLimits"))
+    seen, by_limit = [primary] if primary else [], []
+    for _, value in sorted(others.items())[:8]:
+        item = snapshot(value)
+        # The by-ID map repeats the primary limit; keep each distinct limit once.
+        if item and not any((item["name"] and item["name"] == s["name"]) or (item["windows"] == s["windows"] and item["windows"]) for s in seen):
+            seen.append(item)
+            by_limit.append(item)
+    return {"primary": primary,
+            "by_limit": by_limit,
+            "usage_allowed": result.get("ordinaryUsageAllowed") if isinstance(result.get("ordinaryUsageAllowed"), bool) else None}
 
 
 async def check_direct_account(role, cli):
@@ -279,11 +329,13 @@ def service(role, config):
         cloud = CodexCloud(cli, {int(repo): env for repo, env in config.get("environments", {}).items()})
     lock = asyncio.Lock()
     discovery_lock = asyncio.Lock()
+    project_lock = asyncio.Lock()
+    sessions = set()
 
     async def handle(reader, writer):
         client = writer.get_extra_info("socket")
         _, uid, _ = struct.unpack("3i", client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
-        method = None
+        method = claimed = None
         try:
             if uid != relay_uid:
                 raise NotSubmitted("Role peer is unauthorized")
@@ -294,16 +346,25 @@ def service(role, config):
                 writer.write(frame({"value": {"role": role, "uid": os.geteuid(), "relay_uid": relay_uid,
                                               "enabled": enabled}}))
                 return
+            if method == "direct_discover" and role == "claude" and data.get("operation") == "models":
+                if not enabled or config.get("enable_direct") is not True or discovery_lock.locked():
+                    raise NotSubmitted("Discovery role is unavailable")
+                async with discovery_lock, asyncio.timeout(24):
+                    await check_direct_account("claude", cli)
+                    writer.write(frame({"value": await discover_models(replace(cli, timeout=20))}))
+                return
             if method == "direct_discover" and role == "codex":
                 if not enabled or config.get("enable_direct") is not True or lock.locked() or discovery_lock.locked():
                     raise NotSubmitted("Discovery role is unavailable")
                 async with discovery_lock, asyncio.timeout(24):
                     writer.write(frame({"value": await discover_codex(cli, data)}))
                 return
-            if lock.locked() or not enabled:
+            project = method == "project_send" and role in {"codex", "claude"}
+            lane = project_lock if project else lock
+            if lane.locked() or not enabled:
                 raise NotSubmitted("Role is unavailable")
-            async with lock, asyncio.timeout(240):
-                if method in {"direct_check", "direct_send"} and role in {"codex", "claude"}:
+            async with lane, asyncio.timeout(1840 if project else 240):
+                if project or (method in {"direct_check", "direct_send"} and role in {"codex", "claude"}):
                     if config.get("enable_direct") is not True:
                         raise NotSubmitted("Direct role is disabled")
                     if method == "direct_check":
@@ -311,15 +372,34 @@ def service(role, config):
                         value = {"status": "signed_in"}
                     else:
                         prompt = data.get("prompt")
-                        if not safe_approved_text(prompt) or not prompt.strip() or len(prompt) > 4000:
+                        if not safe_approved_text(prompt) or not prompt.strip() or len(prompt) > (32768 if project else 4000):
                             raise NotSubmitted("Invalid prompt")
+                        if role == "claude" and project:
+                            await check_direct_account("claude", cli)
+                            value = await project_turn(replace(cli, timeout=1800), data.get("session"),
+                                                       data.get("model"), data.get("effort"), prompt)
+                            writer.write(frame({"value": value}))
+                            return
                         session = session_reference(role, data.get("session"))
                         if role == "claude":
                             value = await send_claude(cli, session, prompt)
                         else:
-                            value = await cloud.direct(
+                            if session:
+                                if session in sessions:
+                                    raise NotSubmitted("Conversation is busy")
+                                claimed = session
+                                sessions.add(session)
+
+                            def observed(ref):
+                                nonlocal claimed
+                                claimed = ref.identifier
+                                sessions.add(claimed)
+                                writer.write(frame({"reference": asdict(ref)}))
+
+                            worker = CodexCloud(replace(cli, timeout=1800), {}) if project else cloud
+                            value = await worker.direct(
                                 data.get("environment"), session, data.get("model"), prompt,
-                                lambda ref: writer.write(frame({"reference": asdict(ref)})),
+                                observed, project=project,
                             )
                 elif role == "manager" and method == "propose":
                     from types import SimpleNamespace
@@ -361,6 +441,7 @@ def service(role, config):
                 LOG.warning("Codex Direct role IPC failure exception=%s", type(exc).__name__)
             writer.write(frame({"error": "uncertain"}))
         finally:
+            sessions.discard(claimed)
             try:
                 await writer.drain()
             except OSError:

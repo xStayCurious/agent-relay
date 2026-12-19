@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from direct import Direct, load_profiles
 from dispatch_contract import is_sha, safe_approved_text, safe_path, valid_branch
+from autopilot import Autopilot, github_from_token
 from github_evidence import GitHubReader, is_installation_token
 from manager import ProjectPolicy
 from projects import canonical_project
@@ -147,7 +148,10 @@ def options(env=None):
         if not providers <= uids.keys():
             raise ValueError("Choose codex and/or claude as Direct provider roles")
         paths, probes = role_wiring(providers, {provider: uids[provider] for provider in providers})
-        kwargs.update(direct=Direct(path, profiles, {name: DirectClient(sock) for name, sock in paths.items()}),
+        clients = {name: DirectClient(sock) for name, sock in paths.items()}
+        token = credential(env, "RELAY_PROJECTS_GITHUB_TOKEN", file_only=True)
+        kwargs["autopilot"] = Autopilot(path, clients.get("codex"), github_from_token(token), claude=clients.get("claude"))
+        kwargs.update(direct=Direct(path, profiles, clients),
                       probes=probes)
         return path, key, kwargs
     policies = load_registry(env["RELAY_PROJECTS_FILE"])

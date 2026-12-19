@@ -299,7 +299,7 @@ def test_cli_timeout_and_output_limits(tmp_path):
     with pytest.raises(CLIError):
         asyncio.run(fake_cli(tmp_path, "time.sleep(30)\n", timeout=0.1).run(("exec",)))
     with pytest.raises(CLIError, match="limit"):
-        asyncio.run(fake_cli(tmp_path, "for _ in range(200): print('x' * 8192)\n").run(("exec",)))
+        asyncio.run(fake_cli(tmp_path, "for _ in range(600): print('x' * 8192)\n").run(("exec",)))
 
 
 def test_policy_change_blocks_an_approved_dispatch(tmp_path):

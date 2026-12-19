@@ -1,0 +1,168 @@
+name: Android release
+# Builds, signs and publishes a permanently signed APK as a GitHub Release tagged android-b<versionCode>.
+# Signing runs only in the android-release environment, which the owner restricts to protected branches and guards
+# with a required reviewer; agent branches and pull requests can never reach its secrets.
+# A release starts from a commit that changes android/release/VERSION on an allowed branch (manual runs need the
+# workflow on the default branch, which it reaches only when the owner merges), or from a manual run there.
+on:
+  push:
+    branches: [main, feat/20-canonical-projects]
+    paths: [android/release/VERSION]
+  workflow_dispatch:
+    inputs:
+      version_name:
+        description: Version shown to users (major.minor.patch)
+        required: false
+permissions:
+  contents: read
+concurrency:
+  group: android-release
+  cancel-in-progress: false
+env:
+  BUILD_TOOLS: 35.0.0
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    outputs:
+      version_code: ${{ steps.version.outputs.code }}
+      version_name: ${{ steps.version.outputs.name }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Next version code
+        id: version
+        env:
+          INPUT: ${{ inputs.version_name }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          NAME=${INPUT:-$(tr -d ' \r\n' < android/release/VERSION)}
+          [[ "$NAME" =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]] || { echo "::error::version_name must look like 1.2.3"; exit 1; }
+          last=$(git tag --list 'android-b*' | sed 's/^android-b//' | grep -E '^[0-9]+$' | sort -n | tail -1 || true)
+          code=$(( ${last:-99} + 1 ))
+          if gh release list --limit 200 --json name --jq '.[].name' | grep -qF "AgentRelay Android $NAME ("; then
+            echo "::error::$NAME was already released; raise android/release/VERSION"; exit 1
+          fi
+          echo "Version $NAME, code $code (previous release: ${last:-none})"
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "name=$NAME" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - run: $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "platforms;android-35" "build-tools;$BUILD_TOOLS"
+      - uses: gradle/actions/setup-gradle@v5
+        with:
+          gradle-version: '8.9'
+      - name: Build unsigned release APK
+        env:
+          CODE: ${{ steps.version.outputs.code }}
+          NAME: ${{ steps.version.outputs.name }}
+        run: gradle -p android :app:assembleRelease -Pagentrelay.versionCode="$CODE" -Pagentrelay.versionName="$NAME" --max-workers=2
+      - uses: actions/upload-artifact@v6
+        with:
+          name: unsigned
+          path: android/app/build/outputs/apk/release/app-release-unsigned.apk
+          if-no-files-found: error
+          retention-days: 3
+
+  sign:
+    needs: build
+    runs-on: ubuntu-24.04
+    environment: android-release
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          sparse-checkout: android/release
+      - uses: actions/download-artifact@v5
+        with:
+          name: unsigned
+          path: unsigned
+      - run: $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "build-tools;$BUILD_TOOLS"
+      - name: Sign and verify
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          EXPECTED_CERT_SHA256: ${{ vars.ANDROID_CERT_SHA256 }}
+          EXPECTED_VERSION_CODE: ${{ needs.build.outputs.version_code }}
+        run: |
+          export ANDROID_BUILD_TOOLS="$ANDROID_HOME/build-tools/$BUILD_TOOLS"
+          [ -n "$KEYSTORE_B64" ] && [ -n "$EXPECTED_CERT_SHA256" ] \
+            || { echo "::error::Set the android-release secrets and the ANDROID_CERT_SHA256 variable (docs/android-signing.md)"; exit 1; }
+          export ANDROID_KEYSTORE="$RUNNER_TEMP/release.keystore"
+          trap 'shred -u "$ANDROID_KEYSTORE" 2>/dev/null || rm -f "$ANDROID_KEYSTORE"' EXIT
+          (umask 077; printf '%s' "$KEYSTORE_B64" | base64 -d > "$ANDROID_KEYSTORE")
+          mkdir signed
+          android/release/sign.sh unsigned/app-release-unsigned.apk signed/AgentRelay.apk | tee signed/identity.json
+      - uses: actions/upload-artifact@v6
+        with:
+          name: signed
+          path: signed/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: [build, sign]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      CODE: ${{ needs.build.outputs.version_code }}
+      NAME: ${{ needs.build.outputs.version_name }}
+      EXPECTED_CERT_SHA256: ${{ vars.ANDROID_CERT_SHA256 }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@v5
+        with:
+          name: signed
+          path: signed
+      - run: $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "build-tools;$BUILD_TOOLS"
+      - name: Verify against the pin and the previous release
+        run: |
+          export ANDROID_BUILD_TOOLS="$ANDROID_HOME/build-tools/$BUILD_TOOLS"
+          apk="AgentRelay-$NAME-b$CODE.apk"
+          mv signed/AgentRelay.apk "$apk"
+          EXPECTED_VERSION_CODE=$CODE android/release/verify.sh "$apk" > identity.json
+          git fetch --tags --force origin
+          if git rev-parse -q --verify "refs/tags/android-b$CODE" >/dev/null; then
+            echo "::error::android-b$CODE already exists"; exit 1
+          fi
+          previous=$(git tag --list 'android-b*' | sed 's/^android-b//' | grep -E '^[0-9]+$' | sort -n | tail -1 || true)
+          continuity='{"previous": null}'
+          if [ -n "$previous" ]; then
+            mkdir prev
+            gh release download "android-b$previous" --pattern '*.apk' --dir prev
+            continuity=$(android/release/compare.sh prev/*.apk "$apk" | jq '{previous: .old_version_code, compatible}')
+          fi
+          jq -n --argjson id "$(cat identity.json)" --argjson c "$continuity" --arg commit "$GITHUB_SHA" \
+            --arg ref "$GITHUB_REF_NAME" --arg run "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            --arg file "$apk" '$id + {component: "android", file: $file, commit: $commit, ref: $ref, run: $run,
+            schema: 1, continuity: $c}' > release.json
+          sha256sum "$apk" > SHA256SUMS
+          cat release.json
+          {
+            echo "AgentRelay Android $NAME (version code $CODE), built from \`$GITHUB_SHA\` on \`$GITHUB_REF_NAME\`."
+            echo
+            echo "- Application ID: \`$(jq -r .package release.json)\`"
+            echo "- Signing certificate SHA-256: \`$(jq -r .cert_sha256 release.json)\`"
+            echo "- APK SHA-256: \`$(jq -r .apk_sha256 release.json)\`"
+            if [ -n "$previous" ]; then
+              echo "- Installs over android-b$previous: same certificate, higher version code (checked)."
+            fi
+            echo
+            echo "Before installing, check that the certificate matches the one you pinned (docs/android-signing.md)."
+          } > notes.md
+      - name: Publish release
+        run: |
+          gh release create "android-b$CODE" "AgentRelay-$NAME-b$CODE.apk" release.json SHA256SUMS \
+            --target "$GITHUB_SHA" --title "AgentRelay Android $NAME (build $CODE)" --notes-file notes.md

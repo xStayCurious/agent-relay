@@ -16,8 +16,8 @@ from uuid import UUID
 from dispatch_contract import (ExternalRef, NotSubmitted, Reconciliation, ReconciliationStatus,
                                validate_spec)
 
-MAX_OUTPUT = 512 * 1024
-MAX_LINE = 64 * 1024
+MAX_OUTPUT = 4 * 1024 * 1024
+MAX_LINE = 1024 * 1024
 MAX_STDERR = 16 * 1024
 VERSION = "codex-cli 0.177.4"
 LOCAL_SOURCES = ("cli", "vscode", "exec", "appServer")
@@ -125,6 +125,13 @@ class CodexCLI:
         if mode != "chatgpt":
             raise CLIError("Only official local ChatGPT sign-in is supported")
 
+    def environment(self):
+        env = {"HOME": str(self.home), "CODEX_HOME": str(self.home / ".codex"), "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}
+        if self.executable.name == "claude":
+            # A root-owned pinned binary must not try to update itself; skip telemetry and error reporting.
+            env |= {"DISABLE_AUTOUPDATER": "1", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"}
+        return env
+
     async def run(self, args, *, prompt=None, on_event=None, include_stderr=False, preflight=False,
                   allow_failure=False, stdio_rpc=None):
         if not self.enabled:
@@ -132,7 +139,7 @@ class CodexCLI:
         self.validate_boundary()
         if not all(path.is_absolute() for path in (self.executable, self.home, self.cwd)):
             raise CLIError("CLI paths must be absolute")
-        if not 0 < self.timeout <= 120:
+        if not 0 < self.timeout <= 1800:
             raise CLIError("Invalid CLI timeout")
         # A dedicated CLI home and fixed environment exclude the relay key, other
         # provider homes, GitHub access and inference API credentials.
@@ -154,8 +161,7 @@ class CodexCLI:
             async with asyncio.timeout(min(self.timeout, 10) if preflight else self.timeout):
                 process = await asyncio.create_subprocess_exec(
                     self.executable, *args, cwd=self.cwd, start_new_session=True,
-                    env={"HOME": str(self.home), "CODEX_HOME": str(self.home / ".codex"),
-                         "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
+                    env=self.environment(),
                     stdin=asyncio.subprocess.PIPE if prompt is not None or stdio_rpc else asyncio.subprocess.DEVNULL,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.STDOUT if include_stderr else asyncio.subprocess.PIPE,
@@ -229,7 +235,7 @@ class CodexCLI:
     async def read_app_server(self, method, params, *, local_thread=None):
         # The installed stdio app server has the local store and model catalog.
         # Its native Cloud client is available through interactive CLI modes only.
-        if method not in {"thread/list", "thread/items/list", "model/list"}:
+        if method not in {"thread/list", "thread/items/list", "model/list", "account/rateLimits/read"}:
             raise CLIError("Unsupported app-server read")
         if method == "thread/items/list" and (not local_thread or params.get("threadId") != local_thread):
             raise CLIError("Local history requires an account-scoped thread check")
@@ -343,7 +349,7 @@ class CodexCloud:
             raise CLIError("Cloud did not report a thread reference")
         return reference
 
-    async def direct(self, environment, session, model, prompt, remember):
+    async def direct(self, environment, session, model, prompt, remember, *, project=False):
         try:
             if not session and environment and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", environment):
                 raise CLIError("Invalid saved environment")
@@ -365,11 +371,12 @@ class CodexCloud:
             if model:
                 args += ["--model", model]
         reference, reply, completed, problem = None, None, False, None
+        usage, rerouted = None, None
         event_stage = "no-events"
         event_hints = "none"
 
         def receive(event):
-            nonlocal reference, reply, completed, problem, event_stage, event_hints
+            nonlocal reference, reply, completed, problem, event_stage, event_hints, usage, rerouted
             kind = event.get("type")
             if kind == "thread.started":
                 event_stage = "thread-started"
@@ -382,11 +389,20 @@ class CodexCloud:
                 event_stage = "turn-started"
             if kind == "item.completed":
                 item = event.get("item")
+                if project and isinstance(item, dict) and item.get("type") == "error":
+                    # The pinned CLI reports a provider model substitution only as this notice.
+                    found = REROUTE.match(str(item.get("message", "")))
+                    if found:
+                        rerouted = {"from": found[1], "to": found[2]}
                 if isinstance(item, dict) and item.get("type") == "agent_message" and isinstance(item.get("text"), str):
-                    reply = item["text"][:16000]
+                    if project and len(item["text"].encode()) > 128 * 1024:
+                        raise CLIError("Project response exceeds 128 KiB")
+                    reply = item["text"] if project else item["text"][:16000]
             if kind == "turn.completed":
                 event_stage = "turn-completed"
                 completed = True
+                if project:
+                    usage = thread_usage(event.get("usage"))
             if kind in {"error", "turn.failed"}:
                 event_stage = "turn-failed" if kind == "turn.failed" else "provider-error"
                 error = event.get("error", event)
@@ -409,6 +425,8 @@ class CodexCloud:
                 bool(session), bool(environment and not session), bool(model),
             )
             raise DirectProblem(problem or "delivery", uncertain=True)
+        if project:
+            return {"session": reference, "text": reply, "usage": usage, "rerouted": rerouted}
         return {"session": reference, "text": reply}
 
     async def reconcile(self, spec, reference):
@@ -423,6 +441,19 @@ class CodexCloud:
         await self.cli.verify_account()
         await self.cli.run(("exec", "--cloud", "--skip-git-repo-check", "--json", "-c", 'cli_auth_credentials_store="file"', "resume", session, "-"),
                            prompt=prompt, on_event=observe)
+
+
+REROUTE = re.compile(r"model rerouted: ([A-Za-z0-9][A-Za-z0-9_.:-]{0,127}) -> ([A-Za-z0-9][A-Za-z0-9_.:-]{0,127})")
+USAGE_FIELDS = ("input_tokens", "cached_input_tokens", "cache_write_input_tokens", "output_tokens", "reasoning_output_tokens")
+
+
+def thread_usage(value):
+    """turn.completed usage: the thread's cumulative totals, or None when the provider reported none."""
+    if not isinstance(value, dict):
+        return None
+    totals = {k: value[k] for k in USAGE_FIELDS
+              if isinstance(value.get(k), int) and not isinstance(value.get(k), bool) and 0 <= value[k] < 10**12}
+    return totals if any(totals.values()) else None
 
 
 def thread_id(value):
