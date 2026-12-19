@@ -2,6 +2,7 @@
 # Run from the approved, unpacked source. For standard Direct + Projects Compose installations only.
 set -euo pipefail
 umask 077
+command -v curl >/dev/null || { echo 'Install curl before upgrading.' >&2; exit 1; }
 cd "$(dirname "$0")/.."
 die() { echo "$*" >&2; exit 1; }
 exec 9>"$HOME/.agentrelay-upgrade.lock"
@@ -100,7 +101,9 @@ elif op == "wait":
         else:
             sys.exit("Not idle yet. Wait for provider operations to finish before retrying.")
 elif op == "check":
-    assert set(sys.argv[2:]) <= states().keys()
+    missing = set(sys.argv[2:]) - states().keys()
+    if missing:
+        sys.exit(f"New relay did not return {len(missing)} existing project(s).")
 PY
 }
 control "$old" inventory >"$backup/projects"
@@ -113,6 +116,7 @@ swapping=false
 recover() {
   local rc=$?
   trap - EXIT
+  echo "Upgrade stopped during $stage (exit $rc)." >&2
   if $swapping; then
     echo 'Upgrade failed. Restoring the previous image on the same volume.' >&2
     export RELAY_UPGRADE_IMAGE="$rollback"
@@ -121,20 +125,29 @@ recover() {
   control "$(current)" resume "${running[@]}" || echo 'Check paused projects in Android.' >&2
   exit "$rc"
 }
+stage='project pause and idle check'
 trap recover EXIT
 control "$old" pause "${running[@]}"
 control "$old" wait
+stage='relay stop and volume backup'
 swapping=true
 docker stop --time 60 "$old" >/dev/null
 docker run --rm --network none --user 0:0 --entrypoint tar \
   --mount "type=volume,source=$volume,target=/data,readonly" "$old_image" -czf - -C /data . >"$backup/data.tgz"
 tar -tzf "$backup/data.tgz" | grep -Fx './relay.db'
+stage='Compose startup and health check'
 launch
+stage='container and image identity check'
 new=$(current)
 [[ $(docker inspect -f '{{.Image}}' "$new") == "$(docker image inspect -f '{{.Id}}' "$candidate")" ]]
+stage='authenticated project inventory check'
 control "$new" check "${projects[@]}"
-false # simulated failed health check
+stage='host loopback GET /live'
+status=$(curl -q -sS --noproxy '*' --max-time 10 -o /dev/null -w '%{http_code}' http://127.0.0.1:8765/live)
+[[ $status == 204 ]] || die "Expected HTTP 204 from /live, got HTTP $status."
+echo "Verified the candidate image, ${#projects[@]} project(s) and /live (HTTP 204)."
 swapping=false
+stage='project resume after successful deployment'
 control "$new" resume "${running[@]}"
 trap - EXIT
 echo "Healthy. Resume requested for ${#running[@]} previously running project(s). Previous image: $rollback"
