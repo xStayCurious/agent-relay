@@ -1,19 +1,99 @@
 # Resume here
 
-## Stabilization checkpoint · feat/20-canonical-projects · PR #24
+## Stabilization · PR #24 · feat/20-canonical-projects
 
-Based on 1961656. See git log -1 for the current tip. server/autopilot.py now archives old attempt bindings
-on reopen, requests approval on changed unpublished bases or CI definitions, checks published PRs before
-correction, binds merge approval to build evidence, and consumes commands with state persistence. A stored
-publication can be reconciled without another provider turn. Independent ready tasks can pass a failure.
-Android CommandCenter and Diagnostics expose source lists, a restricted copy report and owner device checks.
-Focused server tests cover branch movement, correction and acceptance. Android CI and physical testing pending.
+Use server commit `3c579be253a35040c10aabf2b642c6642aa405b4`. Android 0.9.4 is built from
+`b977e5c83cf691998b4ecde1c3c6bec0fdca8064` with the same app sources. The [release run](https://github.com/xStayCurious/agent-relay/actions/runs/50433226680)
+was waiting for the protected environment at handoff. Check the actual release before installing.
+No merge, live provider call, game edit, signing key change or Pi deployment by this session.
 
-Pegs and Jokers main 31e03ba still shows BuildInfoScreen. #15 added a controller. #16 uses build-type
-manifest overrides to launch a different activity because the worker lacked MainActivity. Inspect failing CI
-and adapt #3's entry point via the existing project only. No game writes, live provider calls or Pi changes.
-Next check CI, complete updates and run the phone acceptance steps below when available.
+### Upgrade a standard Direct + Projects Pi
 
+Use one shell on the Docker host. Finish Direct sends first and leave the app idle until completion.
+This is an explicit upgrade to one reviewed commit. It keeps the old checkout, volume, bind sources,
+provider sockets and loopback port. It needs Docker Compose v2, git, bash, curl and flock. Leave the new
+checkout in place. Use this only on the standard single-relay install with no custom Compose overrides.
+Manually paused projects stay paused. Pause first if you want to inspect the backlog before more turns.
+
+```bash
+(
+  set -euo pipefail
+  rev=3c579be253a35040c10aabf2b642c6642aa405b4
+  src=$(mktemp -d "$HOME/agentrelay-release.XXXXXXXX")
+  git -C "$src" init -q
+  git -C "$src" fetch -q --depth=1 https://github.com/xStayCurious/agent-relay.git "$rev"
+  git -C "$src" checkout -q --detach "$rev"
+  test "$(git -C "$src" rev-parse HEAD)" = "$rev"
+  bash "$src/deploy/upgrade-existing.sh"
+)
+```
+
+The host script selects exactly one Projects container. It builds before downtime, asks running projects to
+pause via the owner API, waits for idle, stops writes, archives the named data volume to a private directory,
+starts the candidate and verifies image, health and project IDs. Failed swap or health checks trigger an old-image
+restart on the same compatible volume. Never restore an older database over new work. The archive contains
+private project data. Keep it private. This is one-shot supervision. A host power loss, SIGKILL, an incompatible
+future schema or a post-health regression requires manual intervention. The script does not replace or back up
+host secrets. Do not delete the checkout containing the original profile file.
+
+### Pegs and Jokers recovery
+
+1. On Android inspect Overview, approvals and the task history before resuming. An old **Base or workflow
+   changed** block without an in-flight operation can be resumed once. Reopened tasks previously kept the old
+   base despite dropping their PR. A stale unpublished retry now requests a new base decision with refreshed
+   source. Review a workflow change on GitHub before Re-check and approval. Never approve a substituted repo.
+   For uncertain operations inspect the original session and PR first. A stored publication Retry reconciles the
+   saved result. A lost Cloud turn still requires an explicit decision. Do not reopen everything at once.
+2. [PR #16](https://github.com/xStayCurious/pegs-and-jokers/pull/16) contained commits 183e36b and b6c5629
+   above main 31e03ba at inspection. No base drift in that chain. The [failed job](https://github.com/xStayCurious/pegs-and-jokers/actions/runs/50430619402/job/155602894261)
+   reported lintDebug IntentFilterExportedReceiver at app/src/debug/AndroidManifest.xml line 12. The debug
+   overlay redeclared MainActivity without exported and diverted the launcher to OfflinePlayActivity. Release
+   had a parallel overlay. MainActivity itself still rendered BuildInfoScreen. Earlier #13 and #14 were
+   documentation only. #15 added OfflineGameController and a test. A stale saved base is a demonstrated relay
+   defect, but the live SQLite row is unavailable, so its exact value and task remain unconfirmed.
+3. Prefer **Address feedback → Amend this task** on failed t18 to keep #16 and its work. For an active
+   correction let the existing CI step reconcile. If the PR already merged, submit this as ordinary Feedback.
+   If the published base really moved, inspect the diff first. Keep the old PR for reference. Only after
+   deciding to retire it, close it unmerged, Retry and approve a fresh branch. Reference the retired PR by
+   its actual current head in feedback. A foreign head must be investigated rather than adopted.
+
+> Fix lintDebug at app/src/debug/AndroidManifest.xml:12 and the analogous release overlay. Read both overlays,
+> src/main/AndroidManifest.xml, MainActivity, OfflinePlayActivity, OfflinePlaySession, screens and controller.
+> Keep MainActivity as the single exported launcher. Neutralize the overlays with minimal empty manifests
+> if necessary. Wire the existing offline UI and view model into MainActivity. Make build info a secondary
+> route without relaunch recursion. Use PR #3@b35db41fbe7fe812386b8454cf84d8cad52ed9cc as a read-only
+> example for launcher and match tests via example_pr. Adapt compatible behavior only. Deliver a playable
+> offline game. Test starting a match, showing board and hand, selecting a legal move and advancing the turn.
+
+4. Inspect the actual PR diff, not just build status. GitHub android.yml runs lintDebug, testDebugUnitTest
+   and assembleDebug. Match the passing run and head to the **debug-apk** artifact, not the reports archive.
+   On a disposable device/profile with networking disabled, cold launch from the icon, start local pass-and-play,
+   confirm board and cards, make a legal move and verify board change and turn transfer, including any extra-turn
+   rule. Check return navigation and rotation. Record the device check only on the exact passing build.
+   A failed check goes to **Builds → Feedback**. The directory of CI artifacts alone proves no gameplay.
+   A merge to main has a separate release workflow path. Do not authorize it merely to test the debug artifact.
+
+### Engineering handoff
+
+- server/autopilot.py owns scheduling, command acknowledgments, approval invalidation, context, evidence and
+  owner acceptance. New project JSON fields are additive. Prior attempts preserve old sessions and PRs.
+  Workflow changes require review. Changed published bases/conflicts require owner action. No automatic rebase.
+  Rejected reviews stop on missing verdict. Independent ready work can continue past a failed task.
+- server/test_feedback_recovery.py, test_source_files.py, test_autopilot.py and test_repository_context.py cover
+  recovery, blocked sources, exact build acceptance, PR scope and edits. Run from server with the requirements
+  installed. Use `python -m pytest -q test_autopilot.py test_feedback_recovery.py test_resilience.py
+  test_repository_context.py test_repo_onboarding.py test_multi_provider.py test_source_files.py`.
+  52 passed together, plus the moved-base PR regression individually. Providers were simulated.
+- Android CommandCenter, Diagnostics, Workspace, Projects, AppUpdates, manifest and update_files.xml cover
+  sanitized reports, true CI versus device status, Studio and in-place APK installation. Studio reuses Projects
+  against GitHub's default branch. Do not point automated work at main while PR #24 is still canonical.
+- Check CI on b977e5c passed [push](https://github.com/xStayCurious/agent-relay/actions/runs/50433226537)
+  and [PR](https://github.com/xStayCurious/agent-relay/actions/runs/50433231220). Local Compose exercised a
+  healthy swap and a deliberately failed health check. Previous image recovered, paused fixture stayed paused
+  and running empty backlog reached done. Used local offline wheels, temporary socket source, dummy keys and
+  probe-only role. No claim of ARM64, real agent or real game verification.
+- Next verify Pi and game above, APK in-place update and actual signed release status. Then address the
+  separately trusted host approval channel in docs/roadmap.md. Do not expose Docker or host shell to workers.
 
 ## Repository file eligibility hotfix · PR #24 (December 18, 2026)
 

@@ -8,10 +8,20 @@ In relay delivery, a worker saw only the source the relay put in its prompt:
 
 It could edit only files it had been shown. In Pegs and Jokers, the long package paths pushed `MainActivity.kt`, the
 manifest and the engine files out of the path list. So the worker could not wire the game into the launcher. Instead
-it committed status documents: `ab980d0` (PR #13) and `31e03ba` (PR #15) merged nothing but `.md` files. Each
+it committed status documents: `ab980d0` (PR #13) and PR #14 merged nothing but `.md` files. Each
 passed CI and the task counted as done.
 
 A more capable model would have hit the same wall. The relay, not the model, decided what could be seen.
+
+## Scoped follow-ups
+
+In relay delivery an owner can include `PR #3@b35db41f` in the idea or feedback. Prefer a full commit SHA.
+The worker can ask for `{"status":"need_context","example_pr":3}` and then the same request with
+`"read":["path"]`. Both sides must belong to the authorized repository and the head must match the supplied
+prefix. Examples never grant edit rights. Always compare with the active branch before porting code.
+For a large eligible file, use `{"status":"need_context","read":["path"],"line":250}`. The relay permits
+a unique exact replacement within a supplied excerpt. The 128 KiB source cap remains. Text with unsafe controls
+is skipped. Edits preserve consistent CRLF endings. A new correction gets a fresh list of supplied files.
 
 ## Delivery methods
 
