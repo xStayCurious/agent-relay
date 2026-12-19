@@ -21,6 +21,10 @@ The owner approved the direction of ADRs 0001–0004: one Projects scheduler, SQ
 
 The owner authorized only PR #29 for merge into `feat/20-canonical-projects` after CI, scope and privacy review. Phase 0 is authorized for implementation and a separate review PR. Existing integration ownership remains in effect. The owner requires an isolated Claude Code milestone after the initial Codex pilot, with the existing tool restrictions intact until replacement isolation is verified. The first approved live comparison may use one exploratory pair. Further live runs require separate authorization. This decision authorizes simulation and planning for that pair. Live experiments, deployment, releases, game changes and other merges remain outside this approval.
 
+## Phase 0 integration and Phase 1 preparation
+
+The owner conditionally approved [PR #31](https://github.com/xStayCurious/agent-relay/pull/31) for the integration branch only and authorized the [offline Phase 1 rehearsal](https://github.com/xStayCurious/agent-relay/issues/32). Phase 0 has been integrated. Live repositories, credentials, permissions, provider turns, release, deployment and unrelated merges require separate authorization.
+
 ## Earlier direction reported in repository records
 
 - [Issue #21](https://github.com/xStayCurious/agent-relay/issues/21) reports the shift to autonomous Projects alongside Direct chat.

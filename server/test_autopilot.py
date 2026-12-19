@@ -3,7 +3,7 @@ import json
 
 from fastapi.testclient import TestClient
 
-from autopilot import Autopilot, GitHub, WORKFLOW, extract_json, workflow
+from autopilot import Autopilot, GitHub, WORKFLOW, connect, extract_json, workflow
 from dispatch_contract import NotSubmitted
 from main import create_app
 from test_main import AUTH, KEY, wait_for
@@ -359,3 +359,29 @@ def test_cli_usage_and_reroute_parsing():
                         "rateLimitsByLimitId": {"codex": {"secondary": {"usedPercent": 70}}}})
     assert view["primary"]["windows"][0] == {"window": "primary", "used_percent": 40, "window_minutes": 300, "resets_at": 1}
     assert view["by_limit"][0]["windows"][0]["used_percent"] == 70 and view["primary"]["plan"] == "plus"
+
+
+def test_legacy_record_and_stale_queued_acceptance(tmp_path):
+    pilot = Autopilot(str(tmp_path / "relay.db"), None)
+    pilot.initialize()
+    receipt = {"run": 42, "attempt": 1, "sha": "a" * 40}
+    old = receipt | {"task": "t1", "artifacts": [{"name": "debug", "url": "https://example.org/artifact"}]}
+    task = {"id": "t1", "title": "Launcher", "status": "done", "run": 42, "run_attempt": 1, "sha": receipt["sha"]}
+    pilot.save({"id": "p1", "status": "done", "tasks": [task], "builds": [old]})
+    pilot.initialize()
+    state = pilot.load("p1")
+    assert state["builds"] == [old]
+    pilot.apply_acceptance(state, receipt)
+    assert state["builds"][0]["owner_accepted_at"]
+    assert "functional_evidence" not in state["builds"][0]
+    state["builds"] = [old]
+    pilot.check(state, "acceptance", receipt)
+    with connect(pilot.path) as db:
+        db.execute("INSERT INTO autopilot_commands(project,kind,body) VALUES (?,?,?)",
+                   ("p1", "acceptance", json.dumps(receipt)))
+    state["tasks"][0]["run_attempt"] = 2
+    pilot.save(state)
+    pilot.apply_commands()
+    assert pilot.load("p1")["builds"] == [old]
+    with connect(pilot.path) as db:
+        assert db.execute("SELECT count(*) FROM autopilot_commands").fetchone() == (0,)

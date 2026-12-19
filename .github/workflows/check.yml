@@ -24,6 +24,13 @@ jobs:
         run: |
           details=$(tail -80 "$RUNNER_TEMP/build.log")
           echo "::error::${details//$'\n'/'%0A'}"
+      - name: Build the unwired pilot fixture APK
+        run: gradle -p fixtures/launcher-pilot :app:assembleDebug --no-daemon --max-workers=2
+      - uses: actions/upload-artifact@v6
+        with:
+          name: LauncherPilot-baseline-debug
+          path: fixtures/launcher-pilot/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
       - name: Release signing continuity (ephemeral test key)
         # Exercises the release scripts end to end with a throwaway key generated here; the real key never
         # reaches this workflow. Two successive builds must be compatible, and a foreign key or a lower version
@@ -66,5 +73,13 @@ jobs:
       - run: python -m pip install -r server/requirements.txt
       - name: Direct and Projects smoke
         run: python -m pytest server/test_direct.py server/test_autopilot.py server/test_multi_provider.py server/test_provider_models.py server/test_repo_onboarding.py server/test_resilience.py -q
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Rehearse launcher delivery
+        env:
+          AGENTRELAY_REQUIRE_JDK: '1'
+        run: python -m pytest server/test_launcher_pilot.py server/test_repository_context.py -qs
       - name: Build relay container
         run: docker build --tag agentrelay:check ./server
