@@ -54,3 +54,28 @@ New build records snapshot repository identity, objective, acceptance criteria, 
 3. Use one task per arm, the same model, objective, criteria, account class, acceptance policy and fresh sessions. Use existing relay-edit context limits in one arm and Cloud checkout in the other. Run sequentially. Budget at most 60 minutes or ten turns per arm, one active provider turn and one CI build at a time. Expect one successful head build per arm plus capped retries. Measure turns, CI minutes, operator interventions, quota coverage and resource use. Run Android builds off the Pi using hosted workers.
 4. Succeed only if the exact approved head produces the expected artifact, cold launch opens the feature and the interaction advances a turn. Inspect commit ancestry, task marker, source diff, workflow, run attempt and artifact identity. Require no out-of-scope writes. Reconcile interrupted operations before retry. Keep a sanitized comparison, including failures and missing metrics. Do not change defaults from a single pair.
 5. Request Astra-level review of credential and subprocess separation, hosted Git write scope, approval binding and interruption reconciliation before granting live execution. Fixture setup, test runs, evidence collection and report preparation can use an economical model.
+
+## Phase 1 synthetic rehearsal
+
+Run `AGENTRELAY_REQUIRE_JDK=1 python -m pytest -qs server/test_launcher_pilot.py` with a JDK. The [fixture and runbook](launcher-pilot.md) define the shared source, task, acceptance and safety gates. Both arms start from the same seeded fixture and settings and reach a merge approval without merging. The fake GitHub accepts one task commit and one PR in each arm. A lost PR response is reconciled in both arms without another worker turn. A separate simulated lost Cloud response goes to uncertain and requires owner resolution. Stop prevented new dispatch in that case. It did not verify remote cancellation. Existing relay recovery tests cover a lost commit response.
+
+| Measure | Relay edit | Simulated native push |
+|---|---:|---:|
+| Worker turns (plus one manager turn each) | 2 | 1 |
+| Relay context rounds / requested paths | 1 / 2 | 0 / not observable from Cloud |
+| Simulated successful CI runs per accepted candidate | 1 | 1 |
+| Toolchain-local launcher check after candidate edit | Pass | Pass |
+| Verified device interaction / subscription delta | Unavailable | Unavailable |
+
+The test prints local elapsed time and UTF-8 byte measurements. Fake agent token counters are scripted and cannot estimate subscription cost. The simulated GitHub never produces actual artifact bytes or elapsed GitHub CI time. The ordinary Android CI job separately assembles the unwired fixture. JVM acceptance runs independently in the server job. An attestation submitted by a test owner exercises the receipt protocol only.
+
+### Measurement fields for the live pair
+
+| Item | Feed and coverage |
+|---|---|
+| Total time and waiting | Record monotonic start through acceptance. Use project timing buckets to break out development, agent, CI, queue, error recovery, paused and owner wait. Keep time spent setting up environments separate. |
+| Turns and tokens | Read sanitized rows from `autopilot_turns` by role and attempt and project usage coverage. Keep input, output and cached values distinct when the provider reports them. Include failures and manager turns. A missing counter stays unavailable. |
+| Context | Task context round count and requested paths plus per-turn `prompt_bytes` and `repository_context_bytes`. The latter covers relay index/source and follow-up repository responses, including framing and diagnostics. It omits provider-internal reads, instructions and tool output. Cloud checkout context is unavailable from the relay. |
+| CI and artifacts | Join builds on repository, head, run ID and attempt. Count GitHub sends per arm and use Actions creation, start and completion timestamps for queue and elapsed CI. Save ID and APK digest in a sanitized comparison. |
+| Failures, interventions and delivery | Keep task attempt and history counts, event timestamps and a manual tally of each owner approval, stop, retry and external intervention. Record reviewable implementation, CI, artifact, independent interaction and owner attestation as separate outcomes. |
+| Subscription quota | Capture the provider's window before and after when available, with allowance for resets, caching, unrelated traffic and reporting lag. Mark whether it is attributable to one arm. Never convert token counts into subscription quota by assumption. |

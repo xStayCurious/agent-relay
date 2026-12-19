@@ -2,12 +2,11 @@
 
 ## Current checkpoint
 
-[Phase 0, issue #30](https://github.com/xStayCurious/agent-relay/issues/30) · `feat/30-phase-0-acceptance` · review head is on the linked PR. [PR #29](https://github.com/xStayCurious/agent-relay/pull/29) merged into the [PR #24](https://github.com/xStayCurious/agent-relay/pull/24) integration branch at `b2b6eb22ac8647cccd5bea31c98593f4a19fd2ee`. Claude retains integration ownership under [#25](https://github.com/xStayCurious/agent-relay/issues/25).
+[Phase 1 rehearsal, issue #32](https://github.com/xStayCurious/agent-relay/issues/32) · `feat/32-phase-1-rehearsal`. [Phase 0 PR #31](https://github.com/xStayCurious/agent-relay/pull/31) merged to the [PR #24](https://github.com/xStayCurious/agent-relay/pull/24) integration branch at `d5b039894e6a43d0e14d6210b6051b41481d5a40`. Claude retains integration ownership under [#25](https://github.com/xStayCurious/agent-relay/issues/25).
 
-- The [owner decision](docs/owner-decisions.md#architecture-approval-and-phase-0) approves the architectural direction and the Phase 0 work. The merged knowledge base reuses the existing public-readiness audit. The case study omits private repository locators.
-- The [Phase 0 fixture](docs/performance-benchmarks.md#phase-0-regression-result) compiles and exercises a synthetic launcher. The same green CI status can accompany working and unwired behavior. The relay now binds owner attestations to the current recorded build and keeps CI evidence separate.
-- #24 consolidates #22 and #23 on #19. #27 is separate Android foreground work. The earlier Pi upgrade evidence covered two projects, neither running. Historical Pegs and Jokers recovery commands predate merged PRs #17–23.
-- Next, review the Phase 0 PR and prepare the [disposable Codex pilot](docs/performance-benchmarks.md#first-disposable-codex-comparison) with synthetic data. Request Astra review of authentication, execution isolation, Git write scope and crash recovery. Run one live paired trial only after explicit approval of the environment, account, permissions and limits. Isolated native Claude Code follows the initial Codex pilot.
+- The [pilot fixture and runbook](docs/launcher-pilot.md) cover equivalent synthetic delivery arms, artifact inspection, setup and Astra review. [Benchmark results](docs/performance-benchmarks.md#phase-1-synthetic-rehearsal) distinguish simulated CI, actual JVM checks and unavailable live data.
+- The repository-only fixture exports from a pinned ref. Review the PR and close the GitHub authority, default Cloud context, subscription identity and remote interruption gates before asking for approval of the live pair. Keep existing Claude restrictions until the later isolation milestone.
+- #24 consolidates #22 and #23 on #19. #27 is separate Android foreground work. Earlier Pi upgrade evidence covered two idle projects. Historical game recovery commands predate later game merges.
 
 ## Historical handoffs
 

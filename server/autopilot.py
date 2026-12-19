@@ -1173,7 +1173,8 @@ class Autopilot:
         seat = self.agent_for(project, role, task)
         return seat["model"], seat["source"], seat["effort"]
 
-    async def turn(self, project, prompt, *, role, task=None, session=None, environment=None, context=None):
+    async def turn(self, project, prompt, *, role, task=None, session=None, environment=None, context=None,
+                   repository_context_bytes=None):
         """One agent turn with the role's provider, model policy, budgets and usage accounting; returns (text, session)."""
         seat = self.agent_for(project, role, task)
         provider, model, effort = seat["provider"], seat["model"], seat["effort"]
@@ -1229,7 +1230,8 @@ class Autopilot:
                   "requested_model": model, "model_source": seat["source"], "requested_effort": effort,
                   "effort_applied": seat["effort_applied"], "reason": seat["reason"],
                   "new_thread": session is None, "resumed": session, "previous": previous if session is None else None,
-                  "prompt_chars": len(prompt)}
+                  "prompt_chars": len(prompt), "prompt_bytes": len(prompt.encode("utf-8")),
+                  "repository_context_bytes": repository_context_bytes}
         outcome, result = None, None
         live = {"role": role, "task": task["id"] if task else None, "started": record["started"], "requested_model": model,
                 "model_source": seat["source"], "requested_effort": effort, "thread": session, "provider": provider}
@@ -2457,6 +2459,7 @@ class Autopilot:
             return
         if self.busy(project, self.agent_for(project, role, task)["provider"]):
             return
+        repository_context_bytes = None
         if push:
             prompt += (f"Use the configured repository only. Commit exactly once on top of {previous}, "
                        f"include this exact standalone commit message line: {marker}\n"
@@ -2494,6 +2497,7 @@ class Autopilot:
                          'Use files for new files only and edits for existing files. Limit to 100 KiB. '
                          'For large files use need_context with "read":["path"],"line":123 to request an excerpt. '
                          'Edit only exact text you have seen in this snapshot. Follow the actual project build files.\n')
+            context_start = len(prompt)
             index, collapsed = repo_index(paths, limits["index_chars"])
             if index:
                 prompt += f"Repository index at {previous[:12]} ({len(paths)} files):\n{index}\n"
@@ -2513,6 +2517,7 @@ class Autopilot:
             task["context_files"] = shown
             task["requested_files"] = []
             task["excerpts"] = {}
+            repository_context_bytes = len(prompt[context_start:].encode("utf-8"))
         task.update(branch=branch, marker=marker, previous=previous, base=base, status="working", started=self.clock())
         task["attempts"] += 1
         project["iterations"] += 1
@@ -2521,6 +2526,7 @@ class Autopilot:
             result = await self.turn(project, prompt, role=role, task=task,
                                      session=task["session"] if fixing else None,
                                      environment=project.get("environment") if push else None,
+                                     repository_context_bytes=repository_context_bytes,
                                      context=(lambda: "Earlier attempt on this task, transferred from another thread: "
                                               + (task["summary"] or "no summary")) if fixing else None)
             if result is not None and not push:
@@ -2620,9 +2626,11 @@ class Autopilot:
             rounds += 1
             task["context_rounds"] = task.get("context_rounds", 0) + 1
             self.save(project)
-            prompt = (f"Task {task['id']}, repository round {rounds} of {limits['max_rounds']}.\n{reply}\n"
-                      "Reply again with exactly one JSON object: need_context, done or blocked, as described before.")
+            prefix = f"Task {task['id']}, repository round {rounds} of {limits['max_rounds']}.\n"
+            prompt = (prefix + reply +
+                      "\nReply again with exactly one JSON object: need_context, done or blocked, as described before.")
             result = await self.turn(project, prompt[:PROMPT_LIMIT], role=role, task=task, session=session,
+                                     repository_context_bytes=len(reply[:PROMPT_LIMIT - len(prefix)].encode("utf-8")),
                                      context=lambda: "Earlier context for this task, transferred from another thread: "
                                                      + ", ".join(task.get("context_files") or []))
             if result is None:
