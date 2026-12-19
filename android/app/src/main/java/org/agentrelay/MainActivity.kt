@@ -23,12 +23,23 @@ import javax.net.ssl.HttpsURLConnection
 
 class MainActivity : ComponentActivity() {
     private val shared = mutableStateOf("")
+    private val visible = mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         if (savedInstanceState == null) take(intent)
-        setContent { WorkspaceApp(shared.value) { shared.value = "" } }
+        setContent { WorkspaceApp(shared.value, visible.value) { shared.value = "" } }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        visible.value = true
+    }
+
+    override fun onStop() {
+        visible.value = false
+        super.onStop()
     }
 
     override fun onNewIntent(intent: android.content.Intent) {
