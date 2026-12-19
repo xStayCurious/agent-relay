@@ -301,6 +301,13 @@ def log_excerpt(text, limit=1200):
     context = [line.strip() for line in lines if ERROR_LINE.search(line) and "##[error]" not in line][-12:]
     picked = list(dict.fromkeys(context + marked)) or [line.strip() for line in lines[-15:]]
     excerpt = "\n".join(picked)
+    # Never pass signed download URLs or common credential formats into task history and worker prompts.
+    excerpt = re.sub(r"https?://[^\s?]+\?\S+", "[link omitted]", excerpt)
+    excerpt = re.sub(r"(?i)\b(?:github_pat_|gh[pousr]_|sk-)[\w-]+", "[credential omitted]", excerpt)
+    excerpt = re.sub(r"(?im)\b(?:authorization|[\w-]*(?:key|password|token|secret))\s*[:=]\s*[^\n]+",
+                     "[credential omitted]", excerpt)
+    if "PRIVATE KEY-----" in text:
+        return "Log omitted because it contained private key material."
     return excerpt[-limit:] if len(excerpt) > limit else excerpt
 
 
@@ -484,6 +491,8 @@ class GitHub:
             text = base64.b64decode(blob["content"]).decode()
         except (UnicodeDecodeError, ValueError, KeyError, TypeError):
             raise SourceUnavailable(path, "not UTF-8 text") from None
+        if not safe_approved_text(text.replace("\r\n", "\n")):
+            raise SourceUnavailable(path, "binary or unsafe formatting characters")
         self.blobs[key] = text
         self.blob_bytes += len(text)
         while self.blob_bytes > self.BLOB_CACHE_BYTES and self.blobs:
@@ -2130,6 +2139,7 @@ class Autopilot:
 
     def revive(self, task):
         """Make a failed task runnable again. Counters restart; the failure history is kept for diagnosis."""
+        task.pop("skipped_by", None)
         if task.get("pr") and task.get("sha"):
             # The open pull request is kept: CI is re-read, or the PR is revised for new owner guidance.
             task["status"] = "fixing" if task.get("revise") else "ci"
@@ -3200,6 +3210,8 @@ class Autopilot:
 
     def check(self, project, kind, body):
         """Reject commands that cannot apply, so the owner gets an immediate error."""
+        if project.get("interrupted") and not (kind == "control" and body.get("action") == "resume"):
+            raise HTTPException(409, "Resume to inspect the interrupted operation before changing the project.")
         if project["status"] == "uncertain" and kind not in {"control", "policy"}:
             raise HTTPException(409, "Inspect the interrupted operation, then choose Retry, Skip task or Stop.")
         if kind == "control" and project["status"] == "uncertain" and body["action"] not in {"retry", "skip", "stop"}:
@@ -3341,6 +3353,11 @@ class Autopilot:
         if body.get("autonomy"):
             project["autonomy"] = body["autonomy"]
         action = body["action"]
+        if action == "resume" and project.get("interrupted"):
+            saved = project.pop("interrupted")
+            project.update(flight=saved["flight"], frozen_from=saved["origin"], status="uncertain",
+                           reason="Inspect the interrupted operation on GitHub and the provider before choosing Retry.")
+            return
         if project["status"] == "uncertain":
             self.resolve(project, action)
             return
@@ -3473,14 +3490,20 @@ class Autopilot:
         flight = project.pop("flight", None) or {}
         origin = project.pop("frozen_from", None) or "running"
         stuck = [t for t in project["tasks"] if t["status"] in {"working", "fixing", "ci", "merging"}]
+        project.pop("active", None)
+        if action == "retry" and self.reconcilable(flight) and flight.get("operation") in {"publish edits", "verify push"}:
+            project.update(flight=flight, reconcile=True, status="running", reason="", error="", retry_at=0)
+            self.event(project, "resolved", "Owner requested reconciliation of the saved publication; no new worker.")
+            return
         if action == "stop":
-            project["status"], project["reason"] = "stopped", "Stopped by the owner after an interrupted operation."
+            project["interrupted"] = {"flight": flight, "origin": origin}
+            project["status"], project["reason"] = "stopped", "Stopped with an unresolved operation. Resume to inspect it."
         else:
             for t in stuck:
                 if t["status"] == "working":
                     t["status"] = "fixing" if t.get("pr") and t.get("sha") else "todo"
                 if action == "skip":
-                    t["status"] = "skipped"
+                    t.update(status="skipped", skipped_by="owner")
             if origin == "creating_repo":
                 project["adopt"] = True  # the repository may already exist from the interrupted attempt
             project["status"] = origin if origin in self.ACTIVE else "running"
@@ -3512,11 +3535,12 @@ class Autopilot:
         target = next((t for t in project["tasks"] if t["id"] == body.get("task")), None)
         if target is not None and target["status"] not in self.RECOVERABLE | {"todo"}:
             target = None
-        if target is not None and body.get("mode") != "supersede":
+        if target is not None:
             self.expire_task(project, target)
             if project["status"] == "awaiting_approval" and not any(
                     a["status"] == "pending" for a in project.get("approvals", [])):
                 project["status"] = "running"
+        if target is not None and body.get("mode") != "supersede":
             target["guidance"] = (target.get("guidance") or [])[-4:] + [clip(body["text"], 2000)]
             target["feedback"] = True
             if target["status"] in self.RECOVERABLE:
@@ -3857,6 +3881,7 @@ class Autopilot:
                           for at, kind, text, task, role, severity, detail, provider, agent in db.execute(
                     "SELECT at,kind,text,task,role,severity,detail,provider,agent FROM autopilot_events WHERE project=? "
                     "ORDER BY at DESC LIMIT 300", (pid,))]
+            project.pop("interrupted", None)
             if project.get("flight"):
                 project["flight"].pop("reply", None)  # recovery payload stays on the server
             return project | {"supports_configure": True, "events": events, "effective": self.effective(project), "activity": self.activity(project),

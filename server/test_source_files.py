@@ -37,12 +37,13 @@ def item(path, mode="100644", size=10):
 
 
 def test_one_rule_for_every_file_and_precise_reasons():
-    gh = Blobs({GRADLEW: "#!/bin/sh\nexec java\n", LATIN1: "caf\xe9".encode("latin-1")})
+    gh = Blobs({"generated": b"header\x00binary", GRADLEW: "#!/bin/sh\nexec java\n", LATIN1: "caf\xe9".encode("latin-1")})
     assert asyncio.run(gh.source("o/r", item(GRADLEW, "100755"))).startswith("#!/bin/sh")
     for it, reason in ((item(BIG, size=MAX_SOURCE_BYTES + 1), "over the 128 KiB limit"),
                        (item(LINK, "120000"), "not a regular file (mode 120000)"),
                        (item("app/icon.png"), "binary file type"),
                        (item(".github/workflows/x.yml"), "protected path"),
+                       (item("generated"), "unsafe formatting"),
                        (item(LATIN1), "not UTF-8 text")):
         with pytest.raises(SourceUnavailable) as exc:
             asyncio.run(gh.source("o/r", it))

@@ -201,3 +201,54 @@ def test_legacy_retry_refreshes_base_but_never_silently_accepts_changed_ci(tmp_p
     asyncio.run(pilot.work(data, task))
     assert data["status"] == "awaiting_approval" and data["approvals"][-1]["value"] == task["base"]
     assert "context_files" not in task and len(codex.prompts) == turns
+
+
+def test_stopping_does_not_lose_the_interrupted_publication(tmp_path):
+    from autopilot import Autopilot
+    pilot = Autopilot(str(tmp_path / "relay.db"), None)
+    pilot.initialize()
+    project = {"id": "p", "status": "uncertain", "tasks": [], "frozen_from": "running",
+               "flight": {"operation": "publish edits", "reply": "saved edits"}}
+    pilot.apply_control(project, {"action": "stop"})
+    pilot.save(project)
+    project = pilot.load("p")
+    pilot.apply_control(project, {"action": "resume"})
+    assert project["status"] == "uncertain"
+    pilot.apply_control(project, {"action": "retry"})
+    assert project["reconcile"] and project["flight"]["reply"] == "saved edits"
+
+
+def test_moved_base_preserves_pr_and_invalidates_old_merge_consent(tmp_path):
+    import asyncio
+
+    github = RepoGitHub()
+    client, pilot, codex = base_relay(tmp_path, github)
+    with client:
+        pid, project = create(client)
+        finish(client, pid, project)
+    state = pilot.load(pid)
+    task = state["tasks"][-1]
+    state.update(status="running", autonomy="every_task")
+    task["status"] = "merging"
+    old = pilot.approval(state, "merge", "Old decision", task=task["id"], value=pilot.merge_key(task))
+    old["status"] = "approved"
+    before = (len(codex.prompts), len(github.prs), len(github.merged))
+    github.commits.append(("external", "develop", []))
+    asyncio.run(pilot.follow_ci(state, task))
+    assert old["status"] == "expired" and task["status"] == "failed" and task["pr"]
+    read = github.call
+
+    async def closed(method, path, body=None):
+        reply = await read(method, path, body)
+        if "/pulls/" in path:
+            reply.update(state="closed", merged=False)
+        return reply
+
+    github.call = closed
+    pilot.recover_task(state, task["id"], "retry")
+    asyncio.run(pilot.follow_ci(state, task))
+    decision = state["approvals"][-1]
+    assert decision["kind"] == "restart_task" and state["status"] == "awaiting_approval"
+    pilot.apply_decision(state, {"approval": decision["id"], "decision": "approve"})
+    assert task["base"] == decision["value"] and not task["pr"] and task["status"] == "todo"
+    assert before == (len(codex.prompts), len(github.prs), len(github.merged))
