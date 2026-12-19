@@ -1,6 +1,8 @@
 # AgentRelay
 
-Self-hosted Android chat for coordinating coding work across GitHub projects. Apache 2.0. This development build simulates one task per request. No repository access or AI account required.
+[Engineering index](AGENTS.md) · [Projects architecture](docs/architecture-optimization.md) · [Current checkpoint](HANDOFF.md#current-checkpoint)
+
+Self-hosted Android chat for coordinating coding work across GitHub projects. Apache 2.0. The default mock profile simulates one task per request. No repository access or AI account required.
 
 ## Run on a private host
 
