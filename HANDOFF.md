@@ -2,17 +2,12 @@
 
 ## Current checkpoint
 
-2026-12-19 · [#28](https://github.com/xStayCurious/agent-relay/issues/28) · docs/knowledge-audit, based on [PR #24](https://github.com/xStayCurious/agent-relay/pull/24) feat/20-canonical-projects at `e266b93ab684d8fe31fa6769e4bb434e7480224c`. Resolve the documentation head from the linked PR. Main remains the mock at 6c7a27a. Claude holds integration per [#25](https://github.com/xStayCurious/agent-relay/issues/25). This docs task does not transfer ownership.
+[Phase 0, issue #30](https://github.com/xStayCurious/agent-relay/issues/30) · `feat/30-phase-0-acceptance` · review head is on the linked PR. [PR #29](https://github.com/xStayCurious/agent-relay/pull/29) merged into the [PR #24](https://github.com/xStayCurious/agent-relay/pull/24) integration branch at `b2b6eb22ac8647cccd5bea31c98593f4a19fd2ee`. Claude retains integration ownership under [#25](https://github.com/xStayCurious/agent-relay/issues/25).
 
-- #24 consolidates #22 and #23 on #19. Do not merge the competing implementations separately. [#27](https://github.com/xStayCurious/agent-relay/pull/27) at 89c9aa7 is a separate Android foreground refresh change. Recheck its review and device evidence before integration.
-- The [audit](docs/architecture-optimization.md) and [ADRs](DECISIONS.md) propose changes. No runtime changes. The [distribution audit](docs/future_public_optimization.md) carries forward the standalone research from 13ae1eb. [Phase 3 research](https://github.com/xStayCurious/agent-relay/tree/b8bec82cc2534bb9a8ae8d4972e0516d1c4765f8/docs/phase3) is historical. Use [API v1](docs/agents-api.md) for current Projects.
-- [android-b103](https://github.com/xStayCurious/agent-relay/releases/tag/android-b103) was listed for b977e5c. Installation and on-device update remain unverified here. Owner-reported Pi upgrade evidence below covered two projects, neither running. Active-project resume still needs a controlled test.
-- The earlier Pegs recovery instructions predate merged PRs #17–23. Do not act on the old t18 instructions. Use the [historical baseline](docs/performance-benchmarks.md). No live game changes, deployments or provider calls authorized.
-- Baseline server suite on Python 3.12 passed 313 tests with one Starlette deprecation warning. See the documentation PR for final checks. No measured native speedup yet.
-
-### Copyable next session
-
-> In AgentRelay, verify the current #24 integration head and #28 documentation status. Follow AGENTS.md and claim the first unclaimed phase 0 fixture in docs/roadmap.md. Read ADR 0003 and docs/performance-benchmarks.md. Demonstrate that a green build with an unwired launcher remains functionally unverified. Use synthetic data, existing server tests and a dedicated review branch. Record the result and next gap. No live provider, game, release, deployment or merge.
+- The [owner decision](docs/owner-decisions.md#architecture-approval-and-phase-0) approves the architectural direction and the Phase 0 work. The merged knowledge base reuses the existing public-readiness audit. The case study omits private repository locators.
+- The [Phase 0 fixture](docs/performance-benchmarks.md#phase-0-regression-result) compiles and exercises a synthetic launcher. The same green CI status can accompany working and unwired behavior. The relay now binds owner attestations to the current recorded build and keeps CI evidence separate.
+- #24 consolidates #22 and #23 on #19. #27 is separate Android foreground work. The earlier Pi upgrade evidence covered two projects, neither running. Historical Pegs and Jokers recovery commands predate merged PRs #17–23.
+- Next, review the Phase 0 PR and prepare the [disposable Codex pilot](docs/performance-benchmarks.md#first-disposable-codex-comparison) with synthetic data. Request Astra review of authentication, execution isolation, Git write scope and crash recovery. Run one live paired trial only after explicit approval of the environment, account, permissions and limits. Isolated native Claude Code follows the initial Codex pilot.
 
 ## Historical handoffs
 

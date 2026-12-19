@@ -4,7 +4,7 @@ Use a stable number, status, context, alternatives, rationale, consequences and 
 
 ## ADR 0001 — Keep one Projects scheduler
 
-**Status** Proposed, building on [existing behavior](docs/architecture-optimization.md). Parallel agents need consistent ownership and a durable record after restarts.
+**Status** Direction approved by the [owner](docs/owner-decisions.md#architecture-approval-and-phase-0), building on [existing behavior](docs/architecture-optimization.md). Parallel agents need consistent ownership and a durable record after restarts.
 
 **Choice and alternatives** Keep SQLite and one scheduling authority. Add typed operation records and per-project ordering. Replacing Projects with Symphony or running Agent Orchestrator alongside it would split approval, retry and PR ownership. Provider transcripts lack authoritative GitHub state.
 
@@ -12,7 +12,7 @@ Use a stable number, status, context, alternatives, rationale, consequences and 
 
 ## ADR 0002 — Select execution per task
 
-**Status** Proposed. [Repository access](docs/repository-context.md) already supports relay edits and Codex push.
+**Status** Direction approved. Pilot Codex first, then qualify isolated native Claude Code. [Repository access](docs/repository-context.md) already supports relay edits and Codex push.
 
 **Choice and alternatives** Retain bounded edits for small changes. Prefer a proven isolated checkout for cross-file build work. Reject unrestricted host shells and mandatory ACP. Full checkout access can eliminate repeated discovery, while a single adapter would exclude unsupported accounts.
 
@@ -20,7 +20,7 @@ Use a stable number, status, context, alternatives, rationale, consequences and 
 
 ## ADR 0003 — Separate merge and acceptance
 
-**Status** Proposed following the [launcher case study](docs/performance-benchmarks.md).
+**Status** Approved direction. Phase 0 records separate owner attestation alongside CI evidence. See the [phase 0 result](docs/performance-benchmarks.md#phase-0-regression-result). This follows the [launcher case study](docs/performance-benchmarks.md).
 
 **Choice and alternatives** Bind an objective to explicit behavior checks and an artifact receipt. File type, CI alone and a model review each miss unwired code. Manual verification of every trivial change would waste owner time.
 
@@ -28,7 +28,7 @@ Use a stable number, status, context, alternatives, rationale, consequences and 
 
 ## ADR 0004 — Store engineering knowledge beside code
 
-**Status** Repository location and selective loading required by [owner direction](docs/owner-decisions.md). The file layout is proposed here.
+**Status** Approved direction. Repository location and selective loading required by [owner direction](docs/owner-decisions.md). The file layout is proposed here.
 
 **Choice and alternatives** Keep the original brief separate, extend existing topic files, and use this append-only decision register. A second planning repository loses branch alignment. A universal prompt repeats history. Provider memory can expire.
 
